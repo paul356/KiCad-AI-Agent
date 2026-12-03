@@ -12,7 +12,7 @@ The plugin opens as a KiCad action panel (docked or floating) with three zones:
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│  🔧 KiCad AI Assistant                          [⚙] [✕]      │
+│  🔧 KiCad AI Assistant                                 [✕]   │
 ├──────────────────────────────────────────────────────────────┤
 │                                                              │
 │  CONVERSATION                                                │
@@ -118,7 +118,7 @@ A per-tool approve/reject mode can be added in a later milestone. In that mode, 
 
 ## 7. Settings Panel
 
-Accessed via the ⚙ icon. Exposes:
+Accessed via **Server → Settings**. Exposes:
 - LLM provider selector (OpenAI / Anthropic / Custom endpoint)
 - API key input (stored securely in KiCad plugin settings)
 - Model selector
