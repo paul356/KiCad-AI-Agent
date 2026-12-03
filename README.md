@@ -172,9 +172,13 @@ Save the project and open its PCB editor, then retry.
 
 ## Configuration
 
-Plugin settings are stored in the KiCad user config directory:
+Plugin settings are stored in the KiCad user config directory, under `kicad/<ver>/kcaa/`:
 
-Settings file: `~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Linux: `~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- macOS: `~/Library/Preferences/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Windows: `%APPDATA%\kicad\10.0\kcaa\kicad_ai_assistant.json`
+
+The file is created the first time you save the settings dialog, so its absence before that is normal.
 
 All settings can be changed through **Server → Settings** in the plugin panel:
 

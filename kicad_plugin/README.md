@@ -121,7 +121,7 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `llm_provider` | `openai`, `anthropic`, or `ollama` | `openai` |
+| `llm_provider` | `openai`, `anthropic`, `ollama`, or `bedrock` | `openai` |
 | `llm_api_key` | API key; optional for unauthenticated compatible endpoints | (empty) |
 | `llm_model` | Model name | `gpt-4o` |
 | `llm_base_url` | Custom OpenAI, Anthropic, or Ollama-compatible endpoint URL | (uses provider default) |

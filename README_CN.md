@@ -166,16 +166,22 @@ PCM 安装时，请在 `...\3rdparty\plugins\com_github_paul356_kicad-ai-assista
 
 ## 插件配置
 
-插件配置文件路径：`~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+插件配置文件保存在 KiCad 用户配置目录下的 `kicad/<版本>/kcaa/` 中：
+
+- Linux：`~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- macOS：`~/Library/Preferences/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Windows：`%APPDATA%\kicad\10.0\kcaa\kicad_ai_assistant.json`
+
+该文件在首次保存设置对话框时才会创建，在此之前不存在属于正常现象。
 
 所有设置均可通过插件面板的 **Server → Settings** 修改：
 
 | 设置项 | 说明 | 默认值 |
 |--------|------|--------|
-| `llm_provider` | LLM 提供商：`openai`、`anthropic` 或 `custom` | `openai` |
+| `llm_provider` | LLM 提供商：`openai`、`anthropic`、`ollama` 或 `bedrock` | `openai` |
 | `llm_api_key` | LLM API Key（以仅所有者可读权限存储） | *(空)* |
 | `llm_model` | 模型名称 | `gpt-4o` |
-| `llm_base_url` | 自定义接口地址（`llm_provider` 为 `custom` 时使用） | *(使用提供商默认值)* |
+| `llm_base_url` | 自定义接口地址（覆盖提供商默认地址） | *(使用提供商默认值)* |
 | `server_port` | 内置 MCP 服务器固定端口（`0` = 自动选择） | `0` |
 | `mcp_tool_timeout_seconds` | MCP 工具调用的单次超时（秒）；超过后本轮对话以明确的超时错误结束。重启插件后生效 | `300` |
 | `show_tool_log` | 默认显示工具调用日志面板 | `true` |
