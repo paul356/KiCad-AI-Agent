@@ -110,7 +110,7 @@ the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
 2. In the PCB editor or schematic editor, go to **Tools → External Plugins → Refresh Plugins**
 3. The **KiCad AI Assistant** plugin will appear in the plugin list
 4. Click it to open the chat panel
-5. Enter your LLM API key in **Options → Settings** if your endpoint requires one
+5. Enter your LLM API key in **Server → Settings** if your endpoint requires one
 
 ## Configuration
 
