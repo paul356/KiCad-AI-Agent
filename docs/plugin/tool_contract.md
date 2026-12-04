@@ -623,8 +623,6 @@ Routing is orthogonal (horizontal-vertical). If an endpoint lies on the interior
 
 | Capability | Reason deferred | Target milestone |
 |---|---|---|
-| All MCP resources (`kicad://...`) | Resources are not part of the tool-only plugin profile | Post-milestone-1 |
-| All MCP prompts | Prompts assume a standalone MCP client (e.g. Claude Desktop) | Post-milestone-1 |
 | `list_projects` | Plugin provides active-project context directly; the profile exposes `get_project_structure` instead (see README) | Review after initial plugin is stable |
 | `open_project` | KiCad plugin manages project opening directly | Not applicable |
 | `get_drc_history` | Tool removed; DRC history is not exposed in the plugin profile | Not planned |

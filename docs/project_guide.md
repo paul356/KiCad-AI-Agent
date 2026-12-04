@@ -107,15 +107,6 @@ The validation will check for:
 
 This is useful for identifying issues with project files before attempting to open them in KiCad.
 
-## Project Resources
-
-The server provides several resources for accessing project information:
-
-- `kicad://projects` - List of all projects
-- `kicad://project/{project_path}` - Details about a specific project
-
-These resources can be accessed programmatically by other MCP clients or directly referenced in conversations.
-
 ## Tips for Project Management
 
 ### Best Practices

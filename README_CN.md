@@ -477,8 +477,6 @@ kcaa/
 │   ├── config.py            # 配置和 KiCad 路径检测
 │   ├── context.py           # 请求上下文管理
 │   ├── tools/               # 所有 MCP 工具实现
-│   ├── resources/           # MCP 资源处理器
-│   ├── prompts/             # MCP 提示词模板
 │   └── utils/               # 工具函数
 ├── kicad_plugin/            # KiCad 动作插件
 │   ├── __init__.py          # 插件入口（KiCadAIPlugin）

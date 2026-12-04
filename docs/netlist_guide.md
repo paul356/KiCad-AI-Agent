@@ -19,7 +19,7 @@ The netlist extraction functionality allows you to:
 | Extract netlist | `Extract the netlist from my schematic at /path/to/project.kicad_sch` |
 | Analyze project netlist | `Analyze the netlist in my KiCad project at /path/to/project.kicad_pro` |
 | Check component connections | `Show me the connections for R5 in my schematic at /path/to/project.kicad_sch` |
-| View formatted netlist | `Show me the netlist report for /path/to/project.kicad_sch` |
+| Summarize netlist | `Summarize the netlist for /path/to/project.kicad_sch` |
 
 ## Using Netlist Features
 
@@ -61,21 +61,6 @@ This will provide:
 - All pins and their connections
 - Components connected to each pin
 - Net names for each connection
-
-### Viewing Netlist Reports
-
-For a formatted netlist report:
-
-```
-Show me the netlist report for /path/to/project.kicad_sch
-```
-
-This will load the `kicad://netlist/project_path` resource, showing:
-- Component summary
-- Net summary
-- Connection details
-- Power nets
-- Potential issues
 
 ## Understanding Netlist Data
 

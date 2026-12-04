@@ -9,8 +9,7 @@ The BOM functionality allows you to:
 1. Analyze component usage in your KiCad projects
 2. Export BOMs from your schematics
 3. Estimate project costs
-4. View BOM data in various formats (Markdown, CSV, JSON)
-5. Get assistance with component sourcing and optimization
+4. Export BOM data to CSV and analyze existing BOM files
 
 ## Quick Reference
 
@@ -18,9 +17,6 @@ The BOM functionality allows you to:
 |------|---------------|
 | Analyze components | `Analyze the BOM for my KiCad project at /path/to/project.kicad_pro` |
 | Export a BOM | `Export a BOM for my KiCad project at /path/to/project.kicad_pro` |
-| View formatted report | `Show me the BOM report for /path/to/project.kicad_pro` |
-| Get raw CSV data | `Show me the CSV BOM data for /path/to/project.kicad_pro` |
-| Get JSON data | `Show me the JSON BOM data for /path/to/project.kicad_pro` |
 
 ## Using BOM Features
 
@@ -53,62 +49,6 @@ The `export_bom_csv` tool will:
 - Use KiCad's command-line tools to generate a new BOM
 - Save the BOM in your project directory
 - Provide a path to the generated file
-
-### Viewing BOM Information
-
-There are several ways to view your BOM data:
-
-#### Formatted BOM Report
-
-For a well-formatted report with component analysis:
-
-```
-Show me the BOM report for /Users/username/Documents/KiCad/my_project/my_project.kicad_pro
-```
-
-This will load the `kicad://bom/project_path` resource, showing:
-- Total component count
-- Breakdown by component type
-- Cost estimates (if available)
-- A table of components
-- Suggestions for optimization
-
-#### Raw BOM Data
-
-To get the raw BOM data in CSV format:
-
-```
-Can I see the raw CSV BOM data for /Users/username/Documents/KiCad/my_project/my_project.kicad_pro?
-```
-
-This will load the `kicad://bom/project_path/csv` resource, providing:
-- The raw CSV data from your BOM file
-- Ideal for importing into spreadsheets or other tools
-
-#### JSON Data
-
-For structured data access:
-
-```
-Show me the JSON BOM data for /Users/username/Documents/KiCad/my_project/my_project.kicad_pro
-```
-
-This will load the `kicad://bom/project_path/json` resource, providing:
-- Structured JSON representation of all BOM data
-- Component analysis in machine-readable format
-- Useful for programmatic processing
-
-### Getting Help with BOM Tasks
-
-The KiCad MCP Server provides several prompt templates for BOM-related tasks:
-
-1. **Analyze Components** - Help with analyzing your component usage
-2. **Cost Estimation** - Assistance with estimating project costs
-3. **BOM Export Help** - Guidance on exporting BOMs from KiCad
-4. **Component Sourcing** - Help with finding and sourcing components
-5. **BOM Comparison** - Compare BOMs between different project versions
-
-To use these prompts, click on the prompt templates button in your MCP client, then select the desired BOM template.
 
 ## Understanding BOM Results
 

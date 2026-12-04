@@ -483,8 +483,6 @@ kcaa/
 │   ├── config.py            # Configuration and KiCad path detection
 │   ├── context.py           # Request context management
 │   ├── tools/               # All MCP tool implementations
-│   ├── resources/           # MCP resource handlers
-│   ├── prompts/             # MCP prompt templates
 │   └── utils/               # Utility functions
 ├── kicad_plugin/            # KiCad action plugin
 │   ├── __init__.py          # Plugin entry point (KiCadAIPlugin)
