@@ -172,15 +172,28 @@ PCM 安装时，请在 `...\3rdparty\plugins\com_github_paul356_kicad-ai-assista
 
 | 设置项 | 说明 | 默认值 |
 |--------|------|--------|
-| `llm_provider` | LLM 提供商：`openai`、`anthropic` 或 `custom` | `openai` |
-| `llm_api_key` | LLM API Key（以仅所有者可读权限存储） | *(空)* |
-| `llm_model` | 模型名称 | `gpt-4o` |
-| `llm_base_url` | 自定义接口地址（`llm_provider` 为 `custom` 时使用） | *(使用提供商默认值)* |
+| `llm_provider` | LLM 提供商：`openai`、`anthropic`、`ollama` 或 `bedrock` | `openai` |
+| `llm_api_key` | LLM API Key（以仅所有者可读权限存储）。`llm_provider` 为 `bedrock` 时，这里是作为 bearer token 使用的 Bedrock API key | *(空)* |
+| `llm_model` | 模型名称。`llm_provider` 为 `bedrock` 时填模型或 inference-profile id —— 较新的 Claude 模型要用跨区域 profile 形式，例如 `us.anthropic.claude-opus-5-5`（把 `us.` 换成你所在的区域） | `gpt-4o` |
+| `llm_base_url` | 自定义接口地址（覆盖提供商默认地址） | *(使用提供商默认值)* |
+| `llm_aws_region` | Bedrock 端点使用的 AWS region（同时用于 SigV4 签名） | `us-east-1` |
+| `llm_aws_access_key_id` | AWS access key id —— 同时设置它和 secret 即改用 SigV4，不再使用 Bedrock API key | *(空)* |
+| `llm_aws_secret_access_key` | SigV4 鉴权用的 AWS secret access key | *(空)* |
+| `llm_aws_session_token` | 临时 AWS 凭证的可选 STS session token | *(空)* |
 | `server_port` | 内置 MCP 服务器固定端口（`0` = 自动选择） | `0` |
 | `mcp_tool_timeout_seconds` | MCP 工具调用的单次超时（秒）；超过后本轮对话以明确的超时错误结束。重启插件后生效 | `300` |
 | `show_tool_log` | 默认显示工具调用日志面板 | `true` |
 | `llm_context_tokens` | LLM 上下文窗口总 token 数 | `128000` |
 | `llm_compact_threshold` | 上下文使用率超过此比例时触发压缩 | `0.70` |
+
+### Amazon Bedrock
+
+Bedrock 请求走原生 Bedrock Runtime 的 `InvokeModel` API（而不是 OpenAI 兼容端点——后者只服务非 Claude 模型），使用 Anthropic Messages 格式。鉴权方式自动选择：
+
+- **Bedrock API key** —— AWS 凭证字段留空，把 key 填入 `llm_api_key`；它作为 bearer token 发送。
+- **AWS SigV4** —— 设置 `llm_aws_access_key_id` + `llm_aws_secret_access_key`（可选 `llm_aws_session_token`）；请求将按配置的 `llm_aws_region` 进行 SigV4 签名。
+
+请使用账号/区域中已启用的模型 id —— 跨区域 inference-profile id 通常最省心，例如 `us.anthropic.claude-opus-5-5`，或带版本号的 id 如 `us.anthropic.claude-sonnet-4-5-20250929-v1:0`。可用 `aws bedrock list-inference-profiles --region <region>` 列出可用项。响应会以单块形式流式显示在聊天面板中，因为 Bedrock 的流式传输采用二进制分帧，插件的传输层不会解码。
 
 ## 独立 MCP 服务器
 
