@@ -162,13 +162,19 @@ PCM 安装时，请在 `...\3rdparty\plugins\com_github_paul356_kicad-ai-assista
 3. 进入 **Preferences → Plugins**，启用 **Enable KiCad API**。面板需要该 IPC 套接字来执行 **Reload PCB** 和 `update_pcb_from_schematic` 工具；未启用时这两项会失败，但直接编辑文件的功能仍然可用。本安装包未声明 IPC 运行时，因此 KiCad 不会提示启用，请手动开启。
 4. 依次点击 **Tools → External Plugins → Refresh Plugins**。
 5. 在插件列表中点击 **KiCad AI Assistant**，打开聊天面板。
-6. 进入 **Options → Settings**，输入你的 LLM API Key。
+6. 进入 **Server → Settings**，输入你的 LLM API Key。
 
 ## 插件配置
 
-插件配置文件路径：`~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+插件配置文件保存在 KiCad 用户配置目录下的 `kicad/<版本>/kcaa/` 中：
 
-所有设置均可通过插件面板的 **Options → Settings** 修改：
+- Linux：`~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- macOS：`~/Library/Preferences/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Windows：`%APPDATA%\kicad\10.0\kcaa\kicad_ai_assistant.json`
+
+该文件在首次保存设置对话框时才会创建，在此之前不存在属于正常现象。
+
+所有设置均可通过插件面板的 **Server → Settings** 修改：
 
 | 设置项 | 说明 | 默认值 |
 |--------|------|--------|
@@ -508,7 +514,7 @@ kcaa/
 - 这是当前 KiCad IPC 接口的已知限制。请使用 **File → Reload** 或按 **Ctrl+Z / Ctrl+Y** 触发原理图编辑器刷新。
 
 **LLM API 报错：**
-- 在 **Options → Settings** 中确认 API Key 填写正确。
+- 在 **Server → Settings** 中确认 API Key 填写正确。
 - 检查 `llm_model` 是否为所选提供商支持的有效模型名称。
 
 ## 贡献指南

@@ -110,7 +110,7 @@ the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
 2. In the PCB editor or schematic editor, go to **Tools → External Plugins → Refresh Plugins**
 3. The **KiCad AI Assistant** plugin will appear in the plugin list
 4. Click it to open the chat panel
-5. Enter your LLM API key in **Options → Settings** if your endpoint requires one
+5. Enter your LLM API key in **Server → Settings** if your endpoint requires one
 
 ## Configuration
 
@@ -121,7 +121,7 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `llm_provider` | `openai`, `anthropic`, or `ollama` | `openai` |
+| `llm_provider` | `openai`, `anthropic`, `ollama`, or `bedrock` | `openai` |
 | `llm_api_key` | API key; optional for unauthenticated compatible endpoints | (empty) |
 | `llm_model` | Model name | `gpt-4o` |
 | `llm_base_url` | Custom OpenAI, Anthropic, or Ollama-compatible endpoint URL | (uses provider default) |
