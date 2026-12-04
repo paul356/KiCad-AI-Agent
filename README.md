@@ -297,6 +297,8 @@ kcaa
 | `connect_points_with_wire` | Route a smart orthogonal wire between two points |
 | `connect_pins_with_wire` | Connect two symbol pins with a wire |
 | `delete_wire_from_schematic` | Remove wire segments by endpoints |
+| `delete_junctions_from_schematic` | Remove junction dots by coordinate |
+| `prune_orphan_junctions` | Delete unreferenced junction dots (no pin or label, at most one wire or bus) |
 | `add_label_to_schematic` | Add a local net label |
 | `list_labels_in_schematic` | List all local net labels |
 | `delete_label_from_schematic` | Delete net labels |

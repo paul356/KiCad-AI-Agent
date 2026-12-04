@@ -2687,6 +2687,101 @@ class TestToolPolicyRegistry:
                 assert policy.path_arg is not None, f"{name}: auto_snapshot requires path_arg"
 
 
+class TestDryRunPolicy:
+    """A truthy ``dry_run_arg`` makes a mutation policy side-effect free."""
+
+    @staticmethod
+    def _project(tmp_path, monkeypatch):
+        sch = tmp_path / "board.kicad_sch"
+        pro = tmp_path / "board.kicad_pro"
+        sch.write_text("(kicad_sch)\n")
+        pro.write_text("{}\n")
+        state_file = tmp_path / "project_state.json"
+        record = pstate.build_record(str(pro))
+        assert record is not None
+        assert pstate.write_state(str(state_file), record)
+        monkeypatch.setenv(pstate.PROJECT_STATE_ENV, str(state_file))
+        return str(sch), str(pro)
+
+    def test_default_dry_run_skips_snapshot_and_dirty(self, tmp_path, monkeypatch):
+        sch, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "dry_run": True, "candidates": []}
+            result = client._execute_tool_with_policy(
+                "prune_orphan_junctions", {"schematic_path": sch}, state, None
+            )
+
+        assert result["success"] is True
+        assert [c.args[1] for c in mock_call.call_args_list] == ["prune_orphan_junctions"]
+        assert state.dirty_paths == set()
+        assert state.snapshotted_paths == set()
+
+    def test_dry_run_false_still_snapshots_and_marks_dirty(self, tmp_path, monkeypatch):
+        sch, pro = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": True},  # save_document
+                {"success": True, "version_id": "v1"},  # save_project_version
+                {"success": True, "dry_run": False, "deleted_count": 0},
+            ]
+            result = client._execute_tool_with_policy(
+                "prune_orphan_junctions",
+                {"schematic_path": sch, "dry_run": False},
+                state,
+                None,
+            )
+
+        assert result["success"] is True
+        assert [c.args[1] for c in mock_call.call_args_list] == [
+            "save_document",
+            "save_project_version",
+            "prune_orphan_junctions",
+        ]
+        assert state.dirty_paths == {sch}
+        assert (pro, os.path.abspath(sch)) in state.snapshotted_paths
+
+    def test_string_false_dry_run_is_a_real_write(self, tmp_path, monkeypatch):
+        # pydantic coerces "false" to False at the MCP layer, so the client
+        # must not skip the snapshot for it.
+        sch, pro = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": True},  # save_document
+                {"success": True, "version_id": "v1"},  # save_project_version
+                {"success": True, "dry_run": False},
+            ]
+            client._execute_tool_with_policy(
+                "prune_orphan_junctions",
+                {"schematic_path": sch, "dry_run": "false"},
+                state,
+                None,
+            )
+
+        assert [c.args[1] for c in mock_call.call_args_list] == [
+            "save_document",
+            "save_project_version",
+            "prune_orphan_junctions",
+        ]
+        assert state.dirty_paths == {sch}
+        assert (pro, os.path.abspath(sch)) in state.snapshotted_paths
+
+    def test_only_exact_true_is_a_dry_run(self):
+        policy = TOOL_POLICIES["prune_orphan_junctions"]
+        assert llm_client.tool_call_is_dry_run(policy, {}) is True
+        assert llm_client.tool_call_is_dry_run(policy, {"dry_run": True}) is True
+        for value in ("true", "false", False, 0, 1, None):
+            assert llm_client.tool_call_is_dry_run(policy, {"dry_run": value}) is False
+
+
 # ---------------------------------------------------------------------------
 # OpenAI-compatible endpoint and HTTPS fallback tests
 # ---------------------------------------------------------------------------
@@ -6643,6 +6738,50 @@ class TestAnnotateStaleQueries:
         client._annotate_stale_queries()
         tc1_result = [m for m in client._history if m.get("tool_call_id") == "tc1"][0]
         assert not tc1_result["content"].startswith(_STALE_MARKER)
+
+    def _prune_history(self, dry_run):
+        args = {"schematic_path": "f.kicad_sch"}
+        if dry_run is not None:
+            args["dry_run"] = dry_run
+        return [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "q1", "extract_schematic_netlist", args={"schematic_path": "f.kicad_sch"}
+                    )
+                ],
+            },
+            {"role": "tool", "tool_call_id": "q1", "content": '{"nets":{}}'},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("m1", "prune_orphan_junctions", args)],
+            },
+            {"role": "tool", "tool_call_id": "m1", "content": "{}"},
+        ]
+
+    def test_default_dry_run_prune_does_not_invalidate_netlist(self):
+        client = _make_client()
+        client._history = self._prune_history(None)  # default dry_run=True
+        client._annotate_stale_queries()
+        q1 = [m for m in client._history if m.get("tool_call_id") == "q1"][0]
+        assert not q1["content"].startswith(_STALE_MARKER)
+
+    def test_real_prune_still_invalidates_netlist(self):
+        client = _make_client()
+        client._history = self._prune_history(False)
+        client._annotate_stale_queries()
+        q1 = [m for m in client._history if m.get("tool_call_id") == "q1"][0]
+        assert q1["content"].startswith(_STALE_MARKER)
+
+    def test_string_false_prune_still_invalidates_netlist(self):
+        client = _make_client()
+        client._history = self._prune_history("false")
+        client._annotate_stale_queries()
+        q1 = [m for m in client._history if m.get("tool_call_id") == "q1"][0]
+        assert q1["content"].startswith(_STALE_MARKER)
 
 
 class TestToolDirectRequest:

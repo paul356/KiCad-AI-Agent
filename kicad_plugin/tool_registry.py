@@ -21,6 +21,11 @@ class ToolPolicy:
     auto_snapshot: bool = False
     track_snapshot: bool = False
     mark_dirty: bool = False
+    # Argument name that, when truthy, makes the call read-only in effect:
+    # snapshotting, dirty marking and stale-result annotation are skipped.
+    # An absent argument counts as truthy — the tool's own default is a
+    # dry run; only an explicit false enables the side effects.
+    dry_run_arg: str | None = None
     clear_dirty_paths_arg: str | None = None
     # Optional hook run *after* the MCP tool returns, on the plugin side.
     # Receives the MCP result dict; returns the (possibly modified) result.
@@ -186,6 +191,19 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         path_arg="schematic_path",
         auto_snapshot=True,
         mark_dirty=True,
+    ),
+    "delete_junctions_from_schematic": ToolPolicy(
+        kind="file_mutation",
+        path_arg="schematic_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "prune_orphan_junctions": ToolPolicy(
+        kind="file_mutation",
+        path_arg="schematic_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
     ),
     # PCB library/index tools
     "add_footprints_to_pcb": ToolPolicy(

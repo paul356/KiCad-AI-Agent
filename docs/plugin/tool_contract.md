@@ -50,6 +50,8 @@
 | `connect_pins_with_wire` | `wire_edit_tools` | Connect two component pins automatically, resolving their schematic positions |
 | `connect_points_with_wire` | `wire_edit_tools` | Draw an orthogonal wire between two raw coordinates, placing a junction at an existing wire endpoint or on a wire's interior (splitting the wire there) |
 | `delete_wire_from_schematic` | `wire_edit_tools` | Remove a wire segment matching given start/end coordinates |
+| `delete_junctions_from_schematic` | `wire_edit_tools` | Remove junction dots matching given coordinates |
+| `prune_orphan_junctions` | `wire_edit_tools` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
 
 ---
 
@@ -587,6 +589,24 @@ Routing is orthogonal (horizontal-vertical). If an endpoint lies on the interior
 #### `delete_wire_from_schematic(schematic_path, start_x, start_y, end_x, end_y)`
 
 **Purpose:** Removes a wire segment whose start and end coordinates match the given values (within floating-point tolerance). Use `extract_schematic_netlist` with `include_wire_topology=True` to obtain exact wire coordinates before calling.
+
+---
+
+#### `delete_junctions_from_schematic(schematic_path, points, tolerance=0.01)`
+
+**Purpose:** Removes every junction dot that coincides with one of `points` (a list of `{"x", "y"}` dicts in mm) within `tolerance`. A point reports as found when at least one junction matches it; all junctions at a matching coordinate are removed. Use it to clear dots left behind after `delete_wire_from_schematic`.
+
+**Success response:** `{"success": true, "deleted_count": n, "deleted": [{"x", "y"}, ...], "file_modified": "...", "backup_path": "..."}` — `"not_found": [indices]` is present only when at least one point matched nothing. When no point matches, the file is left untouched and the response is `{"error": "...", "not_found": [indices]}`.
+
+---
+
+#### `prune_orphan_junctions(schematic_path, dry_run=True)`
+
+**Purpose:** Scans every junction and deletes one only when **both** conditions hold (within 0.01 mm): no symbol pin, power-symbol pin, local/global/hierarchical net label, or hierarchical sheet pin lies at the point; and at most one wire or bus segment touches it, counting a segment once whether an endpoint is there or its interior passes through.
+
+Everything else is kept. The rule is deliberately conservative because KiCad can attach a conductor *mid-segment*, where the junction is the only thing making the connection: a pin landing on a wire's interior, two wires crossing with a junction, a bus T, and a wire ending on another wire's interior all have at most one endpoint at the point. Even two collinear wire ends are kept — a leftover dot is harmless, a broken net is not.
+
+`dry_run=True` (default) returns `candidates` (`{x, y, wires, buses, has_pin, has_label}`, only for junctions that would be deleted) and `junction_count` without writing the file or a backup. `dry_run=False` also returns `deleted_count`, `deleted`, `file_modified`, and `backup_path`, and writes only when at least one junction is removed.
 
 ---
 
