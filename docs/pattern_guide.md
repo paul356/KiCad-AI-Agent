@@ -17,7 +17,7 @@ The circuit pattern recognition functionality allows you to:
 |------|---------------|
 | Identify patterns in a schematic | `Identify circuit patterns in my schematic at /path/to/schematic.kicad_sch` |
 | Identify patterns in a project | `Analyze circuit patterns in my KiCad project at /path/to/project.kicad_pro` |
-| Get a report of identified patterns | `Show me the circuit patterns in my KiCad project at /path/to/project.kicad_pro` |
+| Summarize identified patterns | `Summarize the circuit patterns in my KiCad project at /path/to/project.kicad_pro` |
 | Find specific patterns | `Find all power supply circuits in my schematic at /path/to/schematic.kicad_sch` |
 
 ## Using Pattern Recognition Features
@@ -45,20 +45,6 @@ Analyze circuit patterns in my KiCad project at /path/to/project.kicad_pro
 ```
 
 This will find the schematic associated with your project and perform pattern recognition on it.
-
-### Viewing Pattern Reports
-
-For a formatted report of identified patterns:
-
-```
-Show me the circuit patterns in my KiCad project at /path/to/project.kicad_pro
-```
-
-This will load the `kicad://patterns/project/path/to/project.kicad_pro` resource, showing:
-- A summary of all identified patterns
-- Detailed information for each pattern type
-- Component references and values
-- Additional characteristics specific to each pattern type
 
 ### Searching for Specific Pattern Types
 

@@ -3,8 +3,9 @@ MCP server creation and configuration.
 
 Two server profiles are supported, selected via the KICAD_MCP_PROFILE environment variable:
 
-  full   (default) — registers all tools, resources, and prompts. Intended for
-                     standalone MCP clients such as Claude Desktop.
+  full   (default) — registers all tools. No prompts or resources are exposed
+                     in either profile. Intended for standalone MCP clients
+                     such as Claude Desktop.
 
   plugin            — registers the skip-based schematic/PCB editing tools
                      plus the ``get_project_structure`` query tool. No
@@ -145,37 +146,19 @@ def _register_plugin_profile(mcp: FastMCP) -> None:
 
 
 def _register_full_profile(mcp: FastMCP) -> None:
-    """Register all tools, resources, and prompts for the full profile.
+    """Register all tools for the full profile.
 
     Full-profile imports are deferred here so that kicad-cli-dependent modules
     are never loaded when the server runs in plugin mode.
     """
-    logging.info("Registering full profile: all tools, resources, and prompts")
+    logging.info("Registering full profile: all tools")
 
-    from kcaa.prompts.bom_prompts import register_bom_prompts
-    from kcaa.prompts.drc_prompt import register_drc_prompts
-    from kcaa.prompts.pattern_prompts import register_pattern_prompts
-    from kcaa.prompts.templates import register_prompts
-    from kcaa.resources.bom_resources import register_bom_resources
-    from kcaa.resources.drc_resources import register_drc_resources
-    from kcaa.resources.files import register_file_resources
-    from kcaa.resources.netlist_resources import register_netlist_resources
-    from kcaa.resources.pattern_resources import register_pattern_resources
-    from kcaa.resources.projects import register_project_resources
     from kcaa.tools.analysis_tools import register_analysis_tools
     from kcaa.tools.bom_tools import register_bom_tools
     from kcaa.tools.drc_tools import register_drc_tools
     from kcaa.tools.export_tools import register_export_tools
     from kcaa.tools.pattern_tools import register_pattern_tools
     from kcaa.tools.project_tools import register_project_tools
-
-    # Resources
-    register_project_resources(mcp)
-    register_file_resources(mcp)
-    register_drc_resources(mcp)
-    register_bom_resources(mcp)
-    register_netlist_resources(mcp)
-    register_pattern_resources(mcp)
 
     # Tools
     register_project_tools(mcp)
@@ -206,19 +189,13 @@ def _register_full_profile(mcp: FastMCP) -> None:
     register_skill_tools(mcp)
     register_version_tools(mcp)
 
-    # Prompts
-    register_prompts(mcp)
-    register_drc_prompts(mcp)
-    register_bom_prompts(mcp)
-    register_pattern_prompts(mcp)
-
 
 def create_server(profile: ServerProfile = "full") -> FastMCP:
     """Create and configure the KiCad MCP server.
 
     Args:
         profile: Server capability profile.
-            "full"   — all tools, resources, and prompts (default; for Claude Desktop etc.)
+            "full"   — all tools; no resources or prompts (default; for Claude Desktop etc.)
             "plugin" — plugin-facing profile: skip-based schematic/PCB editing
                        tools plus the get_project_structure query tool; no
                        resources, no prompts, no kicad-cli-dependent tools.

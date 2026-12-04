@@ -226,7 +226,7 @@ See [Implementation Notes](#implementation-notes) for the chosen workaround.
     2. Run `run_drc_via_ipc()` (Phase 0).
     3. If new violations found compared to pre-route DRC snapshot:
        - Append a summary entry to the conversation log: "Auto Route introduced N new violations: ..."
-       - Offer to run `fix_drc_violations` prompt or roll back.
+       - Offer to fix the violations or roll back.
     4. If violations decreased or unchanged → log success.
 
 - [x] **2.3 Autoroute constraint UI hint**

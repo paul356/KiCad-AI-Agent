@@ -100,7 +100,7 @@ These tools exist and are registered by the full profile, but the plugin profile
 
 ---
 
-### 1.3 Remove from the plugin-facing profile (8 tools)
+### 1.3 Remove from the plugin-facing profile (7 tools)
 
 These tools are excluded from the plugin profile: they depend on `kicad-cli` subprocesses, perform OS-level actions that belong to KiCad itself, or serve use cases not relevant to the plugin.
 
@@ -108,7 +108,6 @@ These tools are excluded from the plugin profile: they depend on `kicad-cli` sub
 |------|--------|--------|
 | `open_project` | `project_tools.py` | Uses OS-level `open`/`xdg-open`; KiCad plugin manages project lifecycle |
 | `validate_project` | `analysis_tools.py` | Superseded by netlist inspection; unclear CLI dependency |
-| `get_drc_history` | `drc_tools.py` | Tool no longer exists; the resource helper is not a plugin tool |
 | `generate_pcb_thumbnail` | `export_tools.py` | `kicad-cli` dependent |
 | `analyze_bom` | `bom_tools.py` | `kicad-cli` dependent |
 | `export_bom_csv` | `bom_tools.py` | `kicad-cli` dependent |
@@ -117,64 +116,11 @@ These tools are excluded from the plugin profile: they depend on `kicad-cli` sub
 
 ---
 
-## 2. Resources
-
-**All resources are deferred from the plugin-facing profile.**
-
-MCP resources are designed for MCP-client-driven browsing (e.g., Claude Desktop). The plugin profile is tools-only; the LLM gets data through tool calls, not resource URIs.
-
-| Resource URI | Module | Reason Deferred |
-|-------------|--------|----------------|
-| `kicad://schematic/{schematic_path}` | `resources/files.py` | Replaced by `extract_schematic_netlist` tool |
-| `kicad://project/{project_path}` | `resources/projects.py` | Replaced by plugin context bridge |
-| `kicad://netlist/{schematic_path}` | `resources/netlist_resources.py` | Replaced by `extract_schematic_netlist` tool |
-| `kicad://project_netlist/{project_path}` | `resources/netlist_resources.py` | Replaced by `extract_schematic_netlist`, which walks the full sheet hierarchy |
-| `kicad://component/{schematic_path}/{component_ref}` | `resources/netlist_resources.py` | Replaced by `find_component_connections` tool |
-| `kicad://bom/{project_path}` | `resources/bom_resources.py` | BOM features deferred |
-| `kicad://bom/{project_path}/csv` | `resources/bom_resources.py` | BOM features deferred |
-| `kicad://bom/{project_path}/json` | `resources/bom_resources.py` | BOM features deferred |
-| `kicad://drc/history/{project_path}` | `resources/drc_resources.py` | DRC features deferred |
-| `kicad://drc/{project_path}` | `resources/drc_resources.py` | DRC features deferred |
-| `kicad://patterns/{schematic_path}` | `resources/pattern_resources.py` | Pattern features deferred |
-| `kicad://patterns/project/{project_path}` | `resources/pattern_resources.py` | Pattern features deferred |
-
----
-
-## 3. Prompts
-
-**All prompts are deferred from the plugin-facing profile.**
-
-MCP prompts are designed for standalone MCP clients (e.g., Claude Desktop) where the client selects a prompt to drive the conversation. The plugin owns the system prompt and conversation flow directly; pre-built MCP prompts are not used.
-
-| Prompt | Module | Category |
-|--------|--------|---------|
-| `create_new_component` | `prompts/templates.py` | General |
-| `debug_pcb_issues` | `prompts/templates.py` | PCB |
-| `pcb_manufacturing_checklist` | `prompts/templates.py` | PCB |
-| `fix_drc_violations` | `prompts/drc_prompt.py` | DRC |
-| `custom_design_rules` | `prompts/drc_prompt.py` | DRC |
-| `analyze_components` | `prompts/bom_prompts.py` | BOM |
-| `cost_estimation` | `prompts/bom_prompts.py` | BOM |
-| `bom_export_help` | `prompts/bom_prompts.py` | BOM |
-| `component_sourcing` | `prompts/bom_prompts.py` | BOM |
-| `bom_comparison` | `prompts/bom_prompts.py` | BOM |
-| `analyze_circuit_patterns` | `prompts/pattern_prompts.py` | Pattern |
-| `analyze_power_supplies` | `prompts/pattern_prompts.py` | Pattern |
-| `analyze_sensor_interfaces` | `prompts/pattern_prompts.py` | Pattern |
-| `analyze_microcontroller_connections` | `prompts/pattern_prompts.py` | Pattern |
-| `find_and_improve_circuits` | `prompts/pattern_prompts.py` | Pattern |
-| `compare_circuit_patterns` | `prompts/pattern_prompts.py` | Pattern |
-| `explain_circuit_function` | `prompts/pattern_prompts.py` | Pattern |
-
----
-
-## 4. Summary
+## 2. Summary
 
 | Category | Keep | Defer | Remove |
 |----------|------|-------|--------|
-| Tools | 35 | 1 | 8 |
-| Resources | 0 | 12 | 0 |
-| Prompts | 0 | 17 | 0 |
-| **Total** | **35** | **30** | **8** |
+| Tools | 35 | 1 | 7 |
+| **Total** | **35** | **1** | **7** |
 
 Section 1.1 holds 35 tools: 21 come from the original milestone-1 list — 18 keep their names and 3 were renamed in `820c1b9` (`set_symbol_property`, `list_symbol_properties`, `delete_symbol_property`). `create_symbol` and `connect_points_with_wire` came later (making 23 from that surface), as did the seven symbol- and footprint-library tools, the two pin-editing tools `update_library_symbol_pin` and `update_schematic_symbol_pin`, the definition-refresh tool `update_schematic_symbol_from_library`, and `get_project_structure` and `run_drc_check` were reclassified from §1.2/§1.3 once the plugin profile started exposing them.

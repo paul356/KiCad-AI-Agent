@@ -40,47 +40,6 @@ The tool will:
 - Save the results to your DRC history
 - Compare with previous runs (if available)
 
-### Viewing DRC Reports
-
-There are two ways to view DRC information:
-
-#### Current DRC Report
-
-To view the current DRC status of your project:
-
-```
-Show me the DRC report for /Users/username/Documents/KiCad/my_project/my_project.kicad_pro
-```
-
-This will load the `kicad://drc/project_path` resource, showing:
-- Total number of violations
-- Categorized list of issues
-- Violation details with locations
-- Recommendations for fixing common issues
-
-#### DRC History
-
-To see how your project's DRC status has changed over time:
-
-```
-Show me the DRC history for /Users/username/Documents/KiCad/my_project/my_project.kicad_pro
-```
-
-This will load the `kicad://drc/history/project_path` resource, showing:
-- A visual trend of violations over time
-- Table of all DRC check runs
-- Comparison between first and most recent checks
-- Progress indicators
-
-### Getting Help with DRC Issues
-
-If you need help understanding or fixing DRC violations, use the "Fix DRC Violations" prompt template:
-
-1. Click on the prompt templates button in Claude Desktop
-2. Select "Fix DRC Violations"
-3. Fill in the specifics about your DRC issues
-4. Claude will provide guidance on resolving the violations
-
 ## Understanding DRC Results
 
 ### Violation Categories
@@ -106,15 +65,6 @@ The DRC history feature tracks your progress over time, helping you:
 - Document your design improvements
 
 ## Advanced Usage
-
-### Custom Design Rules
-
-If your project has specific requirements, you can use the "Custom Design Rules" prompt template to get help creating specialized rules for:
-
-- High-voltage circuits
-- High-current paths
-- RF design constraints
-- Specialized manufacturing requirements
 
 ### Integrating with KiCad
 
