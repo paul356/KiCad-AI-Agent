@@ -162,7 +162,7 @@ The short version of these instructions also ships inside the plugin zip (`kicad
 3. Go to **Preferences → Plugins** and enable **Enable KiCad API**. The panel needs this IPC socket for **Reload PCB** and the `update_pcb_from_schematic` tool; without it those two fail, while file-based editing keeps working. This package does not declare the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
 4. Go to **Tools → External Plugins → Refresh Plugins**.
 5. Click **KiCad AI Assistant** in the plugin list to open the chat panel.
-6. Go to **Options → Settings** and enter your LLM API key.
+6. Go to **Server → Settings** and enter your LLM API key.
 
 The panel publishes the open project from the PCB editor. Editing tools that
 need a project (including the automatic pre-edit snapshots) therefore require
@@ -172,11 +172,15 @@ Save the project and open its PCB editor, then retry.
 
 ## Configuration
 
-Plugin settings are stored in the KiCad user config directory:
+Plugin settings are stored in the KiCad user config directory, under `kicad/<ver>/kcaa/`:
 
-Settings file: `~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Linux: `~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- macOS: `~/Library/Preferences/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Windows: `%APPDATA%\kicad\10.0\kcaa\kicad_ai_assistant.json`
 
-All settings can be changed through **Options → Settings** in the plugin panel:
+The file is created the first time you save the settings dialog, so its absence before that is normal.
+
+All settings can be changed through **Server → Settings** in the plugin panel:
 
 | Setting | Description | Default |
 |---------|-------------|---------|
@@ -516,7 +520,7 @@ kcaa/
 - This is a current KiCad IPC limitation. Use **File → Reload** or press **Ctrl+Z / Ctrl+Y** to trigger a refresh in the schematic editor.
 
 **LLM API errors:**
-- Confirm the API key is correct in **Options → Settings**.
+- Confirm the API key is correct in **Server → Settings**.
 - Check that `llm_model` is a valid model name for your chosen provider.
 
 ## Contributing

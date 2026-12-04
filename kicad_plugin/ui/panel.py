@@ -982,9 +982,14 @@ if _WX_AVAILABLE:
             menu_bar.Append(tools_menu, "&Tools")
 
             # Server menu (merged from Options + Backend)
+            self._menu_settings_id = wx.NewIdRef()
             self._menu_restart_id = wx.NewIdRef()
             server_menu = wx.Menu()
-            server_menu.Append(wx.ID_PREFERENCES, "&Settings\tCtrl+,")
+            # wxWidgets on macOS hides menu items using the stock preferences
+            # id and merges them into the application menu, which belongs to
+            # the KiCad host process — the plugin must use its own id to keep
+            # the item visible.
+            server_menu.Append(self._menu_settings_id, "&Settings\tCtrl+,")
             server_menu.AppendSeparator()
             server_menu.Append(self._menu_restart_id, "Restart Backend")
             menu_bar.Append(server_menu, "&Server")
@@ -1017,7 +1022,7 @@ if _WX_AVAILABLE:
             self._prompt_grip.Bind(wx.EVT_LEFT_UP, self._on_prompt_grip_up)
             self._prompt_grip.Bind(wx.EVT_LEFT_DCLICK, self._on_prompt_grip_dclick)
             self._prompt_grip.Bind(wx.EVT_MOUSE_CAPTURE_LOST, self._on_prompt_grip_capture_lost)
-            self.Bind(wx.EVT_MENU, self._on_settings, id=wx.ID_PREFERENCES)
+            self.Bind(wx.EVT_MENU, self._on_settings, id=self._menu_settings_id)
             self.Bind(wx.EVT_MENU, self._on_new_session, id=self._menu_new_session_id)
             self.Bind(wx.EVT_MENU, self._on_load_session, id=self._menu_load_session_id)
             self.Bind(wx.EVT_MENU, self._on_restart, id=self._menu_restart_id)
