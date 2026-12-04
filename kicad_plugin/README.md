@@ -148,7 +148,7 @@ See `docs/plugin/tool_contract.md` for full documentation.
 
 ## Development
 
-To test the plugin outside KiCad:
+To exercise the plugin outside KiCad, use a **source checkout** — this snippet imports `kicad_plugin.*` and uses the checkout's `.venv`:
 
 ```bash
 cd /path/to/kcaa
@@ -160,3 +160,5 @@ mgr = ServerManager(s)
 print('Settings:', s)
 "
 ```
+
+An **installed plugin directory** has a different layout: the directory itself is the package (`__init__.py`, `settings.py`, `server_manager.py`, `ui/` directly at the top level, with no `kicad_plugin` subpackage). The checkout command above therefore fails there with `ModuleNotFoundError: No module named 'kicad_plugin'`; launch the plugin through KiCad instead.
