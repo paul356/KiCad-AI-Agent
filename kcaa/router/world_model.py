@@ -63,6 +63,7 @@ class Obstacle:
     net: str | None
     kind: ObstacleKind
     ref: str | None = None  # footprint reference for diagnostics
+    name: str | None = None  # pad name for diagnostics (kind == "pad")
     track_centerline: tuple[tuple[float, float], tuple[float, float]] | None = None
     track_width: float | None = None
 
@@ -129,13 +130,14 @@ def build_world_model(
             # NPTH drill holes are real copper-free regions on every
             # layer and block routing on all layers.
             fp_x, fp_y, fp_rot = _node_at3(item)
+            fp_ref = _footprint_ref(item)
             for sub in item:
                 if not _is_list(sub) or str(sub[0]) != "pad":
                     continue
                 obs = _npth_obstacle(sub, fp_x, fp_y, fp_rot)
                 if obs is not None:
                     model.obstacles.append(obs)
-                obs = _pad_obstacle(sub, fp_x, fp_y, fp_rot, net_filter)
+                obs = _pad_obstacle(sub, fp_x, fp_y, fp_rot, net_filter, ref=fp_ref)
                 if obs is not None:
                     model.obstacles.append(obs)
         elif tag == "segment":
@@ -192,6 +194,23 @@ def _get_layer_str(node: list[Any]) -> str | None:
         if _is_list(sub) and _sym(sub[0]) == "layer" and len(sub) >= 2:
             v = sub[1]
             return _sym(v)
+    return None
+
+
+def _footprint_ref(node: list[Any]) -> str | None:
+    """Return a footprint's reference designator, or ``None``.
+
+    Accepts the ``(property "Reference" "R5" ...)`` form used by KiCad 8+
+    and the legacy ``(fp_text reference "R5" ...)`` form.
+    """
+    for sub in node:
+        if not _is_list(sub):
+            continue
+        tag = _sym(sub[0])
+        if tag == "property" and len(sub) >= 3 and _sym(sub[1]) == "Reference":
+            return _sym(sub[2])
+        if tag == "fp_text" and len(sub) >= 3 and _sym(sub[1]) == "reference":
+            return _sym(sub[2])
     return None
 
 
@@ -423,6 +442,8 @@ def _pad_obstacle(
     fp_y: float,
     fp_rot: float,
     net_filter: str | None,
+    *,
+    ref: str | None = None,
 ) -> Obstacle | None:
     """Build a pad obstacle for SMD / THT pads (not NPTH).
 
@@ -492,12 +513,14 @@ def _pad_obstacle(
     if poly.is_empty or not poly.is_valid:
         return None
 
+    pad_name = _sym(pad_node[1]) if len(pad_node) >= 2 else None
     return Obstacle(
         shape=poly,
         layers=copper_layers,
         net=pad_net,
         kind="pad",
-        ref=None,
+        ref=ref,
+        name=pad_name or None,
     )
 
 

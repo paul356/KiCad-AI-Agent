@@ -1050,6 +1050,21 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
         via_anchors: set[tuple[float, float]] = set()
         fillet_excluded: set[tuple[float, float]] = set()
 
+        # The world model above was built with ``net_filter=req.net``: the
+        # route's own copper is absent so the route may touch/terminate on
+        # it.  A track *shoved* by this route is foreign to that copper and
+        # must keep DRC clearance from it, so the route-net copper is
+        # re-assembled here (unfiltered world, one build) and handed to the
+        # shove stage + final audit as fixed obstacles per layer.  Without
+        # this a pushed foreign track can land on the route's own pads,
+        # tracks, or vias — including a route endpoint pad, which is
+        # otherwise exempted from ``engine_obstacles`` entirely — and the
+        # final audit never sees the collision.
+        model_all = build_world_model(req.pcb_path, data=data)
+        same_net_fixed: list[Obstacle] = [
+            o for o in model_all.obstacles if req.net is not None and o.net == req.net
+        ]
+
         def run_leg(
             start_pt: tuple[float, float],
             end_pt: tuple[float, float],
@@ -1104,6 +1119,12 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                         kind="via",
                     )
                 )
+            # Route-net copper (pads incl. endpoint pads, tracks, vias) is
+            # filtered out of ``engine_obstacles`` so the route may touch
+            # it; it is still real copper that every *shoved* foreign track
+            # must clear (the audit exempts same-net pairs, so the route
+            # line itself is unaffected).
+            extra_fixed.extend(o for o in same_net_fixed if layer in o.layers)
             try:
                 eng = route_engine(
                     start_pt,
@@ -1324,11 +1345,13 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     # The hull set and audit are single-layer: only this
                     # layer's foreign-net displaced tracks may veto.
                     layer_moved = moved_pairs_for_layer(moved_pairs, layer, req.net)
+                    layer_extra = [o for o in same_net_fixed if layer in o.layers]
 
                     def audit_candidate(
                         cand: list[tuple[float, float]],
                         obstacles=run_obstacles,
                         moved=layer_moved,
+                        extra=layer_extra,
                     ) -> bool:
                         try:
                             _audit_final_copper(
@@ -1336,7 +1359,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                                 width=width,
                                 net=req.net,
                                 obstacles=obstacles,
-                                extra_fixed=(),
+                                extra_fixed=extra,
                                 moved_pairs=moved,
                                 orig_obstacle_ids=moved_origin_ids,
                                 clearance=clearance,
@@ -1959,6 +1982,10 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                         )
                     )
             # corner_mode fixed at entry: mitered45.
+            # Route-net copper (see ``same_net_fixed``): same-net to the
+            # route (the audit waives the route line against it) but hard
+            # copper for every shoved foreign track.
+            same_net_layer_fixed = [o for o in same_net_fixed if start_layer in o.layers]
             try:
                 eng = route_engine(
                     pad_a_xy,
@@ -1968,6 +1995,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     clearance=clearance,
                     corner_mode=corner_mode,
                     max_shove_depth=shove_depth,
+                    extra_fixed=same_net_layer_fixed,
                     net=req.net,
                     board_outline=model.board_outline,
                 )
@@ -2095,7 +2123,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 clearance,
                 req.net,
                 engine_obstacles,
-                [],
+                same_net_layer_fixed,
                 moved_pairs,
                 eng.orig_obstacle_ids,
                 req,

@@ -2226,6 +2226,18 @@ def _family_hull(shape, margin: float) -> Polygon:
     return hull
 
 
+def _obstacle_desc(o: Obstacle) -> str:
+    """Human-readable obstacle identity for DRC failure messages.
+
+    Pads carry their footprint reference and pad name (``pad R5.1``) so a
+    failed audit names the exact copper that was hit, not just its kind.
+    """
+    ident = ".".join(part for part in (o.ref, o.name) if part)
+    if ident:
+        return f"{o.kind} {ident} (net {o.net})"
+    return f"{o.kind} (net {o.net})"
+
+
 def _audit_final_copper(
     out_path: Sequence[tuple[float, float]],
     width: float,
@@ -2256,12 +2268,12 @@ def _audit_final_copper(
         for _orig, disp in moved_pairs
     ]
     world: list[tuple[Polygon, str | None, str]] = [
-        (o.shape, o.net, f"{o.kind} (net {o.net})")
+        (o.shape, o.net, _obstacle_desc(o))
         for o in obstacles
         if (o.shape is not None and not o.shape.is_empty and id(o) not in orig_obstacle_ids)
     ]
     world.extend(
-        (o.shape, o.net, f"{o.kind} (net {o.net})")
+        (o.shape, o.net, _obstacle_desc(o))
         for o in extra_fixed
         if o.shape is not None and not o.shape.is_empty
     )

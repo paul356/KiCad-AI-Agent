@@ -322,6 +322,30 @@ def crossing_board(tmp_path):
     return str(dest)
 
 
+@pytest.fixture
+def parallel_board(tmp_path):
+    """routable_board with the pads level plus one foreign-net GND track
+    running parallel just below the direct pad-to-pad line.
+
+    A track that *crosses* the route can only be shoved by walking round
+    a route endpoint — through that endpoint's pad — so the engine
+    correctly detours it instead.  A parallel intruder is pushed straight
+    sideways and exercises the shove write path without touching pad
+    copper.
+    """
+    dest = tmp_path / "parallel.kicad_pcb"
+    text = _CLEAR_BOARD.replace("(at 60.0 40.0 0.0)", "(at 60.0 30.5 0.0)")
+    text = text.replace('\t(net 1 "VCC")\n', '\t(net 1 "VCC")\n\t(net 2 "GND")\n')
+    seg = (
+        '\t(segment (start 35.0 30.2) (end 55.0 30.2) (width 0.25) (layer "F.Cu") (net 2 "GND"))\n'
+    )
+    text = text.rstrip()[:-1] + seg + ")"
+    dest.write_text(text, encoding="utf-8")
+    pro = tmp_path / "parallel.kicad_pro"
+    pro.write_text(_CLEAR_PRO, encoding="utf-8")
+    return str(dest)
+
+
 def _run(coro):
     """Run a tool call and normalize the MCP content return to a dict.
 
@@ -969,31 +993,31 @@ class TestAlgorithmDefaultByVision:
             )
         )
 
-    def test_shove_persists_displaced_gnd_track(self, tools, crossing_board):
+    def test_shove_persists_displaced_gnd_track(self, tools, parallel_board):
         """Non-dry-run: the original GND segment is REMOVED
         from the file and the displaced polyline is written back, so the
         committed board no longer contains a GND track crossing the new
         VCC line."""
-        result = self._route_vcc(tools, crossing_board)
+        result = self._route_vcc(tools, parallel_board)
         assert "error" not in result
         assert result["shoved"], "fixture must actually shove the GND track"
         # 1) original gone
-        gnd = self._gnd_segments(crossing_board)
+        gnd = self._gnd_segments(parallel_board)
         assert gnd, "displaced GND track must be present"
         assert not any(
-            abs(s["start"][0] - 40.0) <= 1e-6
-            and abs(s["start"][1] - 25.0) <= 1e-6
+            abs(s["start"][0] - 35.0) <= 1e-6
+            and abs(s["start"][1] - 30.2) <= 1e-6
             and abs(s["end"][0] - 55.0) <= 1e-6
-            and abs(s["end"][1] - 40.0) <= 1e-6
+            and abs(s["end"][1] - 30.2) <= 1e-6
             for s in gnd
-        ), "original GND segment (40,25)->(55,40) must be removed"
+        ), "original GND segment (35,30.2)->(55,30.2) must be removed"
         # 2) width/layer/net preserved
         for s in gnd:
             assert s["width"] == pytest.approx(0.25)
             assert s["layer"] == "F.Cu"
             assert s["net"] == "GND"
         # 3) no carried GND segment crosses the routed VCC line(s)
-        vcc = [(s["start"], s["end"]) for s in self._vcc_segments(crossing_board)]
+        vcc = [(s["start"], s["end"]) for s in self._vcc_segments(parallel_board)]
         assert vcc
         for s in gnd:
             line = (s["start"], s["end"])
@@ -1002,7 +1026,7 @@ class TestAlgorithmDefaultByVision:
                     f"GND segment {line} still crosses routed VCC {v}"
                 )
 
-    def test_shove_written_segments_cover_displaced_polyline(self, tools, crossing_board):
+    def test_shove_written_segments_cover_displaced_polyline(self, tools, parallel_board):
         """The written GND nodes coalesce the displaced hull polyline
         end-to-end: every intermediate vertex is absorbed into a
         collinear segment or a 45-degree-family corner chain, no vertex
@@ -1011,7 +1035,7 @@ class TestAlgorithmDefaultByVision:
         not the un-collapsed walkaround polyline.
         (Regression guard: a dense shove corner used to be written as
         one bitty segment per vertex pair.)"""
-        result = self._route_vcc(tools, crossing_board)
+        result = self._route_vcc(tools, parallel_board)
         assert "error" not in result
         assert result["shoved"]
         # points = chain PERSISTED to the file; source_points = the raw
@@ -1020,7 +1044,7 @@ class TestAlgorithmDefaultByVision:
         src = [tuple(p) for p in result["shoved"][0]["source_points"]]
         if len(src) < 3:
             return  # single-hop displacement: nothing to coalesce
-        nodes = self._gnd_nodes(crossing_board)
+        nodes = self._gnd_nodes(parallel_board)
         assert nodes, "displaced GND track must be present"
         # The reported chain must be exactly the file nodes' head-to-tail
         # vertex walk — the response reflects what is written, not the
@@ -1071,18 +1095,18 @@ class TestAlgorithmDefaultByVision:
         assert nodes[0]["start"] == src[0]
         assert nodes[-1]["end"] == src[-1]
 
-    def test_shove_dry_run_persists_nothing_but_reports_pairs(self, tools, crossing_board):
+    def test_shove_dry_run_persists_nothing_but_reports_pairs(self, tools, parallel_board):
         """dry_run=True: file byte-identical, shoved pairs still reported
         in the response (report-only, nothing written)."""
-        before = open(crossing_board, "rb").read()
-        result = self._route_vcc(tools, crossing_board, dry_run=True)
+        before = open(parallel_board, "rb").read()
+        result = self._route_vcc(tools, parallel_board, dry_run=True)
         assert "error" not in result
         assert result["dry_run"] is True
         assert result["shoved"], "dry_run must still report the pushed track"
-        assert open(crossing_board, "rb").read() == before
-        gnd = self._gnd_segments(crossing_board)
+        assert open(parallel_board, "rb").read() == before
+        gnd = self._gnd_segments(parallel_board)
         assert len(gnd) == 1
-        assert gnd[0]["start"] == (40.0, 25.0) and gnd[0]["end"] == (55.0, 40.0)
+        assert gnd[0]["start"] == (35.0, 30.2) and gnd[0]["end"] == (55.0, 30.2)
 
     def test_shove_failure_returns_error_with_evidence(self, tools, crossing_board, monkeypatch):
         """A shove-stage ShoveFailure must surface as
