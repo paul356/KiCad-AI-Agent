@@ -47,7 +47,7 @@ These are read-only tools. They must be used when the LLM is asked to add a comp
 | `list_symbol_properties` | Read all properties and the DNP/BOM/board/simulation flags of one or more components (batch) |
 | `delete_symbol_property` | Remove a custom property |
 | `move_component` | Shift a component by a delta, optionally per unit |
-| `add_label_to_schematic` | Add a net label at a position |
+| `add_label_to_schematic` | Add a local, global, or hierarchical net label at a position; justify follows the angle |
 | `list_labels_in_schematic` | Enumerate all labels in a schematic |
 | `delete_label_from_schematic` | Remove a label by text and position |
 

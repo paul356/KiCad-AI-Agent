@@ -293,7 +293,7 @@ kcaa
 | `delete_wire_from_schematic` | 按端点删除导线段 |
 | `delete_junctions_from_schematic` | 按坐标删除连接点（junction） |
 | `prune_orphan_junctions` | 删除没有引脚或标签连接、且最多只有一条导线或总线经过的孤立连接点 |
-| `add_label_to_schematic` | 添加局部网络标签 |
+| `add_label_to_schematic` | 在指定位置添加局部、全局或层次网络标签；justify 随角度自动设置 |
 | `list_labels_in_schematic` | 列出所有局部网络标签 |
 | `delete_label_from_schematic` | 删除网络标签 |
 | `add_no_connect` | 在引脚坐标处添加不连接（no-connect）标志 |

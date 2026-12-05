@@ -37,11 +37,13 @@ hier_tmpl = [
     [Symbol('shape'), Symbol(shape)],
     [Symbol('at'), x, y, angle],
     [Symbol('effects'), [Symbol('font'), [Symbol('size'), 1.27, 1.27]],
-     [Symbol('justify'), Symbol('left')]],
+     [Symbol('justify'), Symbol(justify)]],
     [Symbol('uuid'), Symbol(str(uuid.uuid4()))]
 ]
 lbl = sch.new_from_list(hier_tmpl)
 ```
+
+justify 由 `angle` 推导（0/90→`left`、180/270→`right`），见 `docs/plugin/tool_contract.md`。
 
 **迭代**：使用如下辅助函数安全迭代：
 
@@ -183,10 +185,12 @@ angle_exit = (angle_lib + 180) % 360
     [Symbol('shape'), Symbol('input')],
     [Symbol('at'), 0, 0, 0],
     [Symbol('effects'), [Symbol('font'), [Symbol('size'), 1.27, 1.27]],
-     [Symbol('justify'), Symbol('left')]],
+     [Symbol('justify'), Symbol(justify)]],
     [Symbol('uuid'), Symbol('HIERUUID')]
 ],
 ```
+
+justify 由 `angle` 推导（0/90→`left`、180/270→`right`），见 `docs/plugin/tool_contract.md`。
 
 ---
 
