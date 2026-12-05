@@ -98,6 +98,10 @@ def register_drc_tools(mcp: FastMCP) -> None:
         Only the fields provided in *rules* are modified.  A ``.bak``
         backup is created automatically.
 
+        If the project has no ``board.design_settings.rules`` section,
+        it is created from KiCad 10's default values before the requested
+        fields are applied — no need to open Board Setup in KiCad first.
+
         These are **global minimums** checked against all objects during
         DRC.  To change per-netclass working values, use ``set_net_class_rules``.
 
@@ -107,6 +111,9 @@ def register_drc_tools(mcp: FastMCP) -> None:
 
         Returns:
             Dictionary with ``updated`` list of changes and ``backup_path``.
+            When the rules section had to be created, the result also
+            contains ``bootstrapped: True`` and a ``warning`` stating that
+            KiCad defaults were used and should be reviewed.
         """
         if not os.path.exists(project_path):
             return {"success": False, "error": f"Project not found: {project_path}"}

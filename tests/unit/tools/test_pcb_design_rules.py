@@ -321,14 +321,151 @@ class TestUpdateDesignRules:
             bak_data = _json.load(f)
         assert bak_data["board"]["design_settings"]["rules"]["min_clearance"] == 0.2
 
-    def test_no_design_rules_section(self, tmp_path):
-        """Error when there's no board.design_settings.rules to update."""
+    def test_bootstraps_missing_rules_section(self, tmp_path):
+        """A project with design_settings but no rules section is bootstrapped."""
         pro = _write_pro_without_rules(str(tmp_path))
+        requested = {"min_clearance": 0.2, "min_track_width": 0.2, "min_resolved_spokes": 4}
+
+        result = update_design_rules_in_file(pro, requested)
+
+        assert result["success"] is True
+        assert result["bootstrapped"] is True
+        assert "KiCad 10 defaults" in result["warning"]
+        assert "min_clearance: default 0.0mm → 0.2mm" in result["updated"]
+        assert "min_track_width: default 0.2mm → 0.2mm" in result["updated"]
+        assert "min_resolved_spokes: default 2 → 4" in result["updated"]
+        assert os.path.exists(pro + ".bak")
+
+        with open(pro, encoding="utf-8") as f:
+            stored = json.load(f)["board"]["design_settings"]["rules"]
+        assert stored["min_clearance"] == 0.2
+        assert stored["min_track_width"] == 0.2
+        # Untouched fields keep KiCad's defaults.
+        assert stored["min_via_diameter"] == 0.5
+        assert stored["max_error"] == 0.005
+        # Integer-valued rules stay JSON integers.
+        assert stored["min_resolved_spokes"] == 4
+        assert isinstance(stored["min_resolved_spokes"], int)
+
+    def test_bootstrapped_rules_are_readable(self, tmp_path):
+        """The bootstrapped defaults are readable through the routing-facing API."""
+        pcb = _write_pcb(_PCB_SETUP_NO_DR, str(tmp_path))
+        pro = _write_pro_without_rules(str(tmp_path))
+
+        update_design_rules_in_file(pro, {"min_track_width": 0.2})
+
+        result = get_effective_design_rules_from_file(pcb)
+        assert result["success"] is True
+        # Comes from the default table, not from the update.
+        assert result["design_rules"]["min_clearance"] == 0.0
+        assert result["design_rules"]["min_track_width"] == 0.2
+        assert result["design_rules"]["min_via_size"] == 0.5
+        assert result["design_rules"]["min_through_drill"] == 0.3
+
+        # The router's clearance lookup must no longer deadlock on this project.
+        from kcaa.router.router import _default_clearance
+
+        _default_clearance(str(pcb), None)
+
+    def test_bootstrap_writes_full_default_table(self, tmp_path):
+        """Bootstrapping stores exactly the 17 KiCad defaults plus the update."""
+        pro = _write_pro_without_rules(str(tmp_path))
+        expected = {
+            "min_clearance": 0.0,
+            "min_connection": 0.0,
+            "min_track_width": 0.2,
+            "min_via_annular_width": 0.1,
+            "min_via_diameter": 0.5,
+            "min_through_hole_diameter": 0.3,
+            "min_microvia_diameter": 0.2,
+            "min_microvia_drill": 0.1,
+            "min_hole_to_hole": 0.25,
+            "min_hole_clearance": 0.25,
+            "min_silk_clearance": 0.0,
+            "min_groove_width": 0.0,
+            "min_resolved_spokes": 2,
+            "min_text_height": 0.8,
+            "min_text_thickness": 0.08,
+            "min_copper_edge_clearance": 0.5,
+            "max_error": 0.005,
+        }
+        assert len(expected) == 17
+
+        update_design_rules_in_file(pro, {"min_track_width": 0.3})
+
+        with open(pro, encoding="utf-8") as f:
+            stored = json.load(f)["board"]["design_settings"]["rules"]
+        assert set(stored) == set(expected)
+        assert stored == {**expected, "min_track_width": 0.3}
+
+    def test_bootstraps_missing_design_settings(self, tmp_path):
+        """A project with no design_settings block gets both levels created."""
+        pro = os.path.join(str(tmp_path), "test_board.kicad_pro")
+        with open(pro, "w", encoding="utf-8") as f:
+            json.dump({"board": {}}, f)
+
+        result = update_design_rules_in_file(pro, {"min_clearance": 0.25})
+
+        assert result["success"] is True
+        assert result["bootstrapped"] is True
+        with open(pro, encoding="utf-8") as f:
+            board = json.load(f)["board"]
+        assert isinstance(board["design_settings"], dict)
+        assert board["design_settings"]["rules"]["min_clearance"] == 0.25
+
+    def test_bootstrap_with_empty_updates_still_writes_section(self, tmp_path):
+        """An empty update on a rules-less project still persists the bootstrap."""
+        pro = _write_pro_without_rules(str(tmp_path))
+
+        result = update_design_rules_in_file(pro, {})
+
+        assert result["success"] is True
+        assert result["updated"] == []
+        assert result["bootstrapped"] is True
+        with open(pro, encoding="utf-8") as f:
+            rules = json.load(f)["board"]["design_settings"]["rules"]
+        assert isinstance(rules, dict)
+        assert rules["min_via_diameter"] == 0.5
+
+    def test_malformed_rules_block_is_replaced_with_warning(self, tmp_path):
+        """A non-dict rules block is replaced and called out in the warning."""
+        pro = os.path.join(str(tmp_path), "test_board.kicad_pro")
+        with open(pro, "w", encoding="utf-8") as f:
+            json.dump({"board": {"design_settings": {"rules": [1, 2, 3]}}}, f)
+
+        result = update_design_rules_in_file(pro, {"min_clearance": 0.2})
+
+        assert result["success"] is True
+        assert result["bootstrapped"] is True
+        assert "replaced a malformed 'rules' block" in result["warning"]
+        with open(pro, encoding="utf-8") as f:
+            stored = json.load(f)["board"]["design_settings"]["rules"]
+        assert isinstance(stored, dict)
+        assert stored["min_clearance"] == 0.2
+
+    def test_existing_section_is_not_bootstrapped(self, tmp_path):
+        """The normal update path keeps its original payload and warning."""
+        pro = _write_pro(str(tmp_path))
+
+        result = update_design_rules_in_file(pro, {"min_clearance": 0.3})
+
+        assert result["success"] is True
+        assert "bootstrapped" not in result
+        assert "default" not in result["updated"][0]
+        assert result["warning"] == (
+            f"Changes saved to {pro}. Reopen the project in KiCad for design rules to take effect."
+        )
+
+    def test_board_section_missing_still_errors(self, tmp_path):
+        """A project without a board section is rejected, not bootstrapped."""
+        pro = os.path.join(str(tmp_path), "test_board.kicad_pro")
+        with open(pro, "w", encoding="utf-8") as f:
+            json.dump({"net_settings": {}}, f)
 
         result = update_design_rules_in_file(pro, {"min_clearance": 0.1})
 
         assert result["success"] is False
-        assert "board.design_settings.rules" in result["error"]
+        assert "'board'" in result["error"]
 
 
 # ---------------------------------------------------------------------------
