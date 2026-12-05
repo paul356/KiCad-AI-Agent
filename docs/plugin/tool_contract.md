@@ -134,6 +134,17 @@ name gives `null`); otherwise it is a string: an attached label names the
 net, except that a power-net pin name (`GND`, `VCC`, `VDD`, `VSS`, `VEE`)
 takes precedence, and with nothing attached the sheet-pin name is used.
 
+Wire connectivity honours junction dots: every wire passing through a
+`(junction …)` point — whether the point lies mid-segment or at the wire's
+own end — is merged into one net, so a T-tap or a wire crossing counts as
+connected only when the dot is present. Wire endpoints that coincide are
+already one net with or without a dot. Dots change `nets` / pin `net`
+membership and can add a point-table entry; the response gains no junction
+entries. The parser's point table resolves a junction coordinate to that
+point's net when at least one wire passes through it and the net carries a
+pin or a label — unnamed nets get no point-table entry. Buses are not part
+of netlist connectivity — a dot on a bus merges no nets.
+
 `move_component` takes **deltas** (x/y shifts in mm, rotation increment)
 and accepts a `unit` number to move/rotate one unit individually
 (omitted = move all units together by the same delta, preserving their
