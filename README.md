@@ -299,7 +299,7 @@ kcaa
 | `delete_wire_from_schematic` | Remove wire segments by endpoints |
 | `delete_junctions_from_schematic` | Remove junction dots by coordinate |
 | `prune_orphan_junctions` | Delete unreferenced junction dots (no pin or label, at most one wire or bus) |
-| `add_label_to_schematic` | Add a local net label |
+| `add_label_to_schematic` | Add a local, global, or hierarchical net label at a position; justify follows the angle |
 | `list_labels_in_schematic` | List all local net labels |
 | `delete_label_from_schematic` | Delete net labels |
 | `add_no_connect` | Add a no-connect flag at a pin coordinate |

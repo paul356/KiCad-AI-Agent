@@ -84,6 +84,16 @@ def _add_label(
     )
 
 
+def _assert_rejected_without_writing(tools, schematic_path, **kwargs):
+    """Call add_label with invalid input; assert error and no file/backup change."""
+    before = Path(schematic_path).read_bytes()
+    result = _add_label(tools, schematic_path, **kwargs)
+    assert "error" in result
+    assert Path(schematic_path).read_bytes() == before
+    assert not os.path.exists(schematic_path + ".bak")
+    return result
+
+
 _LABEL_TAGS = {
     "local": "label",
     "global": "global_label",
@@ -204,13 +214,11 @@ class TestAddLabelToSchematic:
 
     def test_invalid_angle_returns_error(self, tools, tmp_sch):
         """angle=45 is not a valid KiCad label angle; should return error dict."""
-        result = self._add(tools, tmp_sch, text="BAD_ANGLE", angle=45)
-        assert "error" in result
+        _assert_rejected_without_writing(tools, tmp_sch, text="BAD_ANGLE", angle=45)
 
     def test_empty_text_returns_error(self, tools, tmp_sch):
         """Empty label text should be rejected with an error dict."""
-        result = self._add(tools, tmp_sch, text="")
-        assert "error" in result
+        _assert_rejected_without_writing(tools, tmp_sch, text="")
 
     def test_add_global_label(self, tools, tmp_sch):
         """Adding a global label stores its type and shape and makes it listable."""
@@ -262,14 +270,16 @@ class TestAddLabelToSchematic:
 
     def test_add_label_invalid_type(self, tools, tmp_sch):
         """Unknown label_type values should be rejected."""
-        result = self._add(tools, tmp_sch, label_type="mystery")
-        assert "error" in result
+        result = _assert_rejected_without_writing(
+            tools, tmp_sch, text="NET_A", label_type="mystery"
+        )
         assert "label_type" in result["error"]
 
     def test_add_label_invalid_shape(self, tools, tmp_sch):
         """Unknown shapes for global/hierarchical labels should be rejected."""
-        result = self._add(tools, tmp_sch, label_type="global", shape="mystery")
-        assert "error" in result
+        result = _assert_rejected_without_writing(
+            tools, tmp_sch, text="NET_A", label_type="global", shape="mystery"
+        )
         assert "shape" in result["error"]
 
     def test_non_kicad_sch_extension_returns_error(self, tools):

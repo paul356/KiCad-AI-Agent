@@ -543,7 +543,7 @@ All label tools write `.kicad_sch.bak` before saving.
 
 **Key parameters:**
 - `text` (`str`) — label text; must not be empty.
-- `x`/`y` (`float`, mm) — connection point, on the 1.27 mm grid.
+- `x`/`y` (`float`, mm) — connection point; must be on the 1.27 mm grid (the tool does not snap or validate grid alignment).
 - `angle` (`int`) — 0, 90, 180, or 270.
 - `label_type` (`str`) — `local`, `global`, or `hierarchical`.
 - `shape` (`str`) — shape for global/hierarchical labels (`input`, `output`, `bidirectional`, `tri_state`, `passive`).
@@ -557,7 +557,7 @@ All label tools write `.kicad_sch.bak` before saving.
 | 180 | `right bottom` | `right` | `right` |
 | 270 | `right bottom` | `right` | `right` |
 
-**Success response:** `{"success": true, "label": "SDA", "position": {"x": ..., "y": ...}}`
+**Success response:** `{"success": true, "label": {"text": "SDA", "x": 100.0, "y": 50.0, "direction": "right", "label_type": "local", "shape": null}, "file_modified": "...", "backup_path": "...kicad_sch.bak"}` — `direction` describes the text orientation derived from `angle` (`0` → `right`, `90` → `up`, `180` → `left`, `270` → `down`); `shape` is `null` for local labels.
 
 ---
 
