@@ -2327,13 +2327,37 @@ class TestSetComponentProperty:
         result = asyncio.run(
             tools["set_symbol_property"](
                 schematic_path=str(path),
-                items=[{"reference": "R1", "attributes": {"dnp": False}}],
+                items=[{"reference": "R1", "attributes": {"dnp": True}}],
             )
         )
         assert result.get("success") is True, result
         raw = _symbol_units(str(path), "R1")[0]._pv._tree
         assert _flag_count(raw, "dnp") == 1
+        assert _node_text(_flag_node(raw, "dnp")) == "(dnp yes)"
+
+    def test_dedupes_unrequested_flag_nodes(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace(
+            "(in_pos_files yes)", "(in_pos_files yes) (dnp yes) (dnp no)"
+        )
+        path = tmp_path / "unrequested_duplicates.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"in_bom": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_value(raw, "in_bom") == "no"
+        assert _flag_count(raw, "dnp") == 1
         assert _node_text(_flag_node(raw, "dnp")) == "(dnp no)"
+
+        listed = asyncio.run(
+            tools["list_symbol_properties"](schematic_path=str(path), references=["R1"])
+        )
+        assert listed["results"][0]["attributes"]["dnp"] is False
 
     def test_missing_flag_inserted_in_canonical_position(self, tools, tmp_path):
         text = _MINIMAL_NO_FLAG_SCH_TEXT.replace("(exclude_from_sim no) ", "").replace(

@@ -1910,11 +1910,22 @@ def _flag_insert_index(raw_tree: list, name: str) -> int:
 def _apply_symbol_flags(sym: Any, attributes: dict[str, bool]) -> None:
     """Set boolean flags on *sym*'s raw tree, updating or inserting nodes.
 
-    Existing nodes are normalised to exactly ``(name yes|no)`` and duplicate
-    nodes with the same name are removed so the written value is the only
-    one KiCad can see.
+    Duplicate nodes with the same flag name are collapsed before anything is
+    written, regardless of whether that flag is requested here.  The last
+    node is kept (and its value left untouched) because KiCad resolves
+    duplicates last-wins: keeping the last one preserves the value that was
+    effective before this tool touched the file.  Requested flags are then
+    normalised to exactly ``(name yes|no)`` and missing flags are inserted in
+    canonical order.
     """
     raw_tree = sym._pv._tree
+    for name in _SYMBOL_FLAG_NAMES:
+        nodes = _find_symbol_flag_nodes(raw_tree, name)
+        if len(nodes) > 1:
+            removed = nodes[:-1]
+            raw_tree[:] = [
+                child for child in raw_tree if not any(child is extra for extra in removed)
+            ]
     missing: list[str] = []
     for name in _SYMBOL_FLAG_NAMES:
         if name not in attributes:
@@ -1925,11 +1936,6 @@ def _apply_symbol_flags(sym: Any, attributes: dict[str, bool]) -> None:
             continue
         atom = sexpdata.Symbol("yes" if attributes[name] else "no")
         nodes[0][:] = [sexpdata.Symbol(name), atom]
-        extra_nodes = nodes[1:]
-        if extra_nodes:
-            raw_tree[:] = [
-                child for child in raw_tree if not any(child is extra for extra in extra_nodes)
-            ]
     for name in missing:
         raw_tree.insert(
             _flag_insert_index(raw_tree, name),

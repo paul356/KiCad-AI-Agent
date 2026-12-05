@@ -40,8 +40,8 @@
 | `remove_footprints_from_library` | `pcb_library_tools` | Remove named footprints from an existing footprint library |
 | `delete_footprint_library` | `pcb_library_tools` | Delete an **empty** footprint library (directory + table entry + index) |
 | `remove_symbol_from_schematic` | `symbol_edit_tools` | Remove one or more components by reference designator |
-| `set_symbol_property` | `symbol_edit_tools` | Set or create a named property (e.g. `Value`, `Footprint`) on a component |
-| `list_symbol_properties` | `symbol_edit_tools` | Return all properties for a component |
+| `set_symbol_property` | `symbol_edit_tools` | Set or create a named property and/or the DNP, BOM, board and simulation flags on one or more components (batch, partial-apply) |
+| `list_symbol_properties` | `symbol_edit_tools` | Return all properties and the DNP/BOM/board/simulation flags for one or more components (batch) |
 | `delete_symbol_property` | `symbol_edit_tools` | Delete a named property from a component |
 | `move_component` | `symbol_edit_tools` | Move a component to new coordinates, optionally changing rotation |
 | `add_label_to_schematic` | `symbol_edit_tools` | Place a net label at specific coordinates |
