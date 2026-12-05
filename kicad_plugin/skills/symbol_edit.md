@@ -23,7 +23,11 @@ tools: [set_symbol_property, rename_symbol, list_symbol_properties, delete_symbo
    (e.g. ``[{"reference": "R1", "property_name": "Value", "property_value":
    "22k"}, {"reference": "C1", "property_name": "MPN", "property_value":
    "X7R"}]``); targets may carry different property/value pairs in one call,
-   and all units sharing a reference are updated together.  Non-standard
+   and all units sharing a reference are updated together.  An entry may also
+   carry ``"attributes": {"dnp": true, "in_bom": false, ...}`` (any subset of
+   ``exclude_from_sim`` / ``in_bom`` / ``on_board`` / ``dnp`` with boolean
+   values) to set the symbol's KiCad flags instead of or alongside a property.
+   Non-standard
    properties
    (anything besides Reference and Value) are hidden on the canvas by default.
    Each target returns `action` ("added", "updated", or "mixed") to tell you

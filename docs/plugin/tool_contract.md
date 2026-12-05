@@ -490,23 +490,27 @@ set_symbol_property(schematic_path="/abs/project/board.kicad_sch",
 
 #### `set_symbol_property(schematic_path, items)`
 
-**Purpose:** Sets or creates a named property on one or more placed components (e.g. `"Footprint"`, `"Value"`, `"MPN"`). Each `items` entry is `{"reference", "property_name", "property_value"}`. All entries are processed in one parse and one save (single `.bak`). Partial-apply: an entry that errors (e.g. unknown designator) keeps a per-reference error while the remaining properties are still written. Duplicate, empty, or unknown-field entries in `items` are rejected up front.
+**Purpose:** Sets or creates a named property and/or sets the placed symbol's KiCad boolean flags (`exclude_from_sim`, `in_bom`, `on_board`, `dnp`) on one or more placed components (e.g. `"Footprint"`, `"Value"`, `"MPN"`). Each `items` entry is `{"reference", "property_name", "property_value", "attributes"}`; an entry must carry the property pair, `attributes`, or both. All entries are processed in one parse and one save (single `.bak`). Partial-apply: an entry that errors (e.g. unknown designator) keeps a per-reference error while the remaining properties and flags are still written. Duplicate, empty, or unknown-field entries in `items` are rejected up front.
 
 **Key parameters:**
-- `items` (`list[dict]`) — one or more self-contained entries, e.g. `[{"reference": "R1", "property_name": "Value", "property_value": "22k"}, {"reference": "R2", "property_name": "MPN", "property_value": "RC0402FR-0710KL"}]`. `property_name` is case-sensitive and must match the KiCad field name exactly; each target may carry its own property/value.
+- `items` (`list[dict]`) — one or more self-contained entries, e.g. `[{"reference": "R1", "property_name": "Value", "property_value": "22k"}, {"reference": "R2", "attributes": {"dnp": true, "in_bom": false}}]`. `property_name` is case-sensitive and must match the KiCad field name exactly; each target may carry its own property/value. `attributes` is an optional non-empty object whose keys are any subset of `exclude_from_sim` / `in_bom` / `on_board` / `dnp` and whose values must be real booleans (`"yes"`, `1`, and `null` are rejected, not coerced). A `property_name` equal to one of those four flag names is rejected; use `attributes` for flags. Flags omitted from `attributes` keep their current value, and missing flag nodes are inserted rather than raising.
 
-**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "action": "updated", "units_where_updated": 1, "units_where_added": 0}], "count": 1, "applied_count": 1, "failure_count": 0, "file_modified": "...", "backup_path": "..."}`
+**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "action": "updated", "units_updated": 1, "units_where_updated": 1, "units_where_added": 0, "attributes_applied": ["dnp", "in_bom"]}], "count": 1, "applied_count": 1, "failure_count": 0, "file_modified": "...", "backup_path": "..."}`
+
+`action` is `"attributes"` when only flags were requested; `attributes_applied` is the sorted list of flags written (property-only entries return `[]`); `units_where_updated` / `units_where_added` count property writes only.
 
 ---
 
 #### `list_symbol_properties(schematic_path, references)`
 
-**Purpose:** Returns all properties and their values for one or more components. Use before `set_symbol_property` to discover existing field names.
+**Purpose:** Returns all properties and their values for one or more components, plus the placed symbol's boolean flags (`exclude_from_sim`, `in_bom`, `on_board`, `dnp`). Use before `set_symbol_property` to discover existing field names and flag states.
 
 **Key parameters:**
 - `references` (`list[str]`) — one or more component designators, e.g. `["R1", "C2"]`. Must be non-empty and unique.
 
-**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "properties": [{"name": "Reference", "value": "R1"}, {"name": "Value", "value": "10k"}]}], "count": 1, "failure_count": 0}`
+**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "properties": [{"name": "Reference", "value": "R1"}, {"name": "Value", "value": "10k"}], "attributes": {"exclude_from_sim": false, "in_bom": true, "on_board": true, "dnp": false}}], "count": 1, "failure_count": 0}`
+
+All four `attributes` keys are always present; each is `true` / `false`, or `null` when the flag node is missing or its value is unrecognised. Flags are read from the first unit (all units of a multi-unit symbol should agree) and never appear in `properties`.
 
 ---
 
