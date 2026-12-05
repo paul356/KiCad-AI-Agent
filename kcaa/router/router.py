@@ -92,7 +92,7 @@ from kcaa.router.route_engine import (
 )
 from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.router.visibility_graph import RouteNode
-from kcaa.router.world_model import Obstacle, _get_net, build_world_model
+from kcaa.router.world_model import Obstacle, WorldModel, _get_net, build_world_model
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -510,13 +510,29 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     # concept, not a hard copper boundary, and treating them as forbidden
     # forces pointless detours around parts.  Start/end footprints would be
     # excluded anyway, but we skip the whole footprint layer.
-    model = build_world_model(
+    #
+    # One unfiltered build supplies both views the router needs:
+    # * ``model`` (route view) keeps the exact old ``net_filter=req.net``
+    #   semantics -- route-net copper is absent so the route may touch it;
+    # * ``same_net_fixed`` is that route-net copper.  A track *shoved* by
+    #   this route is foreign to it and must keep DRC clearance, so the PNS
+    #   stages receive it as fixed copper (see run_leg / the single-layer
+    #   branch).  Splitting in memory avoids a second full world-model build
+    #   per route (and per multi-pad retry).
+    model_all = build_world_model(
         req.pcb_path,
-        net_filter=req.net,
         # Same tree the geometry lookups above use: identical content by
         # construction (the file is not written during routing) and it
         # keeps the multi-candidate retry at one board parse total.
         data=data,
+    )
+    same_net_fixed: list[Obstacle] = [
+        o for o in model_all.obstacles if req.net is not None and o.net == req.net
+    ]
+    model = WorldModel(
+        obstacles=[o for o in model_all.obstacles if req.net is None or o.net != req.net],
+        board_bbox=model_all.board_bbox,
+        board_outline=model_all.board_outline,
     )
 
     # Shrink obstacles by half the trace width (so the track is centered on
@@ -633,6 +649,8 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     layers=frozenset({layer}),
                     net=req.net,
                     kind="pad",
+                    ref=_ref,
+                    name=_pname,
                 )
             )
 
@@ -1050,20 +1068,11 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
         via_anchors: set[tuple[float, float]] = set()
         fillet_excluded: set[tuple[float, float]] = set()
 
-        # The world model above was built with ``net_filter=req.net``: the
-        # route's own copper is absent so the route may touch/terminate on
-        # it.  A track *shoved* by this route is foreign to that copper and
-        # must keep DRC clearance from it, so the route-net copper is
-        # re-assembled here (unfiltered world, one build) and handed to the
-        # shove stage + final audit as fixed obstacles per layer.  Without
-        # this a pushed foreign track can land on the route's own pads,
-        # tracks, or vias — including a route endpoint pad, which is
-        # otherwise exempted from ``engine_obstacles`` entirely — and the
-        # final audit never sees the collision.
-        model_all = build_world_model(req.pcb_path, data=data)
-        same_net_fixed: list[Obstacle] = [
-            o for o in model_all.obstacles if req.net is not None and o.net == req.net
-        ]
+        # ``same_net_fixed`` (built once above, with the unfiltered world)
+        # is the route's own copper: same-net to the route, but hard copper
+        # for every *shoved* foreign track.  It covers pads -- including
+        # route endpoint pads, which are exempted from ``engine_obstacles``
+        # entirely -- plus route-net tracks and vias.
 
         def run_leg(
             start_pt: tuple[float, float],
@@ -1979,6 +1988,8 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                             layers=frozenset({start_layer}),
                             net=req.net,
                             kind="pad",
+                            ref=_ref,
+                            name=_pname,
                         )
                     )
             # corner_mode fixed at entry: mitered45.
@@ -2613,7 +2624,16 @@ def _subtract_pad_aabb(
     for o in obstacles:
         diff = o.shape.difference(pad_rect)
         if not diff.is_empty:
-            out.append(Obstacle(shape=diff, layers=o.layers, net=o.net, kind=o.kind, ref=o.ref))
+            out.append(
+                Obstacle(
+                    shape=diff,
+                    layers=o.layers,
+                    net=o.net,
+                    kind=o.kind,
+                    ref=o.ref,
+                    name=o.name,
+                )
+            )
     return out
 
 
@@ -2644,6 +2664,7 @@ def _inflate_obstacles(obstacles: list[Obstacle], delta: float) -> list[Obstacle
                 net=o.net,
                 kind=o.kind,
                 ref=o.ref,
+                name=o.name,
             )
         )
     return out
@@ -3347,7 +3368,14 @@ def _layer_engine_obstacles(
         if is_end_a or is_end_b:
             continue  # the route terminates on this pad
         engine_obstacles.append(
-            Obstacle(shape=poly, layers=frozenset({layer}), net=req.net, kind="pad")
+            Obstacle(
+                shape=poly,
+                layers=frozenset({layer}),
+                net=req.net,
+                kind="pad",
+                ref=p_ref,
+                name=pname,
+            )
         )
     return engine_obstacles
 

@@ -146,9 +146,12 @@ def route_engine(
     ``MAX_SHOVE_DEPTH`` as the chain cap.
 
     ``extra_fixed`` extends the fixed-solid set that *shoved* tracks must
-    keep clear of, without making the route walk around it (used by
-    multi-leg routes: the copper of earlier legs is same-net to the
-    route — legal to touch — but foreign to every shoved track).
+    keep clear of, without making the route walk around it.  Two users:
+    multi-leg routes hand over earlier-leg copper (same-net to the route —
+    legal to touch — but foreign to every shoved track), and the router
+    hands over the route's own net copper (pads incl. endpoint pads,
+    tracks, vias), which a shoved foreign track must clear even though the
+    route line may touch it.
 
     ``net`` is the route's net, used by the final DRC audit to exempt
     same-net copper (the route's own pads / earlier legs): same-net

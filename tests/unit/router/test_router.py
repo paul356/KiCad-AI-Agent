@@ -4131,7 +4131,7 @@ def test_strategy_default_shove_single_route(tmp_path: Path) -> None:
 
 
 def test_strategy_shove_pushes_foreign_track(tmp_path: Path) -> None:
-    """The fixed shove strategy may displace the crossing track: the
+    """The fixed shove strategy may displace the parallel track: the
     shoved set is non-empty on the blocked fixture."""
     result = _route_strategy(tmp_path, track="parallel")
     assert result.strategy == "shove"
@@ -4140,8 +4140,9 @@ def test_strategy_shove_pushes_foreign_track(tmp_path: Path) -> None:
 
 def test_shove_moved_pairs_report_original_and_displaced(tmp_path: Path) -> None:
     """``RouteResult.moved_pairs`` carries exactly one (original,
-    displaced) pair: the original equals the fixture's GND segment
-    ((40,25)->(55,45)) and the displaced track actually moved."""
+    displaced) pair: the original equals the parallel fixture's GND
+    segment ((35,30.2)->(55,30.2)) and the displaced track actually
+    moved."""
     result = _route_strategy(tmp_path, track="parallel")
     assert len(result.moved_pairs) == 1
     orig, displaced = result.moved_pairs[0]
@@ -4733,19 +4734,19 @@ def test_pns_shove_never_lands_foreign_track_on_route_own_track(tmp_path: Path) 
     )
     try:
         result = auto_route_pair(req)
-    except RouteFailure:
-        return  # loud failure is an acceptable outcome
+    except RouteFailure as exc:
+        # Loud failure is acceptable only for the expected reasons: the
+        # shove cannot clear the route-net copper, or the final copper
+        # audit rejects the geometry.  Any other failure is a regression.
+        msg = str(exc)
+        assert "final DRC" in msg or "shove" in msg, f"unexpected failure: {msg}"
+        return
 
+    # Only the DISPLACED foreign track is checked: the route itself is on
+    # /N, so it may legally touch/overlap its own net copper (KiCad applies
+    # no same-net clearance).  The contract is that a shove never lands a
+    # foreign track there.
     same_net_track = box(3.0, 2.5, 9.0, 2.7)  # /N track copper envelope
-    for seg in result.segments:
-        if seg.layer != "F.Cu":
-            continue
-        copper = LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)]).buffer(
-            seg.width / 2.0, cap_style="round", quad_segs=512
-        )
-        assert copper.distance(same_net_track) >= 0.2 - 1e-6, (
-            f"route segment {seg} violates the route's own /N track"
-        )
     for _orig, disp in result.moved_pairs:
         copper = LineString(disp.points).buffer(disp.width / 2.0, cap_style="round", quad_segs=512)
         assert copper.distance(same_net_track) >= 0.2 - 1e-6, (
