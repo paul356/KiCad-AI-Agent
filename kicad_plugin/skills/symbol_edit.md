@@ -9,7 +9,7 @@ tools: [set_symbol_property, rename_symbol, list_symbol_properties, delete_symbo
 - **rename_symbol** — Rename a symbol's reference designator (auto-assign available).
 - **list_symbol_properties** — List all properties of a placed schematic component.
 - **delete_symbol_property** — Delete a non-essential property from a component.
-- **add_label_to_schematic** — Add a local, global, or hierarchical net label.
+- **add_label_to_schematic** — Add a local, global, or hierarchical net label (justify is set from the angle).
 - **list_labels_in_schematic** — List all labels with coordinates, type, and shape.
 - **delete_label_from_schematic** — Delete labels by position (single or batch mode).
 - **check_reference_conflicts** — Find duplicate reference designators across the project hierarchy.

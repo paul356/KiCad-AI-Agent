@@ -20,6 +20,7 @@ import shutil
 import uuid
 
 import pytest
+import sexpdata
 import skip
 
 # ---------------------------------------------------------------------------
@@ -57,6 +58,79 @@ def _get_tools() -> dict:
     mock = _MockMCP()
     register_symbol_edit_tools(mock)
     return mock.tools
+
+
+def _add_label(
+    tools,
+    schematic_path,
+    text,
+    x=200.0,
+    y=200.0,
+    angle=0,
+    label_type="local",
+    shape="input",
+):
+    """Invoke add_label_to_schematic and return its result dict."""
+    return asyncio.run(
+        tools["add_label_to_schematic"](
+            schematic_path=schematic_path,
+            text=text,
+            x=x,
+            y=y,
+            angle=angle,
+            label_type=label_type,
+            shape=shape,
+        )
+    )
+
+
+_LABEL_TAGS = {
+    "local": "label",
+    "global": "global_label",
+    "hierarchical": "hierarchical_label",
+}
+
+
+def _parse_saved_schematic(path: str) -> list:
+    """Re-parse the schematic from disk as a raw s-expression list."""
+    return sexpdata.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _find_label_node(tree: list, label_type: str, text: str):
+    """Return the raw node for *text* of *label_type*, or None."""
+    tag = _LABEL_TAGS[label_type]
+    for node in tree:
+        if (
+            isinstance(node, list)
+            and len(node) >= 2
+            and isinstance(node[0], sexpdata.Symbol)
+            and node[0].value() == tag
+            and node[1] == text
+        ):
+            return node
+    return None
+
+
+def _child_node(node, tag: str):
+    """Return the first direct child list whose head is *tag*, or None."""
+    for child in node:
+        if (
+            isinstance(child, list)
+            and child
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == tag
+        ):
+            return child
+    return None
+
+
+def _justify_tokens(node) -> list:
+    """Return the (effects ... (justify ...)) atom values of a label node."""
+    effects = _child_node(node, "effects")
+    assert effects is not None, "label node has no effects block"
+    justify = _child_node(effects, "justify")
+    assert justify is not None, "label effects have no justify block"
+    return [tok.value() if isinstance(tok, sexpdata.Symbol) else tok for tok in justify[1:]]
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +283,111 @@ class TestAddLabelToSchematic:
         missing_path = str(Path(__file__).parent / "fixtures" / "no_such_file_label_test.kicad_sch")
         result = self._add(tools, missing_path)
         assert "error" in result
+
+
+# ---------------------------------------------------------------------------
+# add_label_to_schematic — justify follows the angle
+# ---------------------------------------------------------------------------
+
+
+class TestAddLabelJustify:
+    @pytest.mark.parametrize("label_type", ["local", "global", "hierarchical"])
+    @pytest.mark.parametrize("angle", [0, 90, 180, 270])
+    def test_justify_from_angle(self, tools, tmp_sch, label_type, angle):
+        """Disk re-parse shows justify right/left by angle, with atoms unquoted."""
+        text = f"JUSTIFY_{label_type.upper()}_{angle}"
+        result = _add_label(
+            tools,
+            tmp_sch,
+            text=text,
+            x=200.0,
+            y=200.0,
+            angle=angle,
+            label_type=label_type,
+            shape="passive",
+        )
+        assert result.get("success") is True, result
+
+        node = _find_label_node(_parse_saved_schematic(tmp_sch), label_type, text)
+        assert node is not None, f"label {text!r} missing from saved file"
+
+        expected_h = "right" if angle in (180, 270) else "left"
+        expected = [expected_h] + (["bottom"] if label_type == "local" else [])
+        assert _justify_tokens(node) == expected
+
+        serialized = sexpdata.dumps(node)
+        assert f"(justify {' '.join(expected)})" in serialized
+        assert '(justify "' not in serialized, f"justify atoms must be bare: {serialized}"
+
+        at = _child_node(node, "at")
+        assert at is not None
+        assert float(at[1]) == pytest.approx(200.0)
+        assert float(at[2]) == pytest.approx(200.0)
+        assert int(at[3]) == angle
+
+        if label_type != "local":
+            shape_node = _child_node(node, "shape")
+            assert shape_node is not None
+            assert shape_node[1].value() == "passive"
+
+        uuid_node = _child_node(node, "uuid")
+        assert uuid_node is not None
+        uuid.UUID(str(uuid_node[1].value()))
+
+    @pytest.mark.parametrize("label_type", ["local", "global", "hierarchical"])
+    def test_justify_does_not_touch_existing_labels(self, tools, tmp_sch, label_type):
+        """Adding a label leaves the justify of other labels in the file intact."""
+        first = f"KEEP_{label_type.upper()}"
+        assert (
+            _add_label(
+                tools,
+                tmp_sch,
+                text=first,
+                x=200.0,
+                y=200.0,
+                angle=0,
+                label_type=label_type,
+                shape="passive",
+            ).get("success")
+            is True
+        )
+        before = sexpdata.dumps(
+            _find_label_node(_parse_saved_schematic(tmp_sch), label_type, first)
+        )
+
+        second = f"ADDED_{label_type.upper()}"
+        assert (
+            _add_label(
+                tools,
+                tmp_sch,
+                text=second,
+                x=210.0,
+                y=210.0,
+                angle=180,
+                label_type=label_type,
+                shape="passive",
+            ).get("success")
+            is True
+        )
+
+        tree = _parse_saved_schematic(tmp_sch)
+        after = sexpdata.dumps(_find_label_node(tree, label_type, first))
+        assert after == before
+        assert _justify_tokens(_find_label_node(tree, label_type, second)) == ["right"] + (
+            ["bottom"] if label_type == "local" else []
+        )
+
+    def test_backup_written_once_with_original_bytes(self, tools, tmp_sch):
+        """A single .bak is created holding the exact pre-call file bytes."""
+        original = Path(tmp_sch).read_bytes()
+        result = _add_label(tools, tmp_sch, text="BAK_CHECK", x=220.0, y=220.0, angle=180)
+        assert result.get("success") is True, result
+
+        backup = tmp_sch + ".bak"
+        assert os.path.exists(backup)
+        assert Path(backup).read_bytes() == original
+        backups = sorted(p.name for p in Path(tmp_sch).parent.glob(Path(tmp_sch).name + ".bak*"))
+        assert backups == [Path(backup).name]
 
 
 # ---------------------------------------------------------------------------

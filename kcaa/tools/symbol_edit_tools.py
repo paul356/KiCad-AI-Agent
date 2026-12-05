@@ -5750,12 +5750,19 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         except Exception as exc:
             return {"error": f"Failed to open schematic: {exc}"}
 
+        # KiCad draws label text to the right of the anchor at 0/90 and to the
+        # left at 180/270; local labels additionally carry "bottom".
+        justify = "right" if angle in (180, 270) else "left"
         shape_value: str | None = None
         try:
             if label_type == "local":
                 lbl = sch.label.new()
                 lbl.value = text
                 lbl.at.value = [x, y, angle]
+                lbl.effects.justify.value = [
+                    sexpdata.Symbol(justify),
+                    sexpdata.Symbol("bottom"),
+                ]
             elif label_type == "global":
                 try:
                     lbl = sch.global_label.new()
@@ -5766,6 +5773,7 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 lbl.value = text
                 lbl.at.value = [x, y, angle]
                 lbl.shape.value = shape
+                lbl.effects.justify.value = sexpdata.Symbol(justify)
                 shape_value = shape
             else:
                 hier_tmpl = [
@@ -5776,7 +5784,7 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                     [
                         sexpdata.Symbol("effects"),
                         [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
-                        [sexpdata.Symbol("justify"), sexpdata.Symbol("left")],
+                        [sexpdata.Symbol("justify"), sexpdata.Symbol(justify)],
                     ],
                     [sexpdata.Symbol("uuid"), sexpdata.Symbol(str(uuid.uuid4()))],
                 ]

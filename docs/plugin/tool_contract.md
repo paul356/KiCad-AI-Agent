@@ -537,11 +537,25 @@ All four `attributes` keys are always present; each is `true` / `false`, or `nul
 
 All label tools write `.kicad_sch.bak` before saving.
 
-#### `add_label_to_schematic(schematic_path, label_text, x, y, rotation=0)`
+#### `add_label_to_schematic(schematic_path, text, x, y, angle=0, label_type="local", shape="input")`
 
-**Purpose:** Places a net label at the given coordinates. A label connects all pins that touch the same label text.
+**Purpose:** Places a local, global, or hierarchical net label at the given coordinates. A label connects all pins that touch the same label text.
 
-**Key parameters:** `label_text` (`str`), `x`/`y` (`float`, mm), `rotation` (`int`).
+**Key parameters:**
+- `text` (`str`) — label text; must not be empty.
+- `x`/`y` (`float`, mm) — connection point, on the 1.27 mm grid.
+- `angle` (`int`) — 0, 90, 180, or 270.
+- `label_type` (`str`) — `local`, `global`, or `hierarchical`.
+- `shape` (`str`) — shape for global/hierarchical labels (`input`, `output`, `bidirectional`, `tri_state`, `passive`).
+
+**Justify:** `(justify ...)` is derived from `angle`; it is never left at the template default.
+
+| angle | local | global | hierarchical |
+|---|---|---|---|
+| 0 | `left bottom` | `left` | `left` |
+| 90 | `left bottom` | `left` | `left` |
+| 180 | `right bottom` | `right` | `right` |
+| 270 | `right bottom` | `right` | `right` |
 
 **Success response:** `{"success": true, "label": "SDA", "position": {"x": ..., "y": ...}}`
 
