@@ -92,7 +92,13 @@ from kcaa.router.route_engine import (
 )
 from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.router.visibility_graph import RouteNode
-from kcaa.router.world_model import Obstacle, WorldModel, _get_net, build_world_model
+from kcaa.router.world_model import (
+    Obstacle,
+    WorldModel,
+    _footprint_ref,
+    _get_net,
+    build_world_model,
+)
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -511,29 +517,37 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     # forces pointless detours around parts.  Start/end footprints would be
     # excluded anyway, but we skip the whole footprint layer.
     #
-    # One unfiltered build supplies both views the router needs:
+    # World model.  PNS (walkaround + shove) needs two views:
     # * ``model`` (route view) keeps the exact old ``net_filter=req.net``
     #   semantics -- route-net copper is absent so the route may touch it;
     # * ``same_net_fixed`` is that route-net copper.  A track *shoved* by
     #   this route is foreign to it and must keep DRC clearance, so the PNS
     #   stages receive it as fixed copper (see run_leg / the single-layer
-    #   branch).  Splitting in memory avoids a second full world-model build
-    #   per route (and per multi-pad retry).
-    model_all = build_world_model(
-        req.pcb_path,
-        # Same tree the geometry lookups above use: identical content by
-        # construction (the file is not written during routing) and it
-        # keeps the multi-candidate retry at one board parse total.
-        data=data,
-    )
-    same_net_fixed: list[Obstacle] = [
-        o for o in model_all.obstacles if req.net is not None and o.net == req.net
-    ]
-    model = WorldModel(
-        obstacles=[o for o in model_all.obstacles if req.net is None or o.net != req.net],
-        board_bbox=model_all.board_bbox,
-        board_outline=model_all.board_outline,
-    )
+    #   branch).
+    # One unfiltered build supplies both (split in memory), avoiding a
+    # second full build per route and per multi-pad retry.  A* never shoves,
+    # so it skips the route-net view entirely and keeps the cheaper filtered
+    # build (no per-obstacle partition, no unfiltered geometry for route-net
+    # copper).
+    if req.algorithm == "pns":
+        model_all = build_world_model(
+            req.pcb_path,
+            # Same tree the geometry lookups above use: identical content by
+            # construction (the file is not written during routing) and it
+            # keeps the multi-candidate retry at one board parse total.
+            data=data,
+        )
+        same_net_fixed: list[Obstacle] = [
+            o for o in model_all.obstacles if req.net is not None and o.net == req.net
+        ]
+        model = WorldModel(
+            obstacles=[o for o in model_all.obstacles if req.net is None or o.net != req.net],
+            board_bbox=model_all.board_bbox,
+            board_outline=model_all.board_outline,
+        )
+    else:
+        model = build_world_model(req.pcb_path, net_filter=req.net, data=data)
+        same_net_fixed = []
 
     # Shrink obstacles by half the trace width (so the track is centered on
     # the line) and inflate by clearance. Remaining: forbidden region.
@@ -4361,15 +4375,10 @@ def _same_net_pad_polygons(
         if not _is_list(item) or str(item[0]) != "footprint":
             continue
         fp_x, fp_y, fp_rot = _node_at3(item)
-        ref = ""
-        for sub in item:
-            if (
-                _is_list(sub)
-                and str(sub[0]) == "property"
-                and len(sub) >= 3
-                and str(sub[1]) == "Reference"
-            ):
-                ref = _sym(sub[2])
+        # Same parser as the world model: accepts both the KiCad 8+
+        # ``(property "Reference" ...)`` and legacy ``(fp_text reference ...)``
+        # forms, so KiCad 6/7 boards keep pad identities in audit messages.
+        ref = _footprint_ref(item) or ""
         for sub in item:
             if not _is_list(sub) or str(sub[0]) != "pad":
                 continue

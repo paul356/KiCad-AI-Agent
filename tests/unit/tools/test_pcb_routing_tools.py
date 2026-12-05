@@ -1187,13 +1187,24 @@ class TestAlgorithmDefaultByVision:
             f"response chain ({len(chain)} pts) does not match written nodes ({len(file_chain)} pts)\n"
             f"response: {chain}\nfile: {file_chain}"
         )
-        # Coalescing must actually reduce the node count (the whole point
-        # of the collapse: a dense walkaround polyline -> a handful of
-        # nodes).  This is the guard against the bitty write (one node per
-        # vertex pair).
-        assert len(nodes) < len(src), (
-            f"expected coalescing, got {len(nodes)} nodes for {len(src)} vertices"
-        )
+        # Coalescing must actually happen, pinned to the exact result: the
+        # bitty regression (one node per vertex pair) would write 7 nodes
+        # here and still satisfy a loose ``len(nodes) < len(src)`` bound, so
+        # assert the deterministic chain instead.
+        expected_chain = [
+            (35.0, 30.437),
+            (40.0, 30.437),
+            (41.0, 31.437),
+            (49.0, 31.437),
+            (50.0, 30.437),
+            (55.0, 30.437),
+        ]
+        assert len(nodes) == 5, f"expected 5 coalesced nodes, got {len(nodes)}: {file_chain}"
+        assert chain == expected_chain, f"unexpected persisted chain: {chain}"
+        # The collinear filler vertices must be absorbed, not written.
+        for filler in ((38.0, 30.437), (52.0, 30.437)):
+            assert filler not in chain
+            assert all(filler not in (n["start"], n["end"]) for n in nodes)
         # Chain must be head-to-tail continuous, matching the polyline.
         assert nodes[0]["start"] == src[0], "first node must start at polyline head"
         assert nodes[-1]["end"] == src[-1], "last node must end at polyline tail"
@@ -1268,16 +1279,31 @@ class TestAlgorithmDefaultByVision:
             )
             return
         assert result["via_count"] == 1, "fixture must land on B.Cu"
-        # Persisted displacement chains (the response reports exactly what
-        # the write path stored).
+
+        # Read the committed B.Cu GND copper back from the FILE: the
+        # invariant must hold whether the engine shoved the track or
+        # detoured around it (the fixed implementation detours, so the
+        # displacement payload is empty and must not make this vacuous).
+        gnd_bcu = [n for n in self._gnd_nodes(two_layer_same_net_board) if n.get("layer") == "B.Cu"]
+        assert gnd_bcu, "fixture must keep a B.Cu GND track in the file"
+        if not result["shoved"]:
+            # Positive guard: no displacement is only valid when the GND
+            # track is still untouched in its original place.
+            assert len(gnd_bcu) == 1, f"unexpected extra GND nodes: {gnd_bcu}"
+            assert gnd_bcu[0]["start"] == (45.0, 30.2), gnd_bcu
+            assert gnd_bcu[0]["end"] == (55.0, 30.2), gnd_bcu
+
         same_net_vcc = box(45.0, 30.6, 55.0, 30.8)  # B.Cu VCC track copper
-        for shoved in result["shoved"]:
-            pts = [tuple(p) for p in shoved["points"]]
-            copper = LineString(pts).buffer(shoved["width"] / 2.0, cap_style="round", quad_segs=512)
+        for node in gnd_bcu:
+            pts = [node["start"]]
+            if node.get("mid") is not None:
+                pts.append(node["mid"])
+            pts.append(node["end"])
+            copper = LineString(pts).buffer(node["width"] / 2.0, cap_style="round", quad_segs=512)
             dist = copper.distance(same_net_vcc)
             assert dist >= 0.2 - 1e-6, (
-                f"shoved {shoved['net']} track {pts} comes within {dist:.4f} mm of "
-                f"the route-net VCC track on B.Cu"
+                f"persisted GND track {pts} comes within {dist:.4f} mm of the "
+                f"route-net VCC track on B.Cu"
             )
 
     def test_shove_failure_returns_error_with_evidence(self, tools, crossing_board, monkeypatch):

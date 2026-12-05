@@ -1436,6 +1436,36 @@ def test_same_net_pad_polygons_reads_bare_reference_atom():
     assert type(ref) is str
 
 
+def test_same_net_pad_polygons_reads_legacy_fp_text_reference():
+    """KiCad 6/7 store the reference as ``(fp_text reference "R7" ...)``;
+    the same-net pad identity must resolve so audit messages name the pad."""
+    fp = [
+        sexpdata.Symbol("footprint"),
+        [sexpdata.Symbol("at"), 10.0, 20.0],
+        [
+            sexpdata.Symbol("fp_text"),
+            sexpdata.Symbol("reference"),
+            "R7",
+            [sexpdata.Symbol("at"), 0.0, 0.0],
+        ],
+        [
+            sexpdata.Symbol("pad"),
+            "1",
+            sexpdata.Symbol("smd"),
+            sexpdata.Symbol("rect"),
+            [sexpdata.Symbol("at"), 0.0, 0.0],
+            [sexpdata.Symbol("size"), 1.0, 1.0],
+            [sexpdata.Symbol("layers"), "F.Cu"],
+            [sexpdata.Symbol("net"), "VCC"],
+        ],
+    ]
+    found = _same_net_pad_polygons([fp], "VCC")
+    assert len(found) == 1
+    _poly, _players, ref, pad_name, _center = found[0]
+    assert ref == "R7"
+    assert pad_name == "1"
+
+
 # ---------------------------------------------------------------------------
 # ref_b pad coord branch
 # ---------------------------------------------------------------------------
@@ -4152,9 +4182,9 @@ def test_shove_moved_pairs_report_original_and_displaced(tmp_path: Path) -> None
     assert orig.width == pytest.approx(0.25)
     assert orig.layer == "F.Cu"
     assert orig.net == "GND"
-    # Displaced differs from the original centerline (a shove re-walks
-    # the track around the route: same endpoints when the first push may
-    # not move them, intermediate vertices displaced).
+    # Displaced differs from the original centerline (a shove re-walks the
+    # track around the route: for this parallel intruder the whole line —
+    # both endpoints included — is translated sideways).
     assert displaced.points != orig.points
     assert len(displaced.points) >= 2
     # Identity metadata preserved for the writer.
