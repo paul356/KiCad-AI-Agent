@@ -1805,6 +1805,144 @@ def _find_property_by_name(sym: Any, name: str) -> Any | None:
     return None
 
 
+# Boolean flags KiCad stores as direct ``(flag yes|no)`` children of a placed
+# ``(symbol ...)``.  kicad-skip does not model them as properties, so they are
+# read and written through the raw s-expression tree.  ``_SYMBOL_FLAG_ORDER``
+# is the order KiCad itself emits (``in_pos_files`` is a position-only
+# neighbour used to place new flags, never inserted or rewritten).
+_SYMBOL_FLAG_NAMES: tuple[str, ...] = ("exclude_from_sim", "in_bom", "on_board", "dnp")
+_SYMBOL_FLAG_NAME_SET: frozenset[str] = frozenset(_SYMBOL_FLAG_NAMES)
+_SYMBOL_FLAG_ORDER: tuple[str, ...] = (
+    "exclude_from_sim",
+    "in_bom",
+    "on_board",
+    "in_pos_files",
+    "dnp",
+)
+_FLAG_TRUE_VALUES: frozenset[str] = frozenset({"yes", "true", "1"})
+_FLAG_FALSE_VALUES: frozenset[str] = frozenset({"no", "false", "0"})
+
+
+def _find_symbol_flag_nodes(raw_tree: list, name: str) -> list[list]:
+    """Return every direct ``(name ...)`` child of *raw_tree*."""
+    return [
+        child
+        for child in raw_tree
+        if (
+            isinstance(child, list)
+            and child
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == name
+        )
+    ]
+
+
+def _find_symbol_flag_node(raw_tree: list, name: str) -> list | None:
+    """Return the first direct ``(name ...)`` child of *raw_tree*, if present."""
+    nodes = _find_symbol_flag_nodes(raw_tree, name)
+    return nodes[0] if nodes else None
+
+
+def _read_symbol_flag(sym: Any, name: str) -> bool | None:
+    """Read a placed symbol's boolean flag from its raw tree.
+
+    Returns ``None`` when the node is absent or its value is not one of
+    KiCad's recognised true/false atoms.
+    """
+    try:
+        raw_tree = sym._pv._tree
+    except AttributeError:
+        return None
+    node = _find_symbol_flag_node(raw_tree, name)
+    if node is None or len(node) < 2:
+        return None
+    atom = node[1]
+    text = atom.value() if isinstance(atom, sexpdata.Symbol) else str(atom)
+    text = text.strip().lower()
+    if text in _FLAG_TRUE_VALUES:
+        return True
+    if text in _FLAG_FALSE_VALUES:
+        return False
+    return None
+
+
+def _flag_anchor_index(raw_tree: list) -> int:
+    """Fallback index for a new flag with no flag neighbour to order against.
+
+    Prefers directly before ``fields_autoplaced`` / ``uuid``, then before the
+    first ``property`` / ``pin`` / ``instances`` child, and finally appends.
+    """
+    for anchors in (("fields_autoplaced", "uuid"), ("property", "pin", "instances")):
+        for index, child in enumerate(raw_tree):
+            if (
+                isinstance(child, list)
+                and child
+                and isinstance(child[0], sexpdata.Symbol)
+                and child[0].value() in anchors
+            ):
+                return index
+    return len(raw_tree)
+
+
+def _flag_insert_index(raw_tree: list, name: str) -> int:
+    """Return the index at which a missing *name* flag belongs.
+
+    Uses the canonical flag order so a new flag lands before the first flag
+    that sorts after it (or directly after the last flag that sorts before
+    it), regardless of where the other flags currently sit.
+    """
+    rank = _SYMBOL_FLAG_ORDER.index(name)
+    ranks: list[tuple[int, int]] = []
+    for index, child in enumerate(raw_tree):
+        if isinstance(child, list) and child and isinstance(child[0], sexpdata.Symbol):
+            tag = child[0].value()
+            if tag in _SYMBOL_FLAG_ORDER:
+                ranks.append((index, _SYMBOL_FLAG_ORDER.index(tag)))
+    for index, child_rank in ranks:
+        if child_rank > rank:
+            return index
+    for index, child_rank in reversed(ranks):
+        if child_rank <= rank:
+            return index + 1
+    return _flag_anchor_index(raw_tree)
+
+
+def _apply_symbol_flags(sym: Any, attributes: dict[str, bool]) -> None:
+    """Set boolean flags on *sym*'s raw tree, updating or inserting nodes.
+
+    Duplicate nodes with the same flag name are collapsed before anything is
+    written, regardless of whether that flag is requested here.  The last
+    node is kept (and its value left untouched) because KiCad resolves
+    duplicates last-wins: keeping the last one preserves the value that was
+    effective before this tool touched the file.  Requested flags are then
+    normalised to exactly ``(name yes|no)`` and missing flags are inserted in
+    canonical order.
+    """
+    raw_tree = sym._pv._tree
+    for name in _SYMBOL_FLAG_NAMES:
+        nodes = _find_symbol_flag_nodes(raw_tree, name)
+        if len(nodes) > 1:
+            removed = nodes[:-1]
+            raw_tree[:] = [
+                child for child in raw_tree if not any(child is extra for extra in removed)
+            ]
+    missing: list[str] = []
+    for name in _SYMBOL_FLAG_NAMES:
+        if name not in attributes:
+            continue
+        nodes = _find_symbol_flag_nodes(raw_tree, name)
+        if not nodes:
+            missing.append(name)
+            continue
+        atom = sexpdata.Symbol("yes" if attributes[name] else "no")
+        nodes[0][:] = [sexpdata.Symbol(name), atom]
+    for name in missing:
+        raw_tree.insert(
+            _flag_insert_index(raw_tree, name),
+            [sexpdata.Symbol(name), sexpdata.Symbol("yes" if attributes[name] else "no")],
+        )
+
+
 def _get_extends_base_name(lib_sym_raw: list) -> str | None:
     """Return the base symbol name from an ``(extends ...)`` clause, or ``None``."""
     for child in lib_sym_raw[2:]:
@@ -4548,49 +4686,70 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         items: list[dict[str, Any]],
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Set or add a property on placed schematic components.
+        """Set or add a property and/or the KiCad boolean flags on placed
+        schematic components.
 
-        Each *items* entry carries its own ``(property_name,
-        property_value)`` pair; all entries are applied in one parse + one
-        save (single ``.bak``).  If the property already exists on a
-        component it is updated in-place; otherwise a new property is
-        created by cloning the existing ``Value`` property entry and
-        renaming it.  The operation is applied to every unit that shares
-        the given reference designator.
+        Each *items* entry carries either a ``(property_name,
+        property_value)`` pair, an ``attributes`` mapping, or both; all
+        entries are applied in one parse + one save (single ``.bak``).  If
+        the property already exists on a component it is updated in-place;
+        otherwise a new property is created by cloning the existing
+        ``Value`` property entry and renaming it.  ``attributes`` sets the
+        placed symbol's ``exclude_from_sim``, ``in_bom``, ``on_board`` and
+        ``dnp`` flags, updating an existing flag node or inserting a missing
+        one (flags not named in ``attributes`` are left untouched).  The
+        operation is applied to every unit that shares the given reference
+        designator.
 
         Partial-apply: an item whose reference cannot be found keeps its
         own error in ``results`` while the remaining items are still
         applied and saved.  Duplicate references, empty items, or unknown
-        item fields are rejected up front.
+        item fields are rejected up front.  ``attributes`` must be a
+        non-empty dict whose keys come from the four flag names and whose
+        values are real Python bools; a ``property_name`` equal to a flag
+        name is rejected (flags are not properties).
 
         Args:
             schematic_path: Absolute path to the target .kicad_sch file.
             items: List of per-component specs, e.g. ``[{"reference":
                 "R1", "property_name": "Value", "property_value": "22k"},
                 {"reference": "U3", "property_name": "MPN",
-                "property_value": "RC0402FR-0710KL"}]``.  Keys:
+                "property_value": "RC0402FR-0710KL"},
+                {"reference": "R2", "attributes": {"dnp": True,
+                "in_bom": False}}]``.  Keys:
                 ``reference`` (str, required, unique), ``property_name``
-                (str, required), ``property_value`` (str, required; an
-                empty string is a valid value and is permitted).
+                (str, required with ``property_value``), ``property_value``
+                (str, required with ``property_name``; an empty string is a
+                valid value), ``attributes`` (optional non-empty dict with
+                any subset of the four flag names as keys and bools as
+                values).  An entry must carry at least one of the property
+                pair or ``attributes``.
 
         Returns:
             dict with keys: success (bool — every target applied),
             results (list of per-reference dicts: {reference, success,
             units_updated, units_where_updated, units_where_added,
-            action} or {reference, error}), count, applied_count,
-            failure_count, file_modified, backup_path.
+            attributes_applied, action} or {reference, error}), count,
+            applied_count, failure_count, file_modified, backup_path.
+            ``units_where_updated`` / ``units_where_added`` count property
+            writes only; ``attributes_applied`` lists the flags written
+            (sorted) and ``action`` is ``"attributes"`` when only flags were
+            requested.
         """
         if not schematic_path.endswith(".kicad_sch"):
             return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
         if not os.path.isfile(schematic_path):
             return {"error": f"Schematic file not found: {schematic_path!r}"}
-        _ITEM_KEYS = {"reference", "property_name", "property_value"}
+        _ITEM_KEYS = {"reference", "property_name", "property_value", "attributes"}
         if not items:
             return {"error": "items must not be empty"}
         for item in items:
             if not isinstance(item, dict):
                 return {
-                    "error": "each item must be a dict with reference, property_name, property_value"
+                    "error": (
+                        "each item must be a dict with reference and either "
+                        "property_name/property_value or attributes"
+                    )
                 }
             unknown = set(item) - _ITEM_KEYS
             if unknown:
@@ -4600,10 +4759,53 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             ref = item.get("reference")
             if not isinstance(ref, str) or not ref:
                 return {"error": "items must not contain empty or missing references"}
-            if not isinstance(item.get("property_name"), str) or not item["property_name"]:
-                return {"error": "items must contain a non-empty property_name"}
-            if not isinstance(item.get("property_value"), str):
-                return {"error": "items must contain a string property_value"}
+
+            has_name = "property_name" in item
+            has_value = "property_value" in item
+            if has_name != has_value:
+                return {"error": "items must provide property_name and property_value together"}
+            has_property = has_name and has_value
+            if has_property:
+                if not isinstance(item["property_name"], str) or not item["property_name"]:
+                    return {"error": "items must contain a non-empty property_name"}
+                if not isinstance(item["property_value"], str):
+                    return {"error": "items must contain a string property_value"}
+                if item["property_name"] in _SYMBOL_FLAG_NAME_SET:
+                    return {
+                        "error": (
+                            f"property_name {item['property_name']!r} is a symbol flag, "
+                            "not a property; use the attributes field instead"
+                        )
+                    }
+
+            has_attributes = "attributes" in item
+            if has_attributes:
+                attributes = item["attributes"]
+                if not isinstance(attributes, dict):
+                    return {"error": "attributes must be a dict"}
+                if not attributes:
+                    return {"error": "attributes must not be empty"}
+                unknown_attributes = set(attributes) - _SYMBOL_FLAG_NAME_SET
+                if unknown_attributes:
+                    return {
+                        "error": (
+                            f"Unknown attributes: {sorted(unknown_attributes)}. "
+                            f"Valid: {sorted(_SYMBOL_FLAG_NAME_SET)}"
+                        )
+                    }
+                for attr_name, attr_value in attributes.items():
+                    if not isinstance(attr_value, bool):
+                        return {
+                            "error": (
+                                f"attributes[{attr_name!r}] must be a bool, "
+                                f"got {type(attr_value).__name__}"
+                            )
+                        }
+
+            if not has_property and not has_attributes:
+                return {
+                    "error": "each item must contain property_name/property_value or attributes"
+                }
         refs = [item["reference"] for item in items]
         if len(set(refs)) != len(refs):
             return {"error": "items must not contain duplicate references"}
@@ -4615,8 +4817,13 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
 
         try:
 
-            def apply_one(ref: str, name: str, value: str) -> dict[str, Any]:
-                """Apply the property to every unit sharing *ref*."""
+            def apply_one(
+                ref: str,
+                name: str | None,
+                value: str | None,
+                attributes: dict[str, bool] | None,
+            ) -> dict[str, Any]:
+                """Apply the property and/or flags to every unit sharing *ref*."""
                 units: list[Any] = []
                 try:
                     for sym in sch.symbol:
@@ -4634,40 +4841,48 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 updated_count = 0
                 added_count = 0
                 for sym in units:
-                    existing = _find_property_by_name(sym, name)
-                    if existing is not None:
-                        existing.value = value
-                        updated_count += 1
-                    else:
-                        # Clone the Value property to create a new entry with
-                        # the correct structure (at, effects), then rename
-                        # and set it.
-                        new_prop = sym.property.Value.clone()
-                        new_prop.name = name
-                        new_prop.value = value
-                        # Non-standard properties are hidden by default in
-                        # KiCad (only Reference and Value are visible on the
-                        # canvas).  Inject (hide yes) into the effects node of
-                        # the cloned property when needed.
-                        if name not in _STANDARD_VISIBLE_PROPERTIES:
-                            raw_tree = new_prop._pv._tree
-                            for child in raw_tree:
-                                if (
-                                    isinstance(child, list)
-                                    and len(child) >= 1
-                                    and isinstance(child[0], sexpdata.Symbol)
-                                    and child[0].value() == "effects"
-                                ):
-                                    child.append([sexpdata.Symbol("hide"), sexpdata.Symbol("yes")])
-                                    break
-                        added_count += 1
+                    if name is not None:
+                        existing = _find_property_by_name(sym, name)
+                        if existing is not None:
+                            existing.value = value
+                            updated_count += 1
+                        else:
+                            # Clone the Value property to create a new entry with
+                            # the correct structure (at, effects), then rename
+                            # and set it.
+                            new_prop = sym.property.Value.clone()
+                            new_prop.name = name
+                            new_prop.value = value
+                            # Non-standard properties are hidden by default in
+                            # KiCad (only Reference and Value are visible on the
+                            # canvas).  Inject (hide yes) into the effects node of
+                            # the cloned property when needed.
+                            if name not in _STANDARD_VISIBLE_PROPERTIES:
+                                raw_tree = new_prop._pv._tree
+                                for child in raw_tree:
+                                    if (
+                                        isinstance(child, list)
+                                        and len(child) >= 1
+                                        and isinstance(child[0], sexpdata.Symbol)
+                                        and child[0].value() == "effects"
+                                    ):
+                                        child.append(
+                                            [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]
+                                        )
+                                        break
+                            added_count += 1
+                    if attributes:
+                        _apply_symbol_flags(sym, attributes)
 
-                if added_count > 0 and updated_count > 0:
-                    action = "mixed"
-                elif added_count > 0:
-                    action = "added"
+                if name is not None:
+                    if added_count > 0 and updated_count > 0:
+                        action = "mixed"
+                    elif added_count > 0:
+                        action = "added"
+                    else:
+                        action = "updated"
                 else:
-                    action = "updated"
+                    action = "attributes"
 
                 return {
                     "success": True,
@@ -4675,6 +4890,7 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                     "units_updated": len(units),
                     "units_where_updated": updated_count,
                     "units_where_added": added_count,
+                    "attributes_applied": sorted(attributes) if attributes else [],
                     "action": action,
                 }
 
@@ -4682,7 +4898,14 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             for item in items:
                 ref = item["reference"]
                 try:
-                    results.append(apply_one(ref, item["property_name"], item["property_value"]))
+                    results.append(
+                        apply_one(
+                            ref,
+                            item.get("property_name"),
+                            item.get("property_value"),
+                            item.get("attributes"),
+                        )
+                    )
                 except Exception as exc:
                     log.warning("set_symbol_property: reference %r failed: %s", ref, exc)
                     results.append({"error": f"{ref}: {exc}", "reference": ref})
@@ -4698,7 +4921,12 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 sch = safe_schematic(schematic_path)
                 for r, item in zip(results, items):
                     if r.get("success"):
-                        apply_one(item["reference"], item["property_name"], item["property_value"])
+                        apply_one(
+                            item["reference"],
+                            item.get("property_name"),
+                            item.get("property_value"),
+                            item.get("attributes"),
+                        )
 
             if applied_count > 0:
                 try:
@@ -4876,7 +5104,13 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         Returns every ``(property ...)`` entry found on the first unit of the
         component identified by *reference*.  All units of a multi-unit
         symbol share the same property list, so reading from the first unit
-        is sufficient.
+        is sufficient.  The placed symbol's boolean flags are reported
+        separately in ``attributes`` (``exclude_from_sim``, ``in_bom``,
+        ``on_board``, ``dnp``; ``true``/``false``, or ``null`` when the node
+        is missing or its value is not recognised).  They are not
+        ``(property ...)`` entries, so they never appear in ``properties``;
+        like the property list they are read from the first unit, and all
+        units of a multi-unit symbol should agree on them.
 
         Args:
             schematic_path: Absolute path to the target .kicad_sch file.
@@ -4886,7 +5120,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         Returns:
             dict with keys: success (bool — every component found),
             results (list of per-component dicts: {success, reference,
-            properties (list of {name (str), value (str)})}, or
+            properties (list of {name (str), value (str)}), attributes
+            (dict of the four flag names → bool or None)}, or
             {reference, error} for components not found), count,
             failure_count.
         """
@@ -4942,6 +5177,10 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 "success": True,
                 "reference": ref,
                 "properties": properties,
+                "attributes": {
+                    flag_name: _read_symbol_flag(first_unit, flag_name)
+                    for flag_name in _SYMBOL_FLAG_NAMES
+                },
             }
 
         try:

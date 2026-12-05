@@ -203,6 +203,29 @@ _REAL_AQY282S_LIB_TEXT = """
 """
 
 
+# Minimal placed-symbol schematic that omits the optional ``dnp`` / ``on_board``
+# flag nodes (but keeps ``in_pos_files``) — used to prove missing flags are
+# inserted without disturbing existing nodes.
+_MINIMAL_NO_FLAG_SCH_TEXT = """(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0")
+  (uuid "11111111-1111-1111-1111-111111111111") (paper "A4")
+  (lib_symbols)
+  (symbol (lib_id "Device:R_Small") (at 100 100 0) (unit 1) (body_style 1)
+    (exclude_from_sim no) (in_bom yes) (in_pos_files yes)
+    (uuid "22222222-2222-2222-2222-222222222222")
+    (property "Reference" "R1" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "R_Small" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+    (property "Footprint" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+    (property "Datasheet" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+    (property "Description" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+    (pin "1" (uuid "33333333-3333-3333-3333-333333333333"))
+    (instances (project "test" (path "/11111111-1111-1111-1111-111111111111"
+      (reference "R1") (unit 1))))
+  )
+  (sheet_instances (path "/" (page "1")))
+)
+"""
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -362,6 +385,77 @@ def _effects_hide_yes(node: list) -> bool:
         return False
 
     return walk(node)
+
+
+def _symbol_units(path: str, reference: str) -> list:
+    """Return every placed unit in *path* whose Reference equals *reference*."""
+    sch = skip.Schematic(path)
+    units = []
+    for sym in sch.symbol:
+        try:
+            if sym.property.Reference.value == reference:
+                units.append(sym)
+        except AttributeError:
+            continue
+    return units
+
+
+def _flag_node(raw_node: list, name: str) -> list | None:
+    """Return the direct ``(name ...)`` flag child of a placed symbol node."""
+    import sexpdata
+
+    for child in raw_node:
+        if (
+            isinstance(child, list)
+            and child
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == name
+        ):
+            return child
+    return None
+
+
+def _flag_value(raw_node: list, name: str) -> str | None:
+    """Return a flag's atom text (``yes`` / ``no`` / arbitrary), or None."""
+    import sexpdata
+
+    node = _flag_node(raw_node, name)
+    if node is None or len(node) < 2:
+        return None
+    atom = node[1]
+    return atom.value() if isinstance(atom, sexpdata.Symbol) else str(atom)
+
+
+def _flag_count(raw_node: list, name: str) -> int:
+    """Count direct flag children named *name*."""
+    import sexpdata
+
+    return sum(
+        1
+        for child in raw_node
+        if isinstance(child, list)
+        and child
+        and isinstance(child[0], sexpdata.Symbol)
+        and child[0].value() == name
+    )
+
+
+def _node_text(node: list) -> str:
+    """Serialise an s-expression node for byte-level content comparison."""
+    import sexpdata
+
+    return sexpdata.dumps(node)
+
+
+def _child_tags(raw_node: list) -> list[str]:
+    """Return the head tag of every list child of an s-expression node."""
+    import sexpdata
+
+    return [
+        child[0].value()
+        for child in raw_node
+        if isinstance(child, list) and child and isinstance(child[0], sexpdata.Symbol)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -2055,6 +2149,326 @@ class TestSetComponentProperty:
                 pytest.fail("Footprint property is not hidden after update")
         pytest.fail("R1 not found in written schematic")
 
+    @staticmethod
+    def _assert_rejected(tools, path, items):
+        """Assert an item batch is rejected without touching the file."""
+        before = Path(path).read_bytes()
+        result = asyncio.run(tools["set_symbol_property"](schematic_path=path, items=items))
+        assert "error" in result, result
+        assert Path(path).read_bytes() == before
+        assert not os.path.exists(path + ".bak")
+        return result
+
+    def test_sets_dnp_and_bom_flags(self, tools, tmp_sch):
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[{"reference": "R1", "attributes": {"in_bom": False, "dnp": True}}],
+            )
+        )
+        assert result.get("success") is True, result
+        item = result["results"][0]
+        assert item["action"] == "attributes"
+        assert item["attributes_applied"] == ["dnp", "in_bom"]
+        assert item["units_updated"] == 1
+        assert item["units_where_updated"] == 0
+        assert item["units_where_added"] == 0
+
+        raw = _symbol_units(tmp_sch, "R1")[0]._pv._tree
+        assert _flag_value(raw, "dnp") == "yes"
+        assert _flag_value(raw, "in_bom") == "no"
+
+        listed = asyncio.run(
+            tools["list_symbol_properties"](schematic_path=tmp_sch, references=["R1"])
+        )
+        attributes = listed["results"][0]["attributes"]
+        assert attributes["dnp"] is True
+        assert attributes["in_bom"] is False
+
+    def test_flags_written_to_every_unit(self, tools, tmp_multi_sch):
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_multi_sch,
+                items=[{"reference": "U1", "attributes": {"dnp": True, "on_board": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["results"][0]["units_updated"] == 2
+        units = _symbol_units(tmp_multi_sch, "U1")
+        assert len(units) == 2
+        for unit in units:
+            raw = unit._pv._tree
+            assert _flag_value(raw, "dnp") == "yes"
+            assert _flag_value(raw, "on_board") == "no"
+
+    def test_sets_exclude_from_sim_on_every_unit(self, tools, tmp_multi_sch):
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_multi_sch,
+                items=[
+                    {
+                        "reference": "U1",
+                        "attributes": {"exclude_from_sim": True, "in_bom": False},
+                    }
+                ],
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["results"][0]["units_updated"] == 2
+        units = _symbol_units(tmp_multi_sch, "U1")
+        assert len(units) == 2
+        for unit in units:
+            raw = unit._pv._tree
+            assert _flag_value(raw, "exclude_from_sim") == "yes"
+            assert _flag_value(raw, "in_bom") == "no"
+
+        listed = asyncio.run(
+            tools["list_symbol_properties"](schematic_path=tmp_multi_sch, references=["U1"])
+        )
+        attributes = listed["results"][0]["attributes"]
+        assert attributes["exclude_from_sim"] is True
+        assert attributes["in_bom"] is False
+
+    def test_only_requested_flags_change(self, tools, tmp_sch):
+        asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[{"reference": "R1", "attributes": {"dnp": True}}],
+            )
+        )
+        raw = _symbol_units(tmp_sch, "R1")[0]._pv._tree
+        assert _flag_value(raw, "exclude_from_sim") == "no"
+        assert _flag_value(raw, "in_bom") == "yes"
+        assert _flag_value(raw, "on_board") == "yes"
+        assert _flag_value(raw, "dnp") == "yes"
+
+    def test_property_and_attributes_share_one_backup(self, tools, tmp_sch):
+        before = Path(tmp_sch).read_bytes()
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[
+                    {
+                        "reference": "R2",
+                        "property_name": "MPN",
+                        "property_value": "X1",
+                        "attributes": {"dnp": True, "on_board": False},
+                    }
+                ],
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["results"][0]["action"] == "added"
+        raw = _symbol_units(tmp_sch, "R2")[0]._pv._tree
+        assert _flag_value(raw, "dnp") == "yes"
+        assert _flag_value(raw, "on_board") == "no"
+        assert _property_pairs(raw)["MPN"] == "X1"
+
+        backups = list(Path(tmp_sch).parent.glob(Path(tmp_sch).name + ".bak*"))
+        assert len(backups) == 1
+        assert Path(tmp_sch + ".bak").read_bytes() == before
+
+    def test_inserts_missing_flags_and_keeps_existing_nodes(self, tools, tmp_path):
+        path = tmp_path / "no_flags.kicad_sch"
+        path.write_text(_MINIMAL_NO_FLAG_SCH_TEXT, encoding="utf-8")
+
+        before_raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        before_pos_node = _node_text(_flag_node(before_raw, "in_pos_files"))
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"dnp": True, "on_board": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+
+        after_raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_value(after_raw, "on_board") == "no"
+        assert _flag_value(after_raw, "dnp") == "yes"
+        assert _node_text(_flag_node(after_raw, "in_pos_files")) == before_pos_node
+        after_tags = _child_tags(after_raw)
+        # Existing nodes are not rewritten. New flags take their canonical
+        # place around the in_pos_files anchor, which therefore shifts right.
+        assert (
+            after_tags.index("on_board")
+            < after_tags.index("in_pos_files")
+            < after_tags.index("dnp")
+            < after_tags.index("uuid")
+        )
+        assert _flag_value(after_raw, "exclude_from_sim") == "no"
+        assert _flag_value(after_raw, "in_bom") == "yes"
+
+    def test_normalises_flag_node_with_extra_atoms(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace(
+            "(in_pos_files yes)", "(in_pos_files yes) (dnp yes extra)"
+        )
+        path = tmp_path / "extra_atoms.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"dnp": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_count(raw, "dnp") == 1
+        assert _node_text(_flag_node(raw, "dnp")) == "(dnp no)"
+
+    def test_removes_duplicate_flag_nodes(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace(
+            "(in_pos_files yes)", "(in_pos_files yes) (dnp no) (dnp yes)"
+        )
+        path = tmp_path / "duplicate_flags.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"dnp": True}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_count(raw, "dnp") == 1
+        assert _node_text(_flag_node(raw, "dnp")) == "(dnp yes)"
+
+    def test_dedupes_unrequested_flag_nodes(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace(
+            "(in_pos_files yes)", "(in_pos_files yes) (dnp yes) (dnp no)"
+        )
+        path = tmp_path / "unrequested_duplicates.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"in_bom": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_value(raw, "in_bom") == "no"
+        assert _flag_count(raw, "dnp") == 1
+        assert _node_text(_flag_node(raw, "dnp")) == "(dnp no)"
+
+        listed = asyncio.run(
+            tools["list_symbol_properties"](schematic_path=str(path), references=["R1"])
+        )
+        assert listed["results"][0]["attributes"]["dnp"] is False
+
+    def test_missing_flag_inserted_in_canonical_position(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace("(exclude_from_sim no) ", "").replace(
+            "(in_bom yes)", "(in_bom yes) (on_board yes)"
+        )
+        path = tmp_path / "missing_exclude.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"exclude_from_sim": True}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_value(raw, "exclude_from_sim") == "yes"
+        tags = _child_tags(raw)
+        assert tags.index("exclude_from_sim") < tags.index("in_bom")
+        assert tags.index("on_board") < tags.index("in_pos_files")
+        assert _node_text(_flag_node(raw, "in_pos_files")) == "(in_pos_files yes)"
+
+    def test_rejects_non_bool_attribute_value(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools, tmp_sch, [{"reference": "R1", "attributes": {"dnp": "yes"}}]
+        )
+        assert "bool" in result["error"]
+
+    def test_rejects_int_attribute_value(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools, tmp_sch, [{"reference": "R1", "attributes": {"dnp": 1}}]
+        )
+        assert "int" in result["error"]
+
+    def test_rejects_none_attribute_value(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools, tmp_sch, [{"reference": "R1", "attributes": {"dnp": None}}]
+        )
+        assert "NoneType" in result["error"]
+
+    def test_rejects_unknown_attribute_name(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools, tmp_sch, [{"reference": "R1", "attributes": {"bogus": True}}]
+        )
+        assert "bogus" in result["error"]
+
+    def test_rejects_empty_attributes(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"reference": "R1", "attributes": {}}])
+
+    def test_rejects_item_without_property_or_attributes(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"reference": "R1"}])
+
+    def test_rejects_property_named_like_flag(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "dnp", "property_value": "yes"}],
+        )
+        assert "dnp" in result["error"]
+
+    def test_rejects_attributes_without_reference(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"attributes": {"dnp": True}}])
+
+    def test_rejects_non_dict_attributes(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"reference": "R1", "attributes": ["dnp"]}])
+
+    def test_rejects_partial_property_pair(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"reference": "R1", "property_name": "Value"}])
+
+    def test_partial_apply_writes_valid_item(self, tools, tmp_sch):
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[
+                    {"reference": "Z99", "attributes": {"dnp": True}},
+                    {
+                        "reference": "R2",
+                        "property_name": "MPN",
+                        "property_value": "X1",
+                        "attributes": {"dnp": True},
+                    },
+                ],
+            )
+        )
+        assert result["success"] is False, result
+        assert result["applied_count"] == 1
+        assert result["failure_count"] == 1
+        assert result["results"][0]["reference"] == "Z99"
+        assert "error" in result["results"][0]
+        assert result["results"][1]["success"] is True
+        raw = _symbol_units(tmp_sch, "R2")[0]._pv._tree
+        assert _flag_value(raw, "dnp") == "yes"
+        assert _property_pairs(raw)["MPN"] == "X1"
+
+    def test_flag_write_is_idempotent(self, tools, tmp_path):
+        path = tmp_path / "idempotent_flags.kicad_sch"
+        path.write_text(_MINIMAL_NO_FLAG_SCH_TEXT, encoding="utf-8")
+        for _ in range(2):
+            result = asyncio.run(
+                tools["set_symbol_property"](
+                    schematic_path=str(path),
+                    items=[{"reference": "R1", "attributes": {"dnp": True, "on_board": True}}],
+                )
+            )
+            assert result.get("success") is True, result
+            raw = _symbol_units(str(path), "R1")[0]._pv._tree
+            assert _flag_count(raw, "dnp") == 1
+            assert _flag_count(raw, "on_board") == 1
+            assert _flag_value(raw, "dnp") == "yes"
+            assert _flag_value(raw, "on_board") == "yes"
+
 
 # ---------------------------------------------------------------------------
 # TestListComponentProperties
@@ -2185,6 +2599,42 @@ class TestListComponentProperties:
         by_name = {p["name"]: p["value"] for p in result["results"][0]["properties"]}
         assert "MPN" in by_name, f"MPN not found in properties: {list(by_name)}"
         assert by_name["MPN"] == "RC0402FR-0710KL"
+
+    def test_reports_symbol_flags(self, tools, tmp_sch):
+        result = asyncio.run(
+            tools["list_symbol_properties"](
+                schematic_path=tmp_sch,
+                references=["R1"],
+            )
+        )
+        assert result.get("success") is True, result
+        entry = result["results"][0]
+        assert entry["attributes"] == {
+            "exclude_from_sim": False,
+            "in_bom": True,
+            "on_board": True,
+            "dnp": False,
+        }
+        # Flags are not (property ...) nodes and must not leak into properties.
+        assert "dnp" not in {p["name"] for p in entry["properties"]}
+
+    def test_missing_or_invalid_flag_is_null(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace("(in_bom yes)", "(in_bom yes) (dnp maybe)")
+        path = tmp_path / "odd_flags.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+        result = asyncio.run(
+            tools["list_symbol_properties"](
+                schematic_path=str(path),
+                references=["R1"],
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["results"][0]["attributes"] == {
+            "exclude_from_sim": False,
+            "in_bom": True,
+            "on_board": None,
+            "dnp": None,
+        }
 
 
 # ---------------------------------------------------------------------------

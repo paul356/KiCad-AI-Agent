@@ -41,10 +41,10 @@ These are read-only tools. They must be used when the LLM is asked to add a comp
 | `add_symbol_to_schematic` | Place a new symbol at a given position |
 | `create_symbol` | Define a new symbol into a symbol library (definition only — no schematic placement) |
 | `remove_symbol_from_schematic` | Remove one or more symbols by reference |
-| `set_symbol_property` | Update any property on one or more components (batch, partial-apply) |
+| `set_symbol_property` | Update any property and/or the DNP, BOM, board and simulation flags on one or more components (batch, partial-apply) |
 | `update_schematic_symbol_pin` | Rename a pin number/name in a schematic's cached `lib_symbols` copy |
 | `update_schematic_symbol_from_library` | Replace a schematic's cached `lib_symbols` definition with the current library version (definition only) |
-| `list_symbol_properties` | Read all properties of one or more components (batch) |
+| `list_symbol_properties` | Read all properties and the DNP/BOM/board/simulation flags of one or more components (batch) |
 | `delete_symbol_property` | Remove a custom property |
 | `move_component` | Shift a component by a delta, optionally per unit |
 | `add_label_to_schematic` | Add a net label at a position |

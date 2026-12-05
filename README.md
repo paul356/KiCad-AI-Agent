@@ -287,7 +287,7 @@ kcaa
 | `place_symbol_relative` | Place a symbol relative to an existing component |
 | `remove_symbol_from_schematic` | Remove placed symbol by reference |
 | `move_component` | Move and/or rotate a placed component |
-| `set_symbol_property` | Set a property field on a placed symbol |
+| `set_symbol_property` | Set property fields and DNP/BOM/board/simulation flags on a placed symbol |
 | `update_schematic_symbol_pin` | Rename a pin number and/or pin name in a schematic's cached `lib_symbols` copy |
 | `update_schematic_symbol_from_library` | Refresh a schematic's cached `lib_symbols` definition from the library (graphics, pins, unit sub-symbols and definition properties; placements keep their fields) |
 | `rename_symbol` | Rename a placed symbol's reference designator |
