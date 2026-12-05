@@ -71,6 +71,30 @@ _DESIGN_RULE_FIELD_MAP: dict[str, str] = {
 # Reverse map: KiCad 10.0 key → user-facing name (for read-back).
 _PRO_KEY_TO_USER: dict[str, str] = {v: k for k, v in _DESIGN_RULE_FIELD_MAP.items()}
 
+# Defaults for the numeric design minimums KiCad 10.0.6 exposes in Board
+# Setup; the solder mask/paste keys and ``use_height_for_length_calcs`` are
+# intentionally excluded (pcbnew/board_design_settings.cpp, 10.0.6).  Used
+# to bootstrap projects whose ``.kicad_pro`` predates that section.
+_KICAD_DEFAULT_DESIGN_RULES: dict[str, float | int] = {
+    "min_clearance": 0.0,
+    "min_connection": 0.0,
+    "min_track_width": 0.2,
+    "min_via_annular_width": 0.1,
+    "min_via_diameter": 0.5,
+    "min_through_hole_diameter": 0.3,
+    "min_microvia_diameter": 0.2,
+    "min_microvia_drill": 0.1,
+    "min_hole_to_hole": 0.25,
+    "min_hole_clearance": 0.25,
+    "min_silk_clearance": 0.0,
+    "min_groove_width": 0.0,
+    "min_resolved_spokes": 2,
+    "min_text_height": 0.8,
+    "min_text_thickness": 0.08,
+    "min_copper_edge_clearance": 0.5,
+    "max_error": 0.005,
+}
+
 
 def _find_section(tree: list[Any], tag: str) -> list[Any] | None:
     """Return the first child list whose first element is *tag* (a Symbol).
@@ -248,7 +272,14 @@ def update_design_rules_in_file(pro_file: str, updates: dict[str, float]) -> dic
     is created automatically.
 
     Design rules are stored in ``board.design_settings.rules`` in the
-    project file (KiCad 10.0+ format).
+    project file (KiCad 10.0+ format).  When that section is absent (older
+    projects, or projects created headlessly), it is bootstrapped from
+    KiCad 10's default values before *updates* are applied, so the caller
+    is never blocked on opening Board Setup in KiCad.  Calling with an
+    empty mapping on a project that lacks the section still writes the
+    bootstrapped section; it is not a no-op.  Updating
+    ``min_resolved_spokes`` stores an integer (non-integral input is
+    truncated).
 
     Args:
         pro_file: Absolute path to the ``.kicad_pro`` file.
@@ -258,6 +289,9 @@ def update_design_rules_in_file(pro_file: str, updates: dict[str, float]) -> dic
 
     Returns:
         ``{"success": True, "updated": [...], ...}`` or an error dict.
+        The ``bootstrapped`` key (``True``) and a defaults-based
+        ``warning`` appear only when ``board.design_settings.rules`` had
+        to be created.
     """
     # Validate field names
     invalid = [k for k in updates if k not in _USER_FACING_DESIGN_RULE_FIELDS]
@@ -274,26 +308,36 @@ def update_design_rules_in_file(pro_file: str, updates: dict[str, float]) -> dic
     if not isinstance(board, dict):
         return {"success": False, "error": "No 'board' section in project file."}
 
+    bootstrapped = False
     ds = board.get("design_settings")
     if not isinstance(ds, dict):
-        return {"success": False, "error": "No 'board.design_settings' section in project file."}
+        ds = {}
+        board["design_settings"] = ds
+        bootstrapped = True
 
     rules = ds.get("rules")
+    malformed_rules = "rules" in ds and not isinstance(rules, dict)
     if not isinstance(rules, dict):
-        return {
-            "success": False,
-            "error": "No 'board.design_settings.rules' section in project file. "
-            "Open Board Setup in KiCad, adjust any value, and click OK to generate this section.",
-        }
+        rules = dict(_KICAD_DEFAULT_DESIGN_RULES)
+        ds["rules"] = rules
+        bootstrapped = True
 
     changed: list[str] = []
     for user_key, value in updates.items():
         pro_key = _DESIGN_RULE_FIELD_MAP[user_key]
         old_val = rules.get(pro_key)
-        rules[pro_key] = float(value)
-        changed.append(f"{user_key}: {old_val}mm → {value}mm")
+        if pro_key == "min_resolved_spokes":
+            rules[pro_key] = int(value)
+            unit = ""
+        else:
+            rules[pro_key] = float(value)
+            unit = "mm"
+        if bootstrapped:
+            changed.append(f"{user_key}: default {old_val}{unit} → {value}{unit}")
+        else:
+            changed.append(f"{user_key}: {old_val}mm → {value}mm")
 
-    if not changed:
+    if not changed and not bootstrapped:
         return {"success": True, "updated": [], "message": "No matching fields found to update."}
 
     try:
@@ -302,6 +346,27 @@ def update_design_rules_in_file(pro_file: str, updates: dict[str, float]) -> dic
         return {"success": False, "error": f"Failed to write project file: {exc}"}
 
     log.info("Updated design rules in %s: %s", pro_file, changed)
+    if bootstrapped:
+        log.info("Bootstrapped board.design_settings.rules in %s from KiCad defaults", pro_file)
+        preamble = (
+            "Created 'board.design_settings.rules' with KiCad 10 defaults "
+            f"({len(_KICAD_DEFAULT_DESIGN_RULES)} fields); "
+        )
+        if malformed_rules:
+            preamble += "replaced a malformed 'rules' block. Review the values before running DRC. "
+        else:
+            preamble += "review the values before running DRC. "
+        return {
+            "success": True,
+            "updated": changed,
+            "backup_path": bak_path,
+            "bootstrapped": True,
+            "warning": (
+                preamble + f"Changes saved to {pro_file}. Reopen the project in KiCad "
+                "for design rules to take effect."
+            ),
+        }
+
     return {
         "success": True,
         "updated": changed,

@@ -46,6 +46,8 @@ Valid fields: `min_clearance`, `min_track_width`, `min_via_size`, `min_through_d
 
 Values are in **millimetres**. Creates `.bak` backup automatically.
 
+If the project has no `board.design_settings.rules` block yet, the tool creates it from KiCad 10's defaults before applying your values, and returns `bootstrapped: true` with a warning to review the defaults. Boards that still carry legacy `(setup (design_rules ...))` values in the `.kicad_pcb` keep those values until KiCad migrates them; this tool only writes the project file.
+
 ## 3. Create or update net classes
 Call **set_net_class_rules(project_path, class_name, updates)**. If the class doesn't
 exist, it's created from Default values with your overrides applied on top.
