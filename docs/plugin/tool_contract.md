@@ -497,7 +497,7 @@ set_symbol_property(schematic_path="/abs/project/board.kicad_sch",
 
 **Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "action": "updated", "units_updated": 1, "units_where_updated": 1, "units_where_added": 0, "attributes_applied": ["dnp", "in_bom"]}], "count": 1, "applied_count": 1, "failure_count": 0, "file_modified": "...", "backup_path": "..."}`
 
-`action` is `"attributes"` when only flags were requested; `attributes_applied` is the sorted list of flags written (property-only entries return `[]`); `units_where_updated` / `units_where_added` count property writes only.
+`action` is `"attributes"` when only flags were requested; `attributes_applied` is the sorted list of flags written (property-only entries return `[]`); `units_where_updated` / `units_where_added` count property writes only. `units_updated` is the number of placed units that share the reference and were written — it does not depend on whether a value actually changed, unlike `units_where_updated` / `units_where_added`.
 
 ---
 
@@ -510,7 +510,7 @@ set_symbol_property(schematic_path="/abs/project/board.kicad_sch",
 
 **Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "properties": [{"name": "Reference", "value": "R1"}, {"name": "Value", "value": "10k"}], "attributes": {"exclude_from_sim": false, "in_bom": true, "on_board": true, "dnp": false}}], "count": 1, "failure_count": 0}`
 
-All four `attributes` keys are always present; each is `true` / `false`, or `null` when the flag node is missing or its value is unrecognised. Flags are read from the first unit (all units of a multi-unit symbol should agree) and never appear in `properties`.
+All four `attributes` keys are always present; each is `true` / `false`, or `null` when the flag node is missing or its value is unrecognised. Both `properties` and `attributes` are read from the first unit of the reference; a well-formed multi-unit symbol should carry identical flags on every unit. Flags never appear in `properties`.
 
 ---
 

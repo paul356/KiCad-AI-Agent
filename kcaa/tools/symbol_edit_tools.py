@@ -1807,25 +1807,40 @@ def _find_property_by_name(sym: Any, name: str) -> Any | None:
 
 # Boolean flags KiCad stores as direct ``(flag yes|no)`` children of a placed
 # ``(symbol ...)``.  kicad-skip does not model them as properties, so they are
-# read and written through the raw s-expression tree.  The tuple order is the
-# order KiCad itself emits, used when several missing nodes are inserted.
+# read and written through the raw s-expression tree.  ``_SYMBOL_FLAG_ORDER``
+# is the order KiCad itself emits (``in_pos_files`` is a position-only
+# neighbour used to place new flags, never inserted or rewritten).
 _SYMBOL_FLAG_NAMES: tuple[str, ...] = ("exclude_from_sim", "in_bom", "on_board", "dnp")
 _SYMBOL_FLAG_NAME_SET: frozenset[str] = frozenset(_SYMBOL_FLAG_NAMES)
+_SYMBOL_FLAG_ORDER: tuple[str, ...] = (
+    "exclude_from_sim",
+    "in_bom",
+    "on_board",
+    "in_pos_files",
+    "dnp",
+)
 _FLAG_TRUE_VALUES: frozenset[str] = frozenset({"yes", "true", "1"})
 _FLAG_FALSE_VALUES: frozenset[str] = frozenset({"no", "false", "0"})
 
 
-def _find_symbol_flag_node(raw_tree: list, name: str) -> list | None:
-    """Return the direct ``(name ...)`` child of *raw_tree*, if present."""
-    for child in raw_tree:
+def _find_symbol_flag_nodes(raw_tree: list, name: str) -> list[list]:
+    """Return every direct ``(name ...)`` child of *raw_tree*."""
+    return [
+        child
+        for child in raw_tree
         if (
             isinstance(child, list)
             and child
             and isinstance(child[0], sexpdata.Symbol)
             and child[0].value() == name
-        ):
-            return child
-    return None
+        )
+    ]
+
+
+def _find_symbol_flag_node(raw_tree: list, name: str) -> list | None:
+    """Return the first direct ``(name ...)`` child of *raw_tree*, if present."""
+    nodes = _find_symbol_flag_nodes(raw_tree, name)
+    return nodes[0] if nodes else None
 
 
 def _read_symbol_flag(sym: Any, name: str) -> bool | None:
@@ -1851,12 +1866,11 @@ def _read_symbol_flag(sym: Any, name: str) -> bool | None:
     return None
 
 
-def _flag_insert_index(raw_tree: list) -> int:
-    """Index at which a new flag node is inserted in KiCad's child order.
+def _flag_anchor_index(raw_tree: list) -> int:
+    """Fallback index for a new flag with no flag neighbour to order against.
 
-    Flags follow ``body_style`` and precede ``fields_autoplaced`` / ``uuid``,
-    falling back to the first ``property`` / ``pin`` / ``instances`` child and
-    finally to the end of the node.
+    Prefers directly before ``fields_autoplaced`` / ``uuid``, then before the
+    first ``property`` / ``pin`` / ``instances`` child, and finally appends.
     """
     for anchors in (("fields_autoplaced", "uuid"), ("property", "pin", "instances")):
         for index, child in enumerate(raw_tree):
@@ -1870,28 +1884,57 @@ def _flag_insert_index(raw_tree: list) -> int:
     return len(raw_tree)
 
 
+def _flag_insert_index(raw_tree: list, name: str) -> int:
+    """Return the index at which a missing *name* flag belongs.
+
+    Uses the canonical flag order so a new flag lands before the first flag
+    that sorts after it (or directly after the last flag that sorts before
+    it), regardless of where the other flags currently sit.
+    """
+    rank = _SYMBOL_FLAG_ORDER.index(name)
+    ranks: list[tuple[int, int]] = []
+    for index, child in enumerate(raw_tree):
+        if isinstance(child, list) and child and isinstance(child[0], sexpdata.Symbol):
+            tag = child[0].value()
+            if tag in _SYMBOL_FLAG_ORDER:
+                ranks.append((index, _SYMBOL_FLAG_ORDER.index(tag)))
+    for index, child_rank in ranks:
+        if child_rank > rank:
+            return index
+    for index, child_rank in reversed(ranks):
+        if child_rank <= rank:
+            return index + 1
+    return _flag_anchor_index(raw_tree)
+
+
 def _apply_symbol_flags(sym: Any, attributes: dict[str, bool]) -> None:
-    """Set boolean flags on *sym*'s raw tree, updating or inserting nodes."""
+    """Set boolean flags on *sym*'s raw tree, updating or inserting nodes.
+
+    Existing nodes are normalised to exactly ``(name yes|no)`` and duplicate
+    nodes with the same name are removed so the written value is the only
+    one KiCad can see.
+    """
     raw_tree = sym._pv._tree
     missing: list[str] = []
     for name in _SYMBOL_FLAG_NAMES:
         if name not in attributes:
             continue
-        value = sexpdata.Symbol("yes" if attributes[name] else "no")
-        node = _find_symbol_flag_node(raw_tree, name)
-        if node is None:
+        nodes = _find_symbol_flag_nodes(raw_tree, name)
+        if not nodes:
             missing.append(name)
-        elif len(node) >= 2:
-            node[1] = value
-        else:
-            node.append(value)
-    if missing:
-        index = _flag_insert_index(raw_tree)
-        for offset, name in enumerate(missing):
-            raw_tree.insert(
-                index + offset,
-                [sexpdata.Symbol(name), sexpdata.Symbol("yes" if attributes[name] else "no")],
-            )
+            continue
+        atom = sexpdata.Symbol("yes" if attributes[name] else "no")
+        nodes[0][:] = [sexpdata.Symbol(name), atom]
+        extra_nodes = nodes[1:]
+        if extra_nodes:
+            raw_tree[:] = [
+                child for child in raw_tree if not any(child is extra for extra in extra_nodes)
+            ]
+    for name in missing:
+        raw_tree.insert(
+            _flag_insert_index(raw_tree, name),
+            [sexpdata.Symbol(name), sexpdata.Symbol("yes" if attributes[name] else "no")],
+        )
 
 
 def _get_extends_base_name(lib_sym_raw: list) -> str | None:

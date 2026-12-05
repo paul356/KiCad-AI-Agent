@@ -17,7 +17,11 @@ tools: [set_symbol_property, rename_symbol, list_symbol_properties, delete_symbo
 # Recommended property workflow
 1. Call **list_symbol_properties(schematic_path, references)** to see existing
    properties for one or more components (returns `{name, value}` pairs from
-   the first unit of each multi-unit symbol).
+   the first unit of each multi-unit symbol), plus an `attributes` object with
+   the `exclude_from_sim` / `in_bom` / `on_board` / `dnp` flags (`true` /
+   `false`, or `null` when the flag node is missing or its value is
+   unrecognised; read from the first unit, which should agree with the rest
+   of a well-formed multi-unit symbol).
 2. Call **set_symbol_property(schematic_path, items)** to add or update.
    Each ``items`` entry is ``{"reference", "property_name", "property_value"}``
    (e.g. ``[{"reference": "R1", "property_name": "Value", "property_value":
@@ -30,8 +34,9 @@ tools: [set_symbol_property, rename_symbol, list_symbol_properties, delete_symbo
    Non-standard
    properties
    (anything besides Reference and Value) are hidden on the canvas by default.
-   Each target returns `action` ("added", "updated", or "mixed") to tell you
-   what happened per-unit.
+   Each target returns `action` ("added", "updated", or "mixed" for property
+   writes; "attributes" when only flags were requested) to tell you what
+   happened per-unit.
 3. To remove, call **delete_symbol_property(schematic_path, reference, property_name)**.
    `Reference` and `Value` are KiCad-required and **cannot be deleted**; attempting to do so
    returns an error without modifying the file.
