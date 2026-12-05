@@ -2357,7 +2357,7 @@ if _WX_AVAILABLE:
                     turn_ended = True
                     turn_ctx = evt.get("ctx") or {}
                 if etype == "tool_call" and evt.get("name"):
-                    self._mark_tool_dirty(evt["name"])
+                    self._mark_tool_dirty(evt["name"], evt.get("args") or {})
 
             # One merged render pass per tick: incremental stream update for
             # the draft, then a full conversation render for new entries.
@@ -2493,10 +2493,10 @@ if _WX_AVAILABLE:
             )
             wx.CallAfter(self._load_shell, "watchdog-retry")
 
-        def _mark_tool_dirty(self, name: str) -> None:
+        def _mark_tool_dirty(self, name: str, args: dict) -> None:
             """Track whether a tool call modified the PCB/schematic on disk."""
             try:
-                from ..llm_client import _META_TOOL_NAMES
+                from ..llm_client import _META_TOOL_NAMES, tool_call_is_dry_run
                 from ..tool_registry import get_tool_policy
 
                 # Meta tools (enable_tool/disable_tool/get_tool_schema) are
@@ -2506,6 +2506,12 @@ if _WX_AVAILABLE:
             except Exception as e:
                 log.error("Failed to get tool policy for %s: %s", name, e)
                 policy = None
+                tool_call_is_dry_run = None
+
+            # A dry run writes nothing, so the "Schematic updated on disk"
+            # notice would be false.
+            if tool_call_is_dry_run is not None and tool_call_is_dry_run(policy, args):
+                return
 
             if policy and policy.path_arg == "pcb_path" and policy.mark_dirty:
                 self._pcb_edited = True

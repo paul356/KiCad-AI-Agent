@@ -119,6 +119,7 @@ class SchematicParser:
         self.components: list[dict[str, Any]] = []
         self.labels: list[dict[str, Any]] = []
         self.wires: list[dict[str, Any]] = []
+        self.buses: list[dict[str, Any]] = []
         self.junctions: list[dict[str, Any]] = []
         self.no_connects: list[dict[str, Any]] = []
         self.power_symbols: list[dict[str, Any]] = []
@@ -162,6 +163,7 @@ class SchematicParser:
         self._extract_components()
         self._extract_sheet_components()
         self._extract_wires()
+        self._extract_buses()
         self._extract_junctions()
         self._extract_labels()
         self._extract_power_symbols()
@@ -173,6 +175,7 @@ class SchematicParser:
             "nets": dict(self.nets),
             "labels": self.labels,
             "wires": self.wires,
+            "buses": self.buses,
             "junctions": self.junctions,
             "power_symbols": self.power_symbols,
             "component_count": len(self.component_info),
@@ -514,6 +517,31 @@ class SchematicParser:
             pass
         print(f"Extracted {len(self.wires)} wires")
 
+    def _extract_buses(self) -> None:
+        """Extract bus-segment information from schematic.
+
+        Buses use the same ``(bus (pts (xy …) (xy …)))`` geometry as wires.
+        A schematic with exactly one bus exposes the bare node rather than a
+        collection, so ``_normalize_iterable`` handles both shapes.
+        """
+        print("Extracting buses")
+        try:
+            for bus in _normalize_iterable(self._sch.bus):
+                try:
+                    xys = bus.pts.xy
+                    s, e = xys[0].value, xys[1].value
+                    self.buses.append(
+                        {
+                            "start": {"x": float(s[0]), "y": float(s[1])},
+                            "end": {"x": float(e[0]), "y": float(e[1])},
+                        }
+                    )
+                except (AttributeError, IndexError, TypeError):
+                    continue
+        except AttributeError:
+            pass
+        print(f"Extracted {len(self.buses)} buses")
+
     def _extract_junctions(self) -> None:
         """Extract junction information from schematic."""
         print("Extracting junctions")
@@ -539,7 +567,7 @@ class SchematicParser:
 
         # Local labels: (label "NAME" (at x y angle) ...)
         try:
-            for label in self._sch.label._elements:
+            for label in _normalize_iterable(self._sch.label):
                 try:
                     at_val = label.at.value
                     self.labels.append(
@@ -560,7 +588,7 @@ class SchematicParser:
 
         # Global labels
         try:
-            for label in self._sch.global_label._elements:
+            for label in _normalize_iterable(self._sch.global_label):
                 try:
                     at_val = label.at.value
                     self.global_labels.append(
@@ -579,26 +607,27 @@ class SchematicParser:
         except AttributeError:
             pass
 
-        # Hierarchical labels
+        # Hierarchical labels.  A schematic with one hierarchical label makes
+        # skip expose the label node itself instead of a collection, so
+        # ``_normalize_iterable`` is required here (same wrapper handling as
+        # sheet pins).
         try:
-            hl_coll = self._sch.hierarchical_label
-            if hl_coll is not None:
-                for label in hl_coll._elements:
-                    try:
-                        at_val = label.at.value
-                        self.hierarchical_labels.append(
-                            {
-                                "type": "hierarchical",
-                                "text": str(label.value),
-                                "position": {
-                                    "x": float(at_val[0]),
-                                    "y": float(at_val[1]),
-                                    "angle": float(at_val[2]) if len(at_val) > 2 else 0.0,
-                                },
-                            }
-                        )
-                    except (AttributeError, IndexError, TypeError):
-                        continue
+            for label in _normalize_iterable(self._sch.hierarchical_label):
+                try:
+                    at_val = label.at.value
+                    self.hierarchical_labels.append(
+                        {
+                            "type": "hierarchical",
+                            "text": str(label.value),
+                            "position": {
+                                "x": float(at_val[0]),
+                                "y": float(at_val[1]),
+                                "angle": float(at_val[2]) if len(at_val) > 2 else 0.0,
+                            },
+                        }
+                    )
+                except (AttributeError, IndexError, TypeError):
+                    continue
         except AttributeError:
             pass
 
@@ -634,13 +663,25 @@ class SchematicParser:
             )
         print(f"Extracted {len(self.power_symbols)} power symbols")
 
+    @property
+    def power_pin_points(self) -> list[tuple[float, float]]:
+        """World coordinates of every power-symbol pin tip.
+
+        One entry per power-symbol pin, coincident duplicates preserved:
+        two power symbols stacked on the same coordinate are two connection
+        points.  Populated by ``_extract_components``; empty before
+        ``parse()`` runs.  Distinct from :attr:`power_symbols`, which merges
+        identical ``(net, x, y)`` entries for reporting.
+        """
+        return [(float(c["x"]), float(c["y"])) for c in self._power_connections]
+
     def _extract_no_connects(self) -> None:
         """Extract no-connect information from schematic."""
         print("Extracting no-connects")
         try:
             nc_coll = self._sch.no_connect
             if nc_coll is not None:
-                for nc in nc_coll._elements:
+                for nc in _normalize_iterable(nc_coll):
                     try:
                         at_val = nc.at.value
                         self.no_connects.append(

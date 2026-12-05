@@ -27,7 +27,7 @@ import time
 from typing import Any
 
 from . import project_state
-from .tool_registry import TOOL_POLICIES, get_missing_tool_policies, get_tool_policy
+from .tool_registry import TOOL_POLICIES, ToolPolicy, get_missing_tool_policies, get_tool_policy
 
 # Notice colour for wait progress; single source of truth is ui/colors.py
 # (shared with the panel), kept alias-local so call sites stay unchanged.
@@ -390,6 +390,8 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "connect_points_with_wire": {"netlist"},
     "connect_pins_with_wire": {"netlist"},
     "delete_wire_from_schematic": {"netlist"},
+    "delete_junctions_from_schematic": {"netlist"},
+    "prune_orphan_junctions": {"netlist"},
     "add_sheet_symbol": {"sheet_inventory", "sheet_structure", "placement"},
     "remove_sheet_symbol": {"sheet_inventory", "sheet_structure", "placement"},
     "update_sheet_symbol": {"sheet_inventory", "sheet_structure"},
@@ -424,6 +426,23 @@ _STALE_PREFIX = (
 )
 
 _STALE_PREFIX_LEN = len(_STALE_PREFIX)
+
+
+def tool_call_is_dry_run(policy: ToolPolicy | None, args: dict[str, Any]) -> bool:
+    """Return True when this call is a dry run under *policy*.
+
+    Identity comparison is deliberate: pydantic's lax bool coerces the
+    strings ``"false"``, ``"0"`` and ``"no"`` to False at the MCP layer, so
+    Python truthiness would disagree with how the server executes the call
+    and could skip the pre-call snapshot for a real write.  Only an absent
+    argument (the tool's own ``dry_run=True`` default) or exactly ``True``
+    counts as a dry run; every other value is treated as a real write.
+    """
+    if policy is None or not policy.dry_run_arg:
+        return False
+    if policy.dry_run_arg not in args:
+        return True
+    return args[policy.dry_run_arg] is True
 
 
 def _extract_file_path(args: dict[str, Any]) -> str:
@@ -2600,6 +2619,8 @@ class LLMClient:
                     args = json.loads(tc["function"].get("arguments", "{}"))
                 except (json.JSONDecodeError, KeyError, TypeError):
                     continue
+                if tool_call_is_dry_run(TOOL_POLICIES.get(name), args):
+                    continue  # a dry run writes nothing, so nothing goes stale
                 fp = _extract_file_path(args)
                 if fp:
                     mutation_ripples[i] = (fp, ripples)
@@ -3148,14 +3169,18 @@ class LLMClient:
         policy = get_tool_policy(tool_name)
         path = self._get_required_path(args, tool_name, policy.path_arg)
 
+        # A call whose dry-run flag is truthy writes nothing: no pre-call
+        # snapshot, no dirty mark, no coverage tracking.
+        dry_run = tool_call_is_dry_run(policy, args)
+
         # Resolve the project once for both the pre-edit snapshot and the
         # post-success coverage tracking of this tool call.
         project_path: str | None = None
         project_error: str | None = None
-        if path and (policy.auto_snapshot or policy.track_snapshot):
+        if path and not dry_run and (policy.auto_snapshot or policy.track_snapshot):
             project_path, project_error = _resolve_project(path, self._state_file)
 
-        if policy.auto_snapshot:
+        if not dry_run and policy.auto_snapshot:
             if not path:
                 return {
                     "success": False,
@@ -3248,13 +3273,13 @@ class LLMClient:
         # still have partially modified the file (e.g. IPC routing tools), so
         # the end-of-turn reload must still run — keeping the actual refresh
         # consistent with the UI's refresh entry.
-        if policy.mark_dirty and path:
+        if not dry_run and policy.mark_dirty and path:
             state.dirty_paths.add(path)
 
         if not self._tool_result_succeeded(result):
             return result
 
-        if policy.track_snapshot and path and project_path is not None:
+        if not dry_run and policy.track_snapshot and path and project_path is not None:
             covered = state.covered_files.setdefault(project_path, set())
             reported = result.get("files") if isinstance(result, dict) else None
             if isinstance(reported, list):
