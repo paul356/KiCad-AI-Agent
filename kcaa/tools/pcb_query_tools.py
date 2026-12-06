@@ -889,14 +889,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                         continue
                     zk = _sym(sub[0])
                     if zk == "net":
-                        if len(sub) >= 3:
-                            try:
-                                int(sub[1])
-                                zone_net = _sym(sub[2])
-                            except (TypeError, ValueError):
-                                zone_net = _sym(sub[1])
-                        elif len(sub) >= 2:
-                            zone_net = _sym(sub[1])
+                        zone_net = _sym(sub[1]) if isinstance(sub[1], str) else ""
                     elif zk == "keepout":
                         is_keepout = True
                     elif zk == "polygon":

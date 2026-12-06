@@ -929,6 +929,60 @@ class TestGetRatsnestZoneCoverage:
         # The whole GND net is covered by the pour, so nothing is unconnected.
         assert [r for r in result["unconnected"] if r["net"] == "GND"] == []
 
+    def test_numeric_zone_net_is_not_attributed(self, tools, tmp_path):
+        """A legacy ``(net 1 "GND")`` zone net is not resolved; the pads keep
+        their own name-only net attribution and stay unconnected."""
+        board = tmp_path / "numeric_zone.kicad_pcb"
+        board.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(31 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R1"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 10 10)\n"
+            '\t\t(property "Reference" "R1")\n'
+            '\t\t(pad "1" smd rect\n'
+            "\t\t\t(at 0 0)\n"
+            "\t\t\t(size 1 1)\n"
+            '\t\t\t(layers "F.Cu" "F.Mask")\n'
+            '\t\t\t(net "GND")\n'
+            "\t\t)\n"
+            "\t)\n"
+            '\t(footprint "Test:R2"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 20 10)\n"
+            '\t\t(property "Reference" "R2")\n'
+            '\t\t(pad "1" smd rect\n'
+            "\t\t\t(at 0 0)\n"
+            "\t\t\t(size 1 1)\n"
+            '\t\t\t(layers "F.Cu" "F.Mask")\n'
+            '\t\t\t(net "GND")\n'
+            "\t\t)\n"
+            "\t)\n"
+            "\t(zone\n"
+            '\t\t(net 1 "GND")\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(fill yes)\n"
+            "\t\t(polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        result = _run(
+            tools["get_ratsnest"](
+                pcb_path=str(board),
+                ctx=None,
+                get_connected_pads=True,
+            )
+        )
+        assert result["connected_pads"] == []
+        assert {r["net"] for r in result["unconnected"]} == {"GND"}
+        assert len(result["unconnected"]) == 2
+
 
 class TestBareSymbolAtoms:
     def test_board_info_layer_name_is_plain_str(self, tools, tmp_path):
