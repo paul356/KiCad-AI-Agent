@@ -210,8 +210,11 @@ def _lib_declares_demorgan(lib_sym: Any) -> bool:
     ``_<unit>_2`` sub-symbols; ``kicad-cli`` ignores those sub-symbols when
     the declaration is missing (verified on a copy of the style-0 fixture
     with the token removed: unit 1 style 2 then keeps only its style-0
-    pins).  The token is normally unquoted but is read through
-    ``ParsedValue.value`` so quoted and multi-value forms work as well.
+    pins).  Only the exact lowercase token ``demorgan`` counts (KiCad's
+    canonical spelling; ``DEMORGAN`` is undeclared for ``kicad-cli`` too).
+    Multi-value lists are accepted.  A quoted ``(body_styles "demorgan")``
+    is normalised to ``demorgan`` by skip and therefore still counts here,
+    although ``kicad-cli`` rejects it; see docs/skip_library_notes.md §7.
     """
     try:
         raw = lib_sym.body_styles
@@ -227,7 +230,7 @@ def _lib_declares_demorgan(lib_sym: Any) -> bool:
             tokens = [str(token) for token in value]
         except TypeError:
             tokens = [str(value)]
-    return any(token.strip().lower() == "demorgan" for token in tokens)
+    return any(token.strip() == "demorgan" for token in tokens)
 
 
 def _lib_unit_pins(lib_sym: Any, unit: int, body_style: int) -> list[Any] | None:

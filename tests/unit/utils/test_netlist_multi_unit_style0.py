@@ -229,15 +229,22 @@ def _stub_lib(declaration):
 class TestDemorganDeclaration:
     @pytest.mark.parametrize(
         "declaration",
-        ["demorgan", ["demorgan"], ["other", "DEMORGAN"]],
+        ["demorgan", ["demorgan"], ["other", "demorgan"], ["demorgan", "alt"]],
     )
     def test_declared_forms_enable_style2(self, declaration):
         lib = _stub_lib(declaration)
         assert _lib_declares_demorgan(lib)
         assert {p.number.value for p in _lib_unit_pins(lib, 1, 2)} == {"1", "6", "8"}
 
-    @pytest.mark.parametrize("declaration", [None, "other"])
+    @pytest.mark.parametrize(
+        "declaration",
+        [None, "other", "DEMORGAN", "Demorgan", ["other", "DEMORGAN"]],
+    )
     def test_undeclared_drops_style2(self, declaration):
+        # Token matching is case-sensitive like kicad-cli: uppercase
+        # DEMORGAN is undeclared, not an alias.  (A quoted spelling arrives
+        # through skip already normalised to "demorgan"; that known
+        # deviation is documented in docs/skip_library_notes.md §7.)
         lib = _stub_lib(declaration)
         assert not _lib_declares_demorgan(lib)
         assert {p.number.value for p in _lib_unit_pins(lib, 1, 2)} == {"1", "8"}
@@ -257,19 +264,25 @@ class TestDemorganDeclaration:
         assert _lib_unit_pins(lib, 1, 2) == []
 
 
-class TestUndeclaredDemorganFixture:
-    def test_parser_matches_kicad_cli_without_declaration(self, tmp_path):
-        """Removing ``(body_styles demorgan)`` must match kicad-cli 10.0.6.
+class TestUnrecognisedDemorganFixture:
+    @pytest.mark.parametrize(
+        "replacement",
+        ["", "\t\t\t(body_styles DEMORGAN)\n"],
+        ids=["removed", "uppercase-token"],
+    )
+    def test_parser_matches_kicad_cli_when_declaration_not_recognised(self, tmp_path, replacement):
+        """Removed or uppercase tokens must match kicad-cli 10.0.6.
 
-        CLI measurement on this stripped copy: 9 nets, unit 1 style 2 keeps
-        only ``/COM_C`` (unit-0 pin 1) and ``/VCC_B`` (unit-1 style-0 pin 8);
-        the ``_1_2`` pins 6/7 are ignored.
+        CLI measurement for both variants: 9 nets, unit 1 style 2 keeps only
+        ``/COM_C`` (unit-0 pin 1) and ``/VCC_B`` (unit-1 style-0 pin 8); the
+        ``_1_2`` pins 6/7 are ignored.  A quoted spelling is a separate
+        known deviation and is not asserted as CLI-equivalent here.
         """
         declaration = "\t\t\t(body_styles demorgan)\n"
         text = FIXTURE.read_text(encoding="utf-8")
         assert declaration in text
         stripped = tmp_path / FIXTURE.name
-        stripped.write_text(text.replace(declaration, ""), encoding="utf-8")
+        stripped.write_text(text.replace(declaration, replacement), encoding="utf-8")
 
         with contextlib.redirect_stdout(io.StringIO()):
             parsed = SchematicParser(str(stripped)).parse()
