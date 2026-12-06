@@ -29,11 +29,15 @@ def sym_str(value: Any) -> str:
 def normalize_number(value: int | float) -> int | float:
     """Return *value* as an ``int`` when it is integral.
 
-    KiCad writes whole millimetre/degree values without a trailing ``.0``.
-    Integral ints are returned unchanged and never round-trip through
-    ``float``, so values above 2**53 are not truncated.  Integral floats
-    become ints; non-integral values are returned as-is.
+    Contract: *value* must be an ``int`` or ``float``.  ``int`` values are
+    returned unchanged (never round-tripped through ``float``, so values
+    above 2**53 are not truncated); integral ``float`` values become ``int``;
+    other ``float`` values are returned as-is.  ``bool``, ``Decimal``, numeric
+    strings, and all other types are outside the contract and raise
+    :class:`TypeError`.
     """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"normalize_number() expects int or float, got {type(value).__name__}")
     if isinstance(value, int):
         return value
     if value.is_integer():

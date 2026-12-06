@@ -998,3 +998,72 @@ class TestSetFootprintText:
         assert written["rotation_deg"] == pytest.approx(270.0)
         # Raw values need not match across a flip; only mod-180 orientation does.
         assert written["rotation_deg"] % 180 == pytest.approx(270.0 % 180)
+
+    def test_flip_after_local_offset_end_to_end(self, tools, query_tools, tmp_path):
+        # Sequence differs from the static B.Cu test: the field local offset
+        # (5, 10) is set while the footprint is on F.Cu, then the footprint is
+        # flipped.  Measured with KiCad 10.0.6 pcbnew:
+        #   before flip: F.Cu, footprint (30, 40, 30), field local (5, 10),
+        #                world (39.330127, 46.160254)
+        #   Flip():      B.Cu, footprint (30, 40, 150), field local (5, -10),
+        #                world (20.669873, 46.160254)
+        #   SetPosition((12, 18)) -> GetFPRelativePosition()
+        #                -> (26.588457, 10.052559)
+        from kcaa.utils.pcb_footprint_utils import (
+            find_footprint,
+            flip_fp_geometry,
+            flip_fp_layers,
+            get_fp_at,
+        )
+        from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+
+        board = tmp_path / "flip_sequence.kicad_pcb"
+        board.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(2 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R1"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 30 40 30)\n"
+            '\t\t(property "Reference" "R1"\n'
+            "\t\t\t(at 5 10 0)\n"
+            '\t\t\t(layer "F.SilkS")\n'
+            "\t\t\t(effects (font (size 1.27 1.27)))\n"
+            "\t\t)\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+
+        data = load_pcb(str(board))
+        fp = find_footprint(data, "R1")
+        flip_fp_geometry(fp)
+        flip_fp_layers(fp)
+        save_pcb(str(board), data)
+
+        fp = find_footprint(load_pcb(str(board)), "R1")
+        assert get_fp_at(fp) == pytest.approx((30.0, 40.0, 150.0))
+        item = _read_text_item(query_tools, str(board), "R1", "Reference")
+        assert item["layer"] == "B.SilkS"
+        assert item["relative_x"] == pytest.approx(5.0)
+        assert item["relative_y"] == pytest.approx(-10.0)
+        assert item["x"] == pytest.approx(20.669873, abs=1e-6)
+        assert item["y"] == pytest.approx(46.160254, abs=1e-6)
+
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=str(board),
+                items=[{"reference": "R1", "x": 12.0, "y": 18.0}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        item = _read_text_item(query_tools, str(board), "R1", "Reference")
+        assert item["relative_x"] == pytest.approx(26.588457, abs=1e-6)
+        assert item["relative_y"] == pytest.approx(10.052559, abs=1e-6)
+        assert item["x"] == pytest.approx(12.0)
+        assert item["y"] == pytest.approx(18.0)

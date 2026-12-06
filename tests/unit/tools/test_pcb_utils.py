@@ -6,6 +6,7 @@ These modules are pure helpers (no FastMCP dependency) so they can be
 imported and tested without the mcp.tool() decoration pattern.
 """
 
+from decimal import Decimal
 import os
 import shutil
 
@@ -668,3 +669,9 @@ def test_normalize_number_preserves_large_ints():
     result = normalize_number(value)
     assert result == value
     assert isinstance(result, int)
+
+
+def test_normalize_number_rejects_non_contract_types():
+    for value in (True, Decimal("1.0"), "1.0", None):
+        with pytest.raises(TypeError):
+            normalize_number(value)

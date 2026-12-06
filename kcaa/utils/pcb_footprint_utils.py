@@ -367,7 +367,7 @@ def iter_fp_text_fields(fp_node: list[Any]) -> Iterator[tuple[str, list[Any]]]:
     Supports current ``property`` nodes and legacy ``fp_text`` nodes
     (``reference`` / ``value`` / ``user``).  ``fp_text_box`` is intentionally
     excluded: it has no ``(at ...)`` node and is handled by the flip path;
-    text boxes are out of scope here and tracked separately.
+    text boxes are out of scope for this change.
     """
     for sub in fp_node:
         if not (isinstance(sub, list) and len(sub) >= 3):
