@@ -104,29 +104,89 @@ def get_fp_at(fp_node: list[Any]) -> tuple[float, float, float]:
     return 0.0, 0.0, 0.0
 
 
+# Children that carry board-space geometry or per-instance data.  The
+# footprint-level ``at`` must precede every one of them (see
+# ``_fp_at_insert_index``).
+_FP_AT_BODY_TYPES = frozenset(
+    {
+        "pad",
+        "fp_line",
+        "fp_rect",
+        "fp_circle",
+        "fp_arc",
+        "fp_poly",
+        "fp_text",
+        "fp_text_box",
+        "property",
+        "model",
+        "zone",
+        "group",
+    }
+)
+
+
+def _fp_at_insert_index(fp_node: list[Any]) -> int:
+    """Return the canonical index for a footprint-level ``at`` node.
+
+    KiCad writes the placement directly after the footprint's ``layer``
+    child and before any geometry.  That order is load-bearing: pads store
+    their orientation in absolute board space and KiCad applies the
+    footprint rotation while parsing, so an ``at`` placed after the pads
+    rotates every pad a second time.  Without a ``layer`` child the slot is
+    immediately before the first geometry/property child.
+    """
+    for index, sub in enumerate(fp_node):
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "layer":
+            return index + 1
+    for index, sub in enumerate(fp_node):
+        if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) in _FP_AT_BODY_TYPES:
+            return index
+    return len(fp_node)
+
+
 def set_fp_at(fp_node: list[Any], x: float, y: float, rotation: float) -> None:
     """Update the ``at`` entry of a footprint node in-place.
+
+    The node is kept (or moved) in KiCad's canonical position — directly
+    after the footprint's ``layer`` child, before any pad or other geometry.
+    An existing ``at`` in the wrong slot is relocated rather than copied, so
+    the call stays idempotent and repairs nodes written by older versions.
 
     Also propagates any rotation change to child ``pad``, ``property``, and
     ``fp_text`` nodes, which store their orientation as absolute board-space
     degrees (CCW-positive, same convention as the footprint) in KiCad 10
     PCB format.
     """
-    for sub in fp_node:
+    at_node = None
+    at_index = None
+    for index, sub in enumerate(fp_node):
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
-            old_rot = float(sub[3]) if len(sub) > 3 else 0.0
-            delta = rotation - old_rot
-            sub[1] = x
-            sub[2] = y
-            if len(sub) > 3:
-                sub[3] = rotation
-            elif rotation != 0.0:
-                sub.append(rotation)
-            _propagate_rotation_delta(fp_node, delta)
-            return
-    # No `at` found — create one; treat old rotation as 0
-    fp_node.append([sexpdata.Symbol("at"), x, y, rotation])
-    _propagate_rotation_delta(fp_node, rotation)
+            at_node = sub
+            at_index = index
+            break
+
+    if at_node is None:
+        at_node = [sexpdata.Symbol("at"), x, y, rotation]
+        old_rot = 0.0
+    else:
+        old_rot = float(at_node[3]) if len(at_node) > 3 else 0.0
+        at_node[1] = x
+        at_node[2] = y
+        if len(at_node) > 3:
+            at_node[3] = rotation
+        elif rotation != 0.0:
+            at_node.append(rotation)
+
+    target = _fp_at_insert_index(fp_node)
+    if at_index is None:
+        fp_node.insert(target, at_node)
+    elif at_index != target:
+        fp_node.pop(at_index)
+        if at_index < target:
+            target -= 1
+        fp_node.insert(target, at_node)
+
+    _propagate_rotation_delta(fp_node, rotation - old_rot)
 
 
 def get_fp_property(fp_node: list[Any], name: str) -> str | None:
