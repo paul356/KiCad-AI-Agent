@@ -77,6 +77,29 @@ def golden() -> dict[str, set[tuple[str, str]]]:
     return _golden_nets(GOLDEN)
 
 
+GOLDENS = sorted(FIXTURE_DIR.glob("multi_unit_*.netlist"))
+
+
+@pytest.mark.parametrize("golden_path", GOLDENS, ids=lambda path: path.name)
+def test_golden_netlist_has_no_local_paths(golden_path: Path) -> None:
+    """Committed CLI goldens must be reproducible outside this machine.
+
+    ``kicad-cli`` embeds the absolute source path and the export date.  Both
+    are sanitised (basename + fixed timestamp) so a re-export differs only in
+    those metadata tokens and the repository never records a home/temp path.
+    """
+    text = golden_path.read_text(encoding="utf-8")
+    for fragment in ("/home/", "/tmp/", "/Users/", "/root/", "~", "\\tmp\\"):
+        assert fragment not in text, f"{golden_path.name} leaks local path {fragment!r}"
+
+    tree = sexpdata.loads(text)
+    design = next(node for node in tree if _tag(node) == "design")
+    source = next(child for child in design if _tag(child) == "source")
+    date = next(child for child in design if _tag(child) == "date")
+    assert source[1] == golden_path.with_suffix(".kicad_sch").name
+    assert date[1] == "1970-01-01T00:00:00"
+
+
 class TestThreeUnitPins:
     def test_units_and_pin_numbers(self, parsed):
         units = parsed["components"]["U1"]["units"]
@@ -88,8 +111,13 @@ class TestThreeUnitPins:
             "3": {"7", "8", "9"},
         }, f"each unit must own only its own pins, got {got}"
 
-    def test_pin_numbers_do_not_repeat_across_units(self, parsed):
-        """No (ref, pin) may be reported by two units (issue #377)."""
+    def test_pin_numbers_do_not_repeat_across_units_for_symbols_without_shared_pins(self, parsed):
+        """SPLIT3 has no unit-0 pins, so each pin belongs to exactly one unit.
+
+        This does NOT generalise: a unit-0 pin is drawn in every unit and is
+        intentionally repeated across units (see
+        ``test_netlist_multi_unit_style0.py``).
+        """
         seen: dict[str, str] = {}
         for key, unit in parsed["components"]["U1"]["units"].items():
             for pin in unit["pins"]:
