@@ -255,6 +255,19 @@ class TestPlacement:
         assert node[1] == "TestLib:R_0402_1005Metric"
         assert res["results"][0]["result"]["pad_count"] == 2
 
+    def test_new_footprint_header_order_layer_uuid_at_before_pads(self, tools, board_with_table):
+        # A newly placed footprint must be written in KiCad's own header
+        # order: (layer ...) (uuid ...) (at ...), with geometry/pads after.
+        # The library .kicad_mod has no uuid, so the board node adds one.
+        res = _add_one(tools, board_with_table, "R_0402_1005Metric", "R9", 20.0, 25.0)
+        assert "error" not in res, res
+        assert res["success"] is True
+
+        node = _fp_node(board_with_table, "R9")
+        keys = [_sym(sub[0]) for sub in node if isinstance(sub, list)]
+        assert keys[:3] == ["layer", "uuid", "at"]
+        assert keys.index("at") < keys.index("pad")
+
     def test_rotation_pad_world_transform(self, tools, board_with_table):
         # Footprint at (50, 40), rot 45°.  Pad local coords (-0.5, 0) /
         # (0.5, 0) must map through the §4 matrix to the expected world
@@ -1258,6 +1271,16 @@ class TestPadOrientationAfterPlacement:
     Before the footprint ``at`` node was kept before the pads, KiCad applied
     the footprint rotation a second time on load (90 read back as 180, with
     the pad bbox unrotated), which made adjacent pads overlap.
+
+    CI has no KiCad Python bindings, so these pcbnew read-back tests skip
+    there.  Run them locally with::
+
+        KICAD_VERSION=10 PYTHONPATH=$PWD .venv/bin/python -m pytest \
+            tests/unit/tools/test_add_footprint_to_pcb.py \
+            -k TestPadOrientationAfterPlacement -q
+
+    ``KCAA_KICAD_APP_DIR`` overrides the KiCad install path used to locate
+    the bindings.
     """
 
     USB = "USB_C_Receptacle_HCTL_HC-TYPE-C-16P-01A"

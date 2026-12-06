@@ -129,8 +129,8 @@ def get_fp_at(fp_node: list[Any]) -> tuple[float, float, float]:
 
 
 # Children that carry board-space geometry or per-instance data.  The
-# footprint-level ``at`` must precede every one of them (see
-# ``_fp_at_insert_index``).
+# footprint-level ``uuid`` and ``at`` must precede every one of them (see
+# ``fp_header_insert_index``).
 _FP_AT_BODY_TYPES = frozenset(
     {
         "pad",
@@ -139,6 +139,7 @@ _FP_AT_BODY_TYPES = frozenset(
         "fp_circle",
         "fp_arc",
         "fp_poly",
+        "fp_curve",
         "fp_text",
         "fp_text_box",
         "property",
@@ -149,30 +150,44 @@ _FP_AT_BODY_TYPES = frozenset(
 )
 
 
-def _fp_at_insert_index(fp_node: list[Any]) -> int:
-    """Return the canonical index for a footprint-level ``at`` node.
+def fp_header_insert_index(fp_node: list[Any]) -> int:
+    """Return the index just past a footprint's ``layer``/``uuid`` header.
 
-    KiCad writes the placement directly after the footprint's ``layer``
-    child and before any geometry.  That order is load-bearing: pads store
-    their orientation in absolute board space and KiCad applies the
-    footprint rotation while parsing, so an ``at`` placed after the pads
-    rotates every pad a second time.  Without a ``layer`` child the slot is
-    immediately before the first geometry/property child.
+    This is the canonical slot for the board-instance ``uuid`` and for the
+    footprint-level ``at`` node: KiCad writes ``layer``, ``uuid``, then
+    ``at``, always before any geometry.  The order matters because KiCad
+    applies the footprint rotation to pads while parsing, and pads store
+    absolute board-space angles; an ``at`` placed after the pads rotates
+    every pad a second time.
+
+    The header children may appear in either order and either may be
+    absent; the index is always just past whichever of them precede the
+    first geometry/property child.  Without any header child the slot is
+    immediately before that first geometry/property child, or at the end
+    of the node when it has none.
     """
-    for index, sub in enumerate(fp_node):
-        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "layer":
-            return index + 1
+    body_index = len(fp_node)
     for index, sub in enumerate(fp_node):
         if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) in _FP_AT_BODY_TYPES:
-            return index
-    return len(fp_node)
+            body_index = index
+            break
+
+    header_index = None
+    for index in range(body_index):
+        sub = fp_node[index]
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) in ("layer", "uuid"):
+            header_index = index
+
+    return body_index if header_index is None else header_index + 1
 
 
 def set_fp_at(fp_node: list[Any], x: float, y: float, rotation: float) -> None:
     """Update the ``at`` entry of a footprint node in-place.
 
-    The node is kept (or moved) in KiCad's canonical position — directly
-    after the footprint's ``layer`` child, before any pad or other geometry.
+    The node is kept (or moved) in KiCad's canonical position — after the
+    footprint header (``layer`` and ``uuid``) and before any pad or other
+    geometry, since KiCad applies the footprint rotation to pads while
+    parsing and pads store absolute board-space angles.
     An existing ``at`` in the wrong slot is relocated rather than copied, so
     the call stays idempotent and repairs nodes written by older versions.
 
@@ -201,7 +216,7 @@ def set_fp_at(fp_node: list[Any], x: float, y: float, rotation: float) -> None:
         elif rotation != 0.0:
             at_node.append(rotation)
 
-    target = _fp_at_insert_index(fp_node)
+    target = fp_header_insert_index(fp_node)
     if at_index is None:
         fp_node.insert(target, at_node)
     elif at_index != target:

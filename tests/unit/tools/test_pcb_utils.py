@@ -226,12 +226,36 @@ class TestSetFpAtNodeOrder:
         set_fp_at(fp, 5.0, 20.0, 90.0)
 
         keys = self._child_keys(fp)
-        assert keys.index("at") == keys.index("layer") + 1
+        assert keys.index("at") > keys.index("layer")
+        if "uuid" in keys:
+            assert keys.index("at") > keys.index("uuid")
         assert keys.index("at") < keys.index("pad")
         # The serialized node — what KiCad actually reads — carries the same
         # order.
         text = sexpdata.dumps(fp)
         assert text.index("(at 5.0 20.0 90.0)") < text.index('(pad "1"')
+
+    def test_set_fp_at_new_node_lands_after_uuid_header(self):
+        fp = [
+            sexpdata.Symbol("footprint"),
+            "Test:U",
+            [sexpdata.Symbol("layer"), "F.Cu"],
+            [sexpdata.Symbol("uuid"), "12345678-1234-1234-1234-123456789abc"],
+            [
+                sexpdata.Symbol("pad"),
+                "1",
+                sexpdata.Symbol("smd"),
+                sexpdata.Symbol("rect"),
+                [sexpdata.Symbol("at"), -0.5, 0.0],
+                [sexpdata.Symbol("size"), 0.5, 0.5],
+                [sexpdata.Symbol("layers"), "F.Cu", "F.Paste", "F.Mask"],
+            ],
+        ]
+
+        set_fp_at(fp, 5.0, 20.0, 90.0)
+
+        keys = self._child_keys(fp)
+        assert keys == ["layer", "uuid", "at", "pad"]
 
     def test_set_fp_at_pad_rotation_applied_once(self):
         fp = self._mod_node()
@@ -255,7 +279,9 @@ class TestSetFpAtNodeOrder:
 
         keys = self._child_keys(fp)
         assert keys.count("at") == 1
-        assert keys.index("at") == keys.index("layer") + 1
+        assert keys.index("at") > keys.index("layer")
+        if "uuid" in keys:
+            assert keys.index("at") > keys.index("uuid")
         assert keys.index("at") < keys.index("pad")
         assert [self._pad_rotation(pad) for pad in self._pads(fp)] == [90.0, 90.0]
 
