@@ -190,6 +190,109 @@ class TestSetFpAt:
         assert [_at_angle(pad) for pad in pads] == [pad_angle, pad_angle]
 
 
+class TestSetFpAtNodeOrder:
+    """The footprint-level ``at`` must precede every pad.
+
+    KiCad parses a footprint's children in file order and pads carry
+    absolute board-space rotation.  An ``at`` appended after the pads (as
+    older code did when the library node had none) makes KiCad apply the
+    footprint rotation to each pad a second time.
+    """
+
+    MOD_FIXTURE = os.path.join(FIXTURE_DIR, "TestRes.kicad_mod")
+
+    @staticmethod
+    def _mod_node() -> list:
+        with open(TestSetFpAtNodeOrder.MOD_FIXTURE, encoding="utf-8") as fh:
+            return sexpdata.loads(fh.read())
+
+    @staticmethod
+    def _child_keys(node: list) -> list[str]:
+        return [str(sub[0]) for sub in node if isinstance(sub, list) and sub]
+
+    @staticmethod
+    def _pads(node: list) -> list[list]:
+        return [sub for sub in node if isinstance(sub, list) and str(sub[0]) == "pad"]
+
+    @staticmethod
+    def _pad_rotation(pad: list) -> float:
+        for sub in pad:
+            if isinstance(sub, list) and str(sub[0]) == "at":
+                return float(sub[3]) if len(sub) > 3 else 0.0
+        raise AssertionError("pad has no (at ...) node")
+
+    def test_set_fp_at_new_node_precedes_first_pad(self):
+        fp = self._mod_node()
+        set_fp_at(fp, 5.0, 20.0, 90.0)
+
+        keys = self._child_keys(fp)
+        assert keys.index("at") > keys.index("layer")
+        if "uuid" in keys:
+            assert keys.index("at") > keys.index("uuid")
+        assert keys.index("at") < keys.index("pad")
+        # The serialized node — what KiCad actually reads — carries the same
+        # order.
+        text = sexpdata.dumps(fp)
+        assert text.index("(at 5.0 20.0 90.0)") < text.index('(pad "1"')
+
+    def test_set_fp_at_new_node_lands_after_uuid_header(self):
+        fp = [
+            sexpdata.Symbol("footprint"),
+            "Test:U",
+            [sexpdata.Symbol("layer"), "F.Cu"],
+            [sexpdata.Symbol("uuid"), "12345678-1234-1234-1234-123456789abc"],
+            [
+                sexpdata.Symbol("pad"),
+                "1",
+                sexpdata.Symbol("smd"),
+                sexpdata.Symbol("rect"),
+                [sexpdata.Symbol("at"), -0.5, 0.0],
+                [sexpdata.Symbol("size"), 0.5, 0.5],
+                [sexpdata.Symbol("layers"), "F.Cu", "F.Paste", "F.Mask"],
+            ],
+        ]
+
+        set_fp_at(fp, 5.0, 20.0, 90.0)
+
+        keys = self._child_keys(fp)
+        assert keys == ["layer", "uuid", "at", "pad"]
+
+    def test_set_fp_at_pad_rotation_applied_once(self):
+        fp = self._mod_node()
+        set_fp_at(fp, 5.0, 20.0, 90.0)
+
+        pads = self._pads(fp)
+        assert [self._pad_rotation(pad) for pad in pads] == [90.0, 90.0]
+        assert sum(1 for sub in fp if isinstance(sub, list) and str(sub[0]) == "at") == 1
+
+    def test_set_fp_at_relocates_misplaced_node_without_rerotating(self):
+        # Board written by the old code: pads already carry the absolute
+        # board-space angle, and the footprint `at` sits after the pads.
+        fp = self._mod_node()
+        for pad in self._pads(fp):
+            for sub in pad:
+                if isinstance(sub, list) and str(sub[0]) == "at":
+                    sub.append(90.0)
+        fp.append([sexpdata.Symbol("at"), 5.0, 20.0, 90.0])
+
+        set_fp_at(fp, 5.0, 20.0, 90.0)  # same rotation, so delta is zero
+
+        keys = self._child_keys(fp)
+        assert keys.count("at") == 1
+        assert keys.index("at") > keys.index("layer")
+        if "uuid" in keys:
+            assert keys.index("at") > keys.index("uuid")
+        assert keys.index("at") < keys.index("pad")
+        assert [self._pad_rotation(pad) for pad in self._pads(fp)] == [90.0, 90.0]
+
+    def test_set_fp_at_is_idempotent(self):
+        fp = self._mod_node()
+        set_fp_at(fp, 5.0, 20.0, 90.0)
+        snapshot = sexpdata.dumps(fp)
+        set_fp_at(fp, 5.0, 20.0, 90.0)
+        assert sexpdata.dumps(fp) == snapshot
+
+
 class TestGetFpProperty:
     def setup_method(self):
         self.data = load_pcb(BOARD_FIXTURE)

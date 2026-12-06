@@ -26,6 +26,7 @@ from kcaa.utils.fp_lib_table_utils import (
 )
 from kcaa.utils.pcb_board_utils import get_edge_cuts_items
 from kcaa.utils.pcb_footprint_utils import (
+    fp_header_insert_index,
     get_fp_layer,
     get_fp_property,
     get_pcb_version,
@@ -241,9 +242,15 @@ async def _place_one_footprint(
         # pads, model ...), then add the board-instance data on top.
         fp_node: list[Any] = [mod_data[0], header]
         fp_node.extend(copy.deepcopy(mod_data[2:]))
+        # The board instance needs a uuid.  Insert it in the header, not at
+        # the end, so ``set_fp_at`` places ``at`` after it and the node is
+        # written in KiCad's own ``(layer ...) (uuid ...) (at ...)`` order.
+        fp_node.insert(
+            fp_header_insert_index(fp_node),
+            [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+        )
         set_fp_at(fp_node, x, y, rotation)
         upsert_fp_property(fp_node, "Reference", reference)
-        fp_node.append([sexpdata.Symbol("uuid"), str(uuid.uuid4())])
 
         # "" (or None) in nets -> net 0; named nets resolve or auto-add to the
         # board's (net ...) list.  Sorted so auto-added numbers are stable.

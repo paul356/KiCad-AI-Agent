@@ -128,29 +128,104 @@ def get_fp_at(fp_node: list[Any]) -> tuple[float, float, float]:
     return 0.0, 0.0, 0.0
 
 
+# Children that carry board-space geometry or per-instance data.  The
+# footprint-level ``uuid`` and ``at`` must precede every one of them (see
+# ``fp_header_insert_index``).
+_FP_AT_BODY_TYPES = frozenset(
+    {
+        "pad",
+        "fp_line",
+        "fp_rect",
+        "fp_circle",
+        "fp_arc",
+        "fp_poly",
+        "fp_curve",
+        "fp_text",
+        "fp_text_box",
+        "property",
+        "model",
+        "zone",
+        "group",
+    }
+)
+
+
+def fp_header_insert_index(fp_node: list[Any]) -> int:
+    """Return the index just past a footprint's ``layer``/``uuid`` header.
+
+    This is the canonical slot for the board-instance ``uuid`` and for the
+    footprint-level ``at`` node: KiCad writes ``layer``, ``uuid``, then
+    ``at``, always before any geometry.  The order matters because KiCad
+    applies the footprint rotation to pads while parsing, and pads store
+    absolute board-space angles; an ``at`` placed after the pads rotates
+    every pad a second time.
+
+    The header children may appear in either order and either may be
+    absent; the index is always just past whichever of them precede the
+    first geometry/property child.  Without any header child the slot is
+    immediately before that first geometry/property child, or at the end
+    of the node when it has none.
+    """
+    body_index = len(fp_node)
+    for index, sub in enumerate(fp_node):
+        if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) in _FP_AT_BODY_TYPES:
+            body_index = index
+            break
+
+    header_index = None
+    for index in range(body_index):
+        sub = fp_node[index]
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) in ("layer", "uuid"):
+            header_index = index
+
+    return body_index if header_index is None else header_index + 1
+
+
 def set_fp_at(fp_node: list[Any], x: float, y: float, rotation: float) -> None:
     """Update the ``at`` entry of a footprint node in-place.
+
+    The node is kept (or moved) in KiCad's canonical position — after the
+    footprint header (``layer`` and ``uuid``) and before any pad or other
+    geometry, since KiCad applies the footprint rotation to pads while
+    parsing and pads store absolute board-space angles.
+    An existing ``at`` in the wrong slot is relocated rather than copied, so
+    the call stays idempotent and repairs nodes written by older versions.
 
     Also propagates any rotation change to child ``pad``, ``property``, and
     ``fp_text`` nodes, which store their orientation as absolute board-space
     degrees (CCW-positive, same convention as the footprint) in KiCad 10
     PCB format.
     """
-    for sub in fp_node:
+    at_node = None
+    at_index = None
+    for index, sub in enumerate(fp_node):
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
-            old_rot = float(sub[3]) if len(sub) > 3 else 0.0
-            delta = rotation - old_rot
-            sub[1] = x
-            sub[2] = y
-            if len(sub) > 3:
-                sub[3] = rotation
-            elif rotation != 0.0:
-                sub.append(rotation)
-            _propagate_rotation_delta(fp_node, delta)
-            return
-    # No `at` found — create one; treat old rotation as 0
-    fp_node.append([sexpdata.Symbol("at"), x, y, rotation])
-    _propagate_rotation_delta(fp_node, rotation)
+            at_node = sub
+            at_index = index
+            break
+
+    if at_node is None:
+        at_node = [sexpdata.Symbol("at"), x, y, rotation]
+        old_rot = 0.0
+    else:
+        old_rot = float(at_node[3]) if len(at_node) > 3 else 0.0
+        at_node[1] = x
+        at_node[2] = y
+        if len(at_node) > 3:
+            at_node[3] = rotation
+        elif rotation != 0.0:
+            at_node.append(rotation)
+
+    target = fp_header_insert_index(fp_node)
+    if at_index is None:
+        fp_node.insert(target, at_node)
+    elif at_index != target:
+        fp_node.pop(at_index)
+        if at_index < target:
+            target -= 1
+        fp_node.insert(target, at_node)
+
+    _propagate_rotation_delta(fp_node, rotation - old_rot)
 
 
 def get_fp_property(fp_node: list[Any], name: str) -> str | None:

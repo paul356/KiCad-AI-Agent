@@ -12,9 +12,12 @@ form exists anywhere in these tests.
 """
 
 import asyncio
+import json
 import math
 import os
 import shutil
+import subprocess
+import sys
 
 import pytest
 import sexpdata
@@ -251,6 +254,19 @@ class TestPlacement:
         node = _fp_node(board_with_table, "R7")
         assert node[1] == "TestLib:R_0402_1005Metric"
         assert res["results"][0]["result"]["pad_count"] == 2
+
+    def test_new_footprint_header_order_layer_uuid_at_before_pads(self, tools, board_with_table):
+        # A newly placed footprint must be written in KiCad's own header
+        # order: (layer ...) (uuid ...) (at ...), with geometry/pads after.
+        # The library .kicad_mod has no uuid, so the board node adds one.
+        res = _add_one(tools, board_with_table, "R_0402_1005Metric", "R9", 20.0, 25.0)
+        assert "error" not in res, res
+        assert res["success"] is True
+
+        node = _fp_node(board_with_table, "R9")
+        keys = [_sym(sub[0]) for sub in node if isinstance(sub, list)]
+        assert keys[:3] == ["layer", "uuid", "at"]
+        assert keys.index("at") < keys.index("pad")
 
     def test_rotation_pad_world_transform(self, tools, board_with_table):
         # Footprint at (50, 40), rot 45°.  Pad local coords (-0.5, 0) /
@@ -1110,3 +1126,200 @@ class TestOutlineWarning:
         assert "error" not in res, res
         assert res["success"] is True
         assert "warnings" not in res["results"][0]["result"]
+
+
+# ---------------------------------------------------------------------------
+# Real-KiCad read-back of placed pad orientation
+# ---------------------------------------------------------------------------
+
+# The official pcbnew bindings are built for the interpreter bundled with
+# KiCad, not this project's venv, so verification runs in a subprocess.
+# The default paths are the KiCad 10 AppImage layout on the build host; the
+# tests skip when that install (or the real footprint libraries) is absent.
+_KCAA_KICAD_APP_DIR = (
+    os.environ.get("KCAA_KICAD_APP_DIR")
+    or os.environ.get("KICAD_APP_PATH")
+    or "/home/user1/opt/kicad10/AppDir"
+)
+
+
+def _kicad_footprint_dir() -> str | None:
+    for directory in (
+        os.environ.get("KICAD10_FOOTPRINT_DIR"),
+        os.path.join(_KCAA_KICAD_APP_DIR, "share", "kicad", "footprints"),
+        os.path.join(_KCAA_KICAD_APP_DIR, "usr", "share", "kicad", "footprints"),
+    ):
+        if directory and os.path.isdir(directory):
+            return directory
+    return None
+
+
+def _pcbnew_runner() -> tuple[str, dict[str, str]] | None:
+    """Return ``(python, env)`` for an interpreter that imports pcbnew."""
+    app = _KCAA_KICAD_APP_DIR
+    dist_packages = os.path.join(app, "shared", "lib", "python3.11", "dist-packages")
+    lib_dirs = [
+        os.path.join(app, "shared", "lib", "tmp", "AppDir", "usr", "lib", "x86_64-linux-gnu"),
+        os.path.join(app, "lib"),
+        os.path.join(app, "usr", "lib"),
+        os.path.join(app, "lib", "x86_64-linux-gnu"),
+        os.path.join(app, "usr", "lib", "x86_64-linux-gnu"),
+    ]
+    if not os.path.isdir(dist_packages) or not any(os.path.isdir(d) for d in lib_dirs):
+        return None
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [dist_packages, env.get("PYTHONPATH")]))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [*lib_dirs, env.get("LD_LIBRARY_PATH")]))
+    interpreters = [
+        os.environ.get("KCAA_PCBNEW_PYTHON"),
+        sys.executable,
+        "/usr/bin/python3",
+        "/usr/bin/python3.11",
+    ]
+    for interpreter in dict.fromkeys(i for i in interpreters if i):
+        try:
+            probe = subprocess.run(
+                [interpreter, "-c", "import pcbnew"],
+                env=env,
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0:
+            return interpreter, env
+    return None
+
+
+def _pcbnew_pad(
+    python: str, env: dict[str, str], board_path: str, reference: str, pad: str
+) -> dict:
+    """Load *board_path* with pcbnew and return the pad's angle and bbox."""
+    script = (
+        "import json, pcbnew\n"
+        f"board = pcbnew.LoadBoard({board_path!r})\n"
+        f"footprint = board.FindFootprintByReference({reference!r})\n"
+        f"pad = footprint.FindPadByNumber({pad!r})\n"
+        "bbox = pad.GetBoundingBox()\n"
+        "print(json.dumps({\n"
+        "    'orientation': pad.GetOrientationDegrees(),\n"
+        "    'bbox': [pcbnew.ToMM(bbox.GetWidth()), pcbnew.ToMM(bbox.GetHeight())],\n"
+        "}))\n"
+    )
+    completed = subprocess.run(
+        [python, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def _pad_nets(mod_path: str) -> dict[str, str]:
+    """Net map covering every pad (pad number -> net 0)."""
+    with open(mod_path, encoding="utf-8") as fh:
+        tree = sexpdata.loads(fh.read())
+    return {
+        str(sub[1]): "" for sub in tree if isinstance(sub, list) and sub and str(sub[0]) == "pad"
+    }
+
+
+@pytest.fixture(scope="module")
+def pcbnew_runner():
+    runner = _pcbnew_runner()
+    if runner is None:
+        pytest.skip("pcbnew python bindings are not available in this environment")
+    return runner
+
+
+@pytest.fixture
+def real_footprint_board(tmp_path):
+    """Board copy plus a library exposing two real KiCad footprints."""
+    footprint_dir = _kicad_footprint_dir()
+    sources = {
+        "Connector_USB.pretty/USB_C_Receptacle_HCTL_HC-TYPE-C-16P-01A.kicad_mod": None,
+        "Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod": None,
+    }
+    if footprint_dir is None:
+        pytest.skip("KiCad 10 footprint libraries not found")
+    missing = []
+    for rel in sources:
+        path = os.path.join(footprint_dir, rel)
+        if not os.path.isfile(path):
+            missing.append(rel)
+        else:
+            sources[rel] = path
+    if missing:
+        pytest.skip(f"real footprint library file(s) missing: {', '.join(missing)}")
+
+    lib_dir = tmp_path / "TestLib.pretty"
+    lib_dir.mkdir()
+    for source in sources.values():
+        shutil.copy(source, lib_dir / os.path.basename(source))
+    (tmp_path / "fp-lib-table").write_text(FP_TABLE)
+    board = tmp_path / "board.kicad_pcb"
+    shutil.copy(BOARD_FIXTURE, board)
+    return {"board": str(board), "lib": lib_dir}
+
+
+class TestPadOrientationAfterPlacement:
+    """KiCad must read back a placed pad's angle exactly once.
+
+    Before the footprint ``at`` node was kept before the pads, KiCad applied
+    the footprint rotation a second time on load (90 read back as 180, with
+    the pad bbox unrotated), which made adjacent pads overlap.
+
+    CI has no KiCad Python bindings, so these pcbnew read-back tests skip
+    there.  Run them locally with::
+
+        KICAD_VERSION=10 PYTHONPATH=$PWD .venv/bin/python -m pytest \
+            tests/unit/tools/test_add_footprint_to_pcb.py \
+            -k TestPadOrientationAfterPlacement -q
+
+    ``KCAA_KICAD_APP_DIR`` overrides the KiCad install path used to locate
+    the bindings.
+    """
+
+    USB = "USB_C_Receptacle_HCTL_HC-TYPE-C-16P-01A"
+    R0402 = "R_0402_1005Metric"
+
+    def _place(self, tools, board_info, name, reference, x, y, rotation):
+        res = _add_one(
+            tools,
+            board_info["board"],
+            f"TestLib:{name}",
+            reference,
+            x,
+            y,
+            nets=_pad_nets(str(board_info["lib"] / f"{name}.kicad_mod")),
+            rotation=rotation,
+        )
+        assert "error" not in res, res
+        assert res["success"] is True, res
+
+    def test_usb_c_rot_90_reads_back_90(self, tools, pcbnew_runner, real_footprint_board):
+        python, env = pcbnew_runner
+        self._place(tools, real_footprint_board, self.USB, "J1", 5.0, 20.0, 90.0)
+
+        pad = _pcbnew_pad(python, env, real_footprint_board["board"], "J1", "A1")
+        assert pad["orientation"] == pytest.approx(90.0)
+        assert pad["bbox"] == pytest.approx([1.3, 0.6], abs=1e-6)
+
+    def test_0402_rot_270_reads_back_270(self, tools, pcbnew_runner, real_footprint_board):
+        python, env = pcbnew_runner
+        self._place(tools, real_footprint_board, self.R0402, "R9", 30.0, 30.0, 270.0)
+
+        pad = _pcbnew_pad(python, env, real_footprint_board["board"], "R9", "1")
+        assert pad["orientation"] == pytest.approx(270.0)
+        assert pad["bbox"] == pytest.approx([0.64, 0.54], abs=1e-6)
+
+    def test_0402_rot_0_unchanged(self, tools, pcbnew_runner, real_footprint_board):
+        python, env = pcbnew_runner
+        self._place(tools, real_footprint_board, self.R0402, "R8", 40.0, 30.0, 0.0)
+
+        pad = _pcbnew_pad(python, env, real_footprint_board["board"], "R8", "1")
+        assert pad["orientation"] == pytest.approx(0.0)
+        assert pad["bbox"] == pytest.approx([0.54, 0.64], abs=1e-6)
