@@ -1630,3 +1630,52 @@ class TestDisplacedSegmentsArcCollapse:
         nodes = _displaced_to_segments(orig, disp)
         kinds = [n[0].value() for n in nodes]
         assert "arc" not in kinds, f"zigzag must not collapse into an arc, got {kinds}"
+
+
+class TestRouteFailurePayload:
+    """A failed route returns the failed polyline and writes nothing."""
+
+    def test_failure_returns_failed_path_and_keeps_board_untouched(
+        self, tools, routable_board, monkeypatch
+    ):
+        import os
+        from pathlib import Path
+
+        from kcaa.router.router import RouteFailure
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        def _fail(req):
+            raise RouteFailure(
+                "Final DRC check failed: synthetic",
+                last_path=[(1.0, 2.0), (3.0, 4.0)],
+            )
+
+        monkeypatch.setattr(routing_tools, "auto_route_pair", _fail)
+        board = Path(routable_board)
+        before = board.read_bytes()
+        mtime = os.stat(board).st_mtime_ns
+
+        result = _run(
+            tools["pcb_route_pad_to_pad"](
+                pcb_path=routable_board,
+                ref_a="R1",
+                pad_a="1",
+                ref_b="C1",
+                pad_b="1",
+                net="VCC",
+                ctx=None,
+                width=0.2,
+                algorithm="pns",
+                dry_run=False,
+            )
+        )
+
+        assert result["error"].startswith("Final DRC check failed")
+        assert result["failed_path"] == [
+            {"x": 1.0, "y": 2.0},
+            {"x": 3.0, "y": 4.0},
+        ]
+        # Failure must never touch the board or create a backup.
+        assert board.read_bytes() == before
+        assert os.stat(board).st_mtime_ns == mtime
+        assert not Path(str(board) + ".bak").exists()

@@ -421,6 +421,54 @@ def test_final_path_drc_rejects_adjusted_geometry_violation() -> None:
     )
 
 
+def test_final_path_drc_failure_carries_last_path_and_pad_identity() -> None:
+    """The post-adjustment audit names the offending pad and attaches the
+    audited polyline, so the router/tool layers can surface
+    ``failed_path`` instead of an opaque error."""
+    from shapely.geometry import box
+
+    from kcaa.router.router import _final_path_drc
+    from kcaa.router.world_model import Obstacle
+
+    req = RouteRequest(
+        pcb_path="board.kicad_pcb",
+        ref_a="A",
+        pad_a="1",
+        ref_b="B",
+        pad_b="1",
+        net="N",
+    )
+    foreign = [
+        Obstacle(
+            shape=box(4.0, 0.15, 6.0, 0.75),
+            layers=frozenset({"F.Cu"}),
+            net="O",
+            kind="pad",
+            ref="X1",
+            name="1",
+        )
+    ]
+    pts = [(0.0, 0.0), (10.0, 0.0)]
+    with pytest.raises(RouteFailure) as excinfo:
+        _final_path_drc(
+            pts,
+            0.2,
+            0.2,
+            "N",
+            foreign,
+            [],
+            [],
+            set(),
+            req,
+            "F.Cu",
+            [],
+            [],
+            (0, 0, 10, 10),
+        )
+    assert "pad X1.1 (net O)" in str(excinfo.value)
+    assert excinfo.value.last_path == pts
+
+
 # ---------------------------------------------------------------------------
 # dense-pad connector routing: legal routes must succeed, covered pads must fail
 # ---------------------------------------------------------------------------
@@ -4574,3 +4622,203 @@ def test_auto_route_pair_routes_rotated_rect_pad(tmp_path: Path) -> None:
     assert result.start == pytest.approx((30.0, 30.0), abs=0.05)
     assert result.end == pytest.approx((60.0, 40.0), abs=1e-3)
     assert result.layers_used == ["F.Cu"]
+
+
+# ---------------------------------------------------------------------------
+# issue #359 — direction-dependent final DRC failure at a 0.4 mm pitch
+# ---------------------------------------------------------------------------
+
+
+def _make_qfn_pitch_board(tmp_path: Path) -> Path:
+    """Two-layer board with a QFN-28-style 0.4 mm-pitch pad row (U1) and a
+    decoupling capacitor (C12) whose two pads sit one above the other.
+
+    Coordinates are the issue's: U1.20 at (42.9625, 18.2), C12.1 at
+    (44.4, 18.78).  C12.2 (/GND, below C12.1) blocks the direct
+    horizontal lane, so C12 -> U1 must detour around the neighbouring
+    U1 pad while U1 -> C12 can slip along y=18.2.  That geometry is what
+    used to make the C12 -> U1 final DRC audit fail with a bogus
+    ``0.0000 mm of pad``.
+    """
+    pads = []
+    # Right-side QFN pads: 0.825 x 0.2, pitch 0.4; pad 20 is the target.
+    for name, dy, net, nid in [
+        ("18", 0.8, "Net-(U1-X32MI)", 2),
+        ("19", 0.4, "Net-(U1-X32MI)", 2),
+        ("20", 0.0, "Net-(U1-VINTA)", 1),
+        ("21", -0.4, "Net-(U1-X32MI)", 2),
+        ("22", -0.8, "Net-(U1-X32MI)", 2),
+    ]:
+        pads.append(
+            f"""\t(pad "{name}" smd rect
+\t\t(at 0.4625 {dy})
+\t\t(size 0.825 0.2)
+\t\t(layers "F.Cu" "F.Mask")
+\t\t(net {nid} "{net}")
+\t)"""
+        )
+    pcb = (
+        """(kicad_pcb
+\t(version 20260206)
+\t(generator "issue359-pitch")
+\t(layers
+\t\t(0 "F.Cu" signal)
+\t\t(31 "B.Cu" signal)
+\t\t(44 "Edge.Cuts" user)
+\t)
+\t(net 0 "")
+\t(net 1 "Net-(U1-VINTA)")
+\t(net 2 "Net-(U1-X32MI)")
+\t(net 3 "/GND")
+\t(footprint "QFN"
+\t\t(layer "F.Cu")
+\t\t(at 42.5 18.2 0)
+\t\t(property "Reference" "U1")
+"""
+        + "\n".join(pads)
+        + """
+\t)
+\t(footprint "C"
+\t\t(layer "F.Cu")
+\t\t(at 44.4 18.78 0)
+\t\t(property "Reference" "C12")
+\t\t(pad "1" smd rect
+\t\t\t(at 0 0)
+\t\t\t(size 0.56 0.62)
+\t\t\t(layers "F.Cu" "F.Mask")
+\t\t\t(net 1 "Net-(U1-VINTA)")
+\t\t)
+\t\t(pad "2" smd rect
+\t\t\t(at 0 -0.96)
+\t\t\t(size 0.56 0.62)
+\t\t\t(layers "F.Cu" "F.Mask")
+\t\t\t(net 3 "/GND")
+\t\t)
+\t)
+\t(gr_rect
+\t\t(start 38 12)
+\t\t(end 52 26)
+\t\t(stroke (width 0.1) (type solid))
+\t\t(fill none)
+\t\t(layer "Edge.Cuts")
+\t)
+)
+"""
+    )
+    pcb_path = tmp_path / "issue359_pitch.kicad_pcb"
+    pcb_path.write_text(pcb)
+    _write_min_pro(pcb_path, clearance=0.2, track_width=0.2)
+    return pcb_path
+
+
+def _pitch_foreign_pads():
+    from shapely.geometry import box
+
+    return [
+        box(42.55, 18.5, 43.375, 18.7),  # U1.19
+        box(42.55, 18.9, 43.375, 19.1),  # U1.18
+        box(42.55, 17.7, 43.375, 17.9),  # U1.21
+        box(42.55, 17.3, 43.375, 17.5),  # U1.22
+        box(44.12, 17.51, 44.68, 18.13),  # C12.2 /GND
+    ]
+
+
+def test_issue359_pitch_pair_routes_in_both_directions(tmp_path: Path) -> None:
+    """Regression: C12/1 -> U1/20 used to fail the final DRC audit with
+    ``route line comes within 0.0000 mm of pad`` while the reverse
+    direction routed.  The walkaround projected the route end onto the
+    inflated hull of the neighbouring pad (the terminal sat exactly on
+    the true clearance envelope), the engine accepted the truncated
+    polyline, and pad replacement bridged it straight through that pad.
+
+    Both directions must now produce a DRC-clean route: every emitted
+    segment keeps >= 0.2 mm edge-to-edge from every foreign pad.
+    """
+    from shapely.geometry import LineString
+
+    pcb = _make_qfn_pitch_board(tmp_path)
+    req_ab = RouteRequest(
+        pcb_path=str(pcb),
+        ref_a="C12",
+        pad_a="1",
+        ref_b="U1",
+        pad_b="20",
+        net="Net-(U1-VINTA)",
+        width=0.2,
+        algorithm="pns",
+        via_pairs=(("F.Cu", "B.Cu"),),
+    )
+    req_ba = RouteRequest(
+        pcb_path=str(pcb),
+        ref_a="U1",
+        pad_a="20",
+        ref_b="C12",
+        pad_b="1",
+        net="Net-(U1-VINTA)",
+        width=0.2,
+        algorithm="pns",
+        via_pairs=(("F.Cu", "B.Cu"),),
+    )
+    ab = auto_route_pair(req_ab)
+    ba = auto_route_pair(req_ba)
+    assert ab.segments and ba.segments
+    assert ab.start == pytest.approx((44.4, 18.78), abs=1e-6)
+    assert ab.end == pytest.approx((42.9625, 18.2), abs=1e-6)
+    assert ba.start == pytest.approx((42.9625, 18.2), abs=1e-6)
+    assert ba.end == pytest.approx((44.4, 18.78), abs=1e-6)
+
+    foreign = _pitch_foreign_pads()
+    for res in (ab, ba):
+        for seg in res.segments:
+            line = LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
+            for pad in foreign:
+                gap = float(line.distance(pad)) - seg.width / 2.0
+                assert gap >= 0.2 - 1e-6, (seg, gap)
+
+
+def test_public_router_signatures_unchanged() -> None:
+    """The #359 fix is internal: ``RouteRequest``, ``route_engine`` and
+    ``EngineResult`` keep their public shape (``RouteFailure`` gained
+    optional diagnostics only)."""
+    import dataclasses
+    import inspect
+
+    from kcaa.router.route_engine import EngineResult, route_engine
+
+    assert list(inspect.signature(route_engine).parameters) == [
+        "start",
+        "end",
+        "obstacles",
+        "track_width",
+        "clearance",
+        "corner_mode",
+        "max_shove_depth",
+        "extra_fixed",
+        "net",
+        "board_outline",
+    ]
+    assert [f.name for f in dataclasses.fields(RouteRequest)] == [
+        "pcb_path",
+        "ref_a",
+        "pad_a",
+        "ref_b",
+        "pad_b",
+        "net",
+        "layer_hint",
+        "via_pairs",
+        "width",
+        "via_cost",
+        "turn_penalty",
+        "algorithm",
+        "waypoints",
+        "dry_run",
+        "pad_b_override",
+    ]
+    assert [f.name for f in dataclasses.fields(EngineResult)] == [
+        "path",
+        "shoved_tracks",
+        "arcs",
+        "trace",
+        "moved_pairs",
+        "orig_obstacle_ids",
+    ]

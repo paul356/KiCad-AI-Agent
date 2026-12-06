@@ -207,7 +207,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             plus a best-effort PNG of the current board with the failed
             route's endpoint pads marked (the render rides the image
             content block; the JSON envelope has no ``route_png`` key,
-            and the error is never masked by the render).
+            and the error is never masked by the render).  When the
+            router reports the failed polyline, the envelope also carries
+            ``failed_path`` (``[{"x": ..., "y": ...}, ...]``) for
+            inspection; the failure path is never written to the board
+            and never creates a ``.bak``.
 
             The tool result is an MCP text + image pair: the JSON envelope
             described above is the text block, and the rendered route PNG
@@ -249,7 +253,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             result = auto_route_pair(req)
         except RouteFailure as exc:
             png_bytes = _route_failure_evidence(pcb_path, req)
-            return _route_payload({"error": str(exc)}, png_bytes)
+            payload: dict = {"error": str(exc)}
+            # The failed polyline rides back for inspection; it is never
+            # written to the board (the write path below is not reached).
+            if exc.last_path:
+                payload["failed_path"] = [{"x": x, "y": y} for x, y in exc.last_path]
+            return _route_payload(payload, png_bytes)
         except (FileNotFoundError, ValueError) as exc:
             png_bytes = _route_failure_evidence(pcb_path, req)
             return _route_payload(

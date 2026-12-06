@@ -158,9 +158,13 @@ for the human-readable summary.
 | `RouteFailure: Pad <ref>/<pad> has no copper shape on layer '<layer>'` | The pad exists, but no same-named pad has a copper shape on the requested layer. |
 | `RouteFailure: No obstacle-avoiding path from <a> to <b> across layers [...]` | No combination of exit points / via transitions yields a clear path.  Check obstacles and via pairs. |
 | `RouteFailure: Via at (x, y) would extend outside the board` | At least one via pad does not fit inside the Edge.Cuts board outline.  Move the route or shrink the board. |
+| `RouteFailure: Final DRC check failed ... comes within <d> mm of pad <ref>.<pad> (net <net>)` | The final audit found route copper closer than the required clearance.  Pad identities (`ref.number`) make the offender locatable; the route's own terminal pads are exempt by identity (regardless of their net metadata), and only the instance touching the route endpoint. |
 
 The tool returns `{"error": "..."}` on any of the above; the board
-file is **not** modified on failure.
+file is **not** modified on failure.  When the router has the failed
+polyline, the response also carries `failed_path` (a list of
+`{"x": ..., "y": ...}` points) for inspection — it is never written to
+the board or backed up.
 
 A footprint may declare several pads with the same name — edge-connector
 fingers sharing a net, e.g. a micro:bit edge connector exposing several

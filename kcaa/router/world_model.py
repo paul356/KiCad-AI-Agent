@@ -65,6 +65,7 @@ class Obstacle:
     ref: str | None = None  # footprint reference for diagnostics
     track_centerline: tuple[tuple[float, float], tuple[float, float]] | None = None
     track_width: float | None = None
+    name: str | None = None  # pad number ("" when absent; + ref = audit identity)
 
 
 @dataclass
@@ -129,13 +130,22 @@ def build_world_model(
             # NPTH drill holes are real copper-free regions on every
             # layer and block routing on all layers.
             fp_x, fp_y, fp_rot = _node_at3(item)
+            fp_ref = _footprint_ref(item)
             for sub in item:
                 if not _is_list(sub) or str(sub[0]) != "pad":
                     continue
                 obs = _npth_obstacle(sub, fp_x, fp_y, fp_rot)
                 if obs is not None:
                     model.obstacles.append(obs)
-                obs = _pad_obstacle(sub, fp_x, fp_y, fp_rot, net_filter)
+                obs = _pad_obstacle(
+                    sub,
+                    fp_x,
+                    fp_y,
+                    fp_rot,
+                    net_filter,
+                    ref=fp_ref,
+                    name=_pad_name(sub),
+                )
                 if obs is not None:
                     model.obstacles.append(obs)
         elif tag == "segment":
@@ -235,6 +245,35 @@ def _node_at3(node: list[Any]) -> tuple[float, float, float]:
     except (TypeError, ValueError):
         return 0.0, 0.0, 0.0
     return x, y, rot
+
+
+def _footprint_ref(fp_node: list[Any]) -> str | None:
+    """Return the footprint reference designator (``U1``, ``C12``).
+
+    KiCad 7+ stores it as ``(property "Reference" "U1")``; older files
+    use ``(fp_text reference "U1" ...)``.  Either is accepted so pad
+    obstacles carry a stable audit identity.
+    """
+    for sub in fp_node:
+        if not _is_list(sub):
+            continue
+        tag = _sym(sub[0])
+        if tag == "property" and len(sub) >= 3 and _sym(sub[1]) == "Reference":
+            return _sym(sub[2])
+        if tag == "fp_text" and len(sub) >= 3 and _sym(sub[1]) == "reference":
+            return _sym(sub[2])
+    return None
+
+
+def _pad_name(pad_node: list[Any]) -> str:
+    """Return a pad's number/name (``"20"``), or ``""`` when absent.
+
+    The empty string is deliberate: ``router._get_pad_name`` already uses
+    ``""`` for a nameless pad, and the audit compares terminal identities
+    as ``(ref, name)`` tuples, so the two extraction paths must agree.
+    (``None`` stays reserved for non-pad obstacles in ``Obstacle.name``.)
+    """
+    return _sym(pad_node[1]) if len(pad_node) >= 2 else ""
 
 
 def _segment_obstacle(seg_node: list[Any], net_filter: str | None) -> Obstacle | None:
@@ -423,6 +462,9 @@ def _pad_obstacle(
     fp_y: float,
     fp_rot: float,
     net_filter: str | None,
+    *,
+    ref: str | None = None,
+    name: str | None = None,
 ) -> Obstacle | None:
     """Build a pad obstacle for SMD / THT pads (not NPTH).
 
@@ -497,7 +539,8 @@ def _pad_obstacle(
         layers=copper_layers,
         net=pad_net,
         kind="pad",
-        ref=None,
+        ref=ref,
+        name=name,
     )
 
 
