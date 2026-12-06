@@ -543,6 +543,27 @@ class TestBareSymbolAtoms:
         assert result["net_name"] == "GND"
         assert type(result["net_name"]) is str
 
+    def test_parse_zone_numeric_net_is_not_an_int(self):
+        """A legacy numbered ``(net 1 "GND")`` never becomes net=1."""
+        node = [
+            sexpdata.Symbol("zone"),
+            [sexpdata.Symbol("net"), 1, "GND"],
+            [sexpdata.Symbol("layer"), "F.Cu"],
+        ]
+        result = _parse_zone(node)
+        assert result["net"] == 0
+        assert result["net_name"] == ""
+
+        name_only = _parse_zone(
+            [
+                sexpdata.Symbol("zone"),
+                [sexpdata.Symbol("net"), "GND"],
+                [sexpdata.Symbol("layer"), "F.Cu"],
+            ]
+        )
+        assert name_only["net"] is None
+        assert name_only["net_name"] == "GND"
+
     def test_find_net_and_build_zone_write_plain_string(self):
         """Reproduces #295: a bare net-table name must be written back quoted."""
         data = [[sexpdata.Symbol("net"), sexpdata.Symbol("GND")]]

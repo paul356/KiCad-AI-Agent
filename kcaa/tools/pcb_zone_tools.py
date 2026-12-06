@@ -36,9 +36,10 @@ def _parse_zone(node: list[Any]) -> dict[str, Any]:
     Returns a dict with:
         uuid         – zone UUID string (empty string if absent)
         zone_type    – ``"keepout"`` or ``"copper_pour"``
-        net          – netcode (``int``); ``None`` for the name-only
-                       ``(net "GND")`` form; 0 when the zone has no
-                       ``(net ...)`` node at all (e.g. keepout)
+        net          – 0 when the zone has no ``(net ...)`` node at all
+                       (e.g. keepout); ``None`` for the name-only
+                       ``(net "GND")`` form.  A numbered declaration's id is
+                       never parsed into a netcode.
         net_name     – net name string
         layer        – layer string (single-layer zones) or list of layers
         hatch_style  – hatch style string (e.g. ``"edge"``)
@@ -67,12 +68,9 @@ def _parse_zone(node: list[Any]) -> dict[str, Any]:
         if key == "uuid":
             result["uuid"] = _sym(sub[1])
         elif key == "net":
-            try:
-                result["net"] = int(sub[1])
-            except (IndexError, ValueError, TypeError):
-                if len(sub) >= 2 and sub[1] != "":
-                    result["net"] = None
-                    result["net_name"] = _sym(sub[1])
+            if len(sub) >= 2 and isinstance(sub[1], str) and sub[1] != "":
+                result["net"] = None
+                result["net_name"] = _sym(sub[1])
         elif key == "net_name":
             result["net_name"] = _sym(sub[1])
         elif key == "layer":
