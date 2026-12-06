@@ -178,13 +178,13 @@ the Y-up library frame before placement.
 6. Pin exit angle = stub angle reversed: lib pin `(at … angle)` is
    tip→body, the wire-exit direction is body→tip, i.e.
    `exit = (stub_angle + 180) % 360` in the same CCW notation.
-7. Every number written into a `.kicad_pcb` / `.kicad_sch` goes through
-   `normalize_number` in `kcaa/utils/sexp_utils.py`, which accepts only
-   `int` or `float`; `bool`, `Decimal`, strings, `None`, and every other
-   type raise `TypeError`.  Do not widen it: a silent conversion would
-   truncate `Decimal("1.23456789012")` to a `float` and guess strings into
-   numbers, so the serialized file would not mean what the caller meant.
-   A type error at the call site is cheaper to diagnose than one inside
-   the written file.  Callers holding a numpy/pandas scalar must convert
-   at the boundary with `int(x)` / `float(x)`; `normalize_number` will not
-   do it for them.
+7. Values that tool code writes into a `.kicad_pcb` / `.kicad_sch` should go
+   through `normalize_number` (`kcaa/utils/sexp_utils.py`), which accepts
+   only `int` or `float`; `bool`, `Decimal`, strings, `None`, and every
+   other type raise `TypeError`.  Do not widen it: a silent conversion
+   would truncate `Decimal("1.23456789012")` to a `float` and guess
+   strings into numbers, so the serialized file would not mean what the
+   caller meant.  A type error at the call site is cheaper to diagnose
+   than one inside the written file.  Callers holding a numpy/pandas
+   scalar must convert at the boundary with `int(x)` / `float(x)`;
+   `normalize_number` will not do it for them.
