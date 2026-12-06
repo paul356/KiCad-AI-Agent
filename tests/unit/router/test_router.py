@@ -1482,6 +1482,106 @@ def test_same_net_pad_polygons_reads_bare_reference_atom():
     assert type(ref) is str
 
 
+def _endpoint_exemption_board(tmp_path: Path) -> Path:
+    """Two VCC pads inside R7.1's footprint (pad 1 is the route endpoint,
+    pad 2 is a same-net transit pad) plus the VCC endpoint C1.1.  Footprint
+    identity comes from the KiCad 10 ``(property "Reference" ...)`` node."""
+    board = """(kicad_pcb
+	(version 20260206)
+	(generator "test")
+	(layers
+		(0 "F.Cu" signal)
+		(31 "B.Cu" signal)
+		(44 "Edge.Cuts" user)
+	)
+	(net "VCC")
+	(footprint "R"
+		(layer "F.Cu")
+		(at 30.0 30.0 0.0)
+		(property "Reference" "R7")
+		(pad "1" smd rect
+			(at 0.0 0.0)
+			(size 0.5 0.5)
+			(layers "F.Cu" "F.Mask")
+			(net "VCC")
+		)
+		(pad "2" smd rect
+			(at 1.5 0.0)
+			(size 0.5 0.5)
+			(layers "F.Cu" "F.Mask")
+			(net "VCC")
+		)
+	)
+	(footprint "C"
+		(layer "F.Cu")
+		(at 60.0 30.0 0.0)
+		(property "Reference" "C1")
+		(pad "1" smd rect
+			(at 0.0 0.0)
+			(size 0.5 0.5)
+			(layers "F.Cu" "F.Mask")
+			(net "VCC")
+		)
+	)
+	(gr_rect
+		(start 20.0 20.0)
+		(end 70.0 60.0)
+		(stroke (width 0.1) (type solid))
+		(fill none)
+		(layer "Edge.Cuts")
+	)
+)
+"""
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(board, encoding="utf-8")
+    return dst
+
+
+def test_endpoint_exemption_uses_property_reference(tmp_path: Path) -> None:
+    """The endpoint pad is exempted from the transit-obstacle set, while the
+    non-endpoint same-net pad stays an obstacle and keeps its R7.2 identity
+    in audit messages."""
+    from kcaa.router.route_engine import _obstacle_desc
+    from kcaa.router.router import (
+        _endpoint_union_bbox,
+        _layer_engine_obstacles,
+        _same_net_part_of_endpoint,
+    )
+    from kcaa.router.world_model import build_world_model
+
+    board = _endpoint_exemption_board(tmp_path)
+    data = load_pcb(str(board))
+
+    pads = _same_net_pad_polygons(data, "VCC")
+    by_id = {(ref, name): poly for poly, _pl, ref, name, _c in pads}
+    assert ("R7", "1") in by_id and ("R7", "2") in by_id
+
+    end_a = _endpoint_union_bbox(pads, "R7", "1", (30.0, 30.0))
+    assert end_a is not None
+    assert _same_net_part_of_endpoint("R7", "1", by_id[("R7", "1")], "R7", "1", end_a)
+    assert not _same_net_part_of_endpoint("R7", "2", by_id[("R7", "2")], "R7", "1", end_a)
+
+    req = RouteRequest(
+        pcb_path=str(board),
+        ref_a="R7",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+    )
+    model = build_world_model(str(board), net_filter="VCC", data=data)
+    obstacles = _layer_engine_obstacles(
+        model, data, req, "F.Cu", "F.Cu", "F.Cu", (30.0, 30.0), (60.0, 30.0)
+    )
+    same_net = [o for o in obstacles if o.kind == "pad" and o.net == "VCC"]
+    centers = {(round(o.shape.centroid.x, 3), round(o.shape.centroid.y, 3)) for o in same_net}
+    labels = {_obstacle_desc(o) for o in same_net}
+    # Endpoint pads R7.1 (30,30) and C1.1 (60,30) are exempted; the
+    # non-endpoint same-net R7.2 pad remains a transit obstacle.
+    assert centers == {(31.5, 30.0)}, centers
+    assert labels == {"pad R7.2 (net VCC)"}, labels
+
+
 # ---------------------------------------------------------------------------
 # ref_b pad coord branch
 # ---------------------------------------------------------------------------
