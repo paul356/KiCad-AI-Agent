@@ -241,10 +241,12 @@ class TestDemorganDeclaration:
         [None, "other", "DEMORGAN", "Demorgan", ["other", "DEMORGAN"]],
     )
     def test_undeclared_drops_style2(self, declaration):
-        # Token matching is case-sensitive like kicad-cli: uppercase
-        # DEMORGAN is undeclared, not an alias.  (A quoted spelling arrives
-        # through skip already normalised to "demorgan"; that known
-        # deviation is documented in docs/skip_library_notes.md §7.)
+        # Single-token DEMORGAN/Demorgan are undeclared, matching the CLI
+        # measurement.  ["other", "DEMORGAN"] exercises the implementation
+        # rule only: no lowercase "demorgan" token -> undeclared; it is not
+        # claimed CLI-equivalent (the CLI accepts some hand-edited
+        # multi-token forms).  Quoted forms are normalised by skip; see
+        # docs/skip_library_notes.md §7.
         lib = _stub_lib(declaration)
         assert not _lib_declares_demorgan(lib)
         assert {p.number.value for p in _lib_unit_pins(lib, 1, 2)} == {"1", "8"}

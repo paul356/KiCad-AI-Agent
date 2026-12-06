@@ -206,15 +206,16 @@ def _symbol_body_style(sym: Any) -> int:
 def _lib_declares_demorgan(lib_sym: Any) -> bool:
     """Return True when the library symbol declares the De Morgan body style.
 
-    KiCad writes ``(body_styles demorgan)`` on symbols that have
-    ``_<unit>_2`` sub-symbols; ``kicad-cli`` ignores those sub-symbols when
-    the declaration is missing (verified on a copy of the style-0 fixture
-    with the token removed: unit 1 style 2 then keeps only its style-0
-    pins).  Only the exact lowercase token ``demorgan`` counts (KiCad's
-    canonical spelling; ``DEMORGAN`` is undeclared for ``kicad-cli`` too).
-    Multi-value lists are accepted.  A quoted ``(body_styles "demorgan")``
-    is normalised to ``demorgan`` by skip and therefore still counts here,
-    although ``kicad-cli`` rejects it; see docs/skip_library_notes.md §7.
+    Implementation rule: a body-styles token counts only when it is exactly
+    the lowercase ``demorgan`` (after stripping whitespace); multi-value
+    lists are searched token by token.  This is equivalent to
+    ``kicad-cli`` only for libraries written by KiCad itself, which always
+    emit the single unquoted lowercase token ``(body_styles demorgan)``.
+    Hand-edited forms (uppercase, quoted, multiple tokens, other values)
+    are not a compatibility target: their CLI behaviour is not promised
+    and this helper applies the single rule above.  A quoted spelling is
+    normalised to ``demorgan`` by skip and therefore counts here; see
+    docs/skip_library_notes.md §7 for the measured deviations.
     """
     try:
         raw = lib_sym.body_styles
