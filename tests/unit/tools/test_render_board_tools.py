@@ -971,6 +971,39 @@ class TestSilkTextRotation:
         }
 
 
+class TestTextVariableExpansion:
+    def test_fp_text_user_expands_reference_and_value(self, tmp_path):
+        """KiCad text variables in ``fp_text user`` labels are expanded; a
+        plain user label is left untouched."""
+        board_path = tmp_path / "user_vars.kicad_pcb"
+        board_path.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(31 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R7"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 10 20)\n"
+            '\t\t(property "Reference" "R7")\n'
+            '\t\t(property "Value" "10k")\n'
+            '\t\t(fp_text user "${REFERENCE}" (at 0 -1) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "${VALUE}" (at 0 1) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "CUSTOM" (at 0 0) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        board = parse_board(str(board_path))
+        labels = {t["label"] for t in board.texts if t["text_kind"] == "user"}
+        assert labels == {"R7", "10k", "CUSTOM"}
+
+
 class TestToolRegistration:
     def test_export_pcb_layer_image_exposes_new_params(self):
         tools = _get_tools()

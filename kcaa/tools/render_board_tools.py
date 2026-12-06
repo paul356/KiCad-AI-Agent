@@ -589,7 +589,9 @@ def _pad_drill(pad: list) -> float | None:
     return None
 
 
-def _parse_text(node: list, fp: tuple[float, float, float]) -> dict | None:
+def _parse_text(
+    node: list, fp: tuple[float, float, float], ref: str = "", value: str = ""
+) -> dict | None:
     """Parse a silk text from a ``property`` or ``fp_text user`` node.
 
     The returned ``rot`` is the drawing angle in degrees, folded into
@@ -612,6 +614,10 @@ def _parse_text(node: list, fp: tuple[float, float, float]) -> dict | None:
             return None
         text_kind = "user"
         label = str(node[2]) if len(node) > 2 else ""
+        if label == "${REFERENCE}":
+            label = ref
+        elif label == "${VALUE}":
+            label = value
     layer = _layer_of(node)
     if layer is None or not _is_silk(layer):
         return None
@@ -742,10 +748,13 @@ def parse_board(pcb_path: str) -> BoardData:
                         fp_at = (0.0, 0.0, 0.0)
                     break
             ref = "?"
+            value = ""
             for sub in node:
                 if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "property":
                     if _sym(sub[1]) == "Reference":
                         ref = str(sub[2])
+                    elif _sym(sub[1]) == "Value":
+                        value = str(sub[2])
             # Copper layers occupied by this footprint's pads; used to show
             # its courtyard only on affected layers in single-layer renders.
             fp_cu_layers: set[str] = set()
@@ -783,7 +792,7 @@ def parse_board(pcb_path: str) -> BoardData:
                         entry["fp_layers"] = set(fp_cu_layers)
                         board.bodies.append(entry)
                 elif sk in ("fp_text", "property"):
-                    t = _parse_text(sub, fp_at)
+                    t = _parse_text(sub, fp_at, ref, value)
                     if t is not None:
                         board.texts.append(t)
             continue
