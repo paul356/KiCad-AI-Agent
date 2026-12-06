@@ -62,7 +62,7 @@ class Obstacle:
     layers: frozenset[str]
     net: str | None
     kind: ObstacleKind
-    ref: str | None = None  # footprint reference for diagnostics
+    ref: str | None = None  # footprint reference; with ``name`` it forms the audit identity
     track_centerline: tuple[tuple[float, float], tuple[float, float]] | None = None
     track_width: float | None = None
     # Pad number.  This is part of the audit identity, not just a
