@@ -270,7 +270,7 @@ lib_sym_pins = self.lib_symbol.symbol[self.unit.value - 1].pin
 
 - `_symbol_unit(sym)`：读 `sym.unit.value`；缺失/不可解析/`< 1` 时按 KiCad 缺省值 1 处理，同时返回 `known=False`。
 - `_symbol_body_style(sym)`：读 `sym.body_style.value`；缺失时取 1（KiCad 对普通符号会省略该 token）。
-- `_lib_unit_pins(lib_sym, unit, style)`：解析每个子符号名的 `_<unit>_<style>` 后缀，按上表筛选；名字无法解析时返回 `None`，不猜索引。
+- `_lib_unit_pins(lib_sym, unit, style)`：解析每个子符号名的 `_<unit>_<style>` 后缀，按上表筛选；style 2 仅在该符号声明了 `(body_styles demorgan)`（读取 `lib_sym.body_styles.value`，兼容引号与多值形式）时参与选择，未声明时只选 style 0，与 `kicad-cli` 一致；名字无法解析时返回 `None`，不猜索引。
 - 只有 `None`（库条目没有可解析的 per-unit 子符号，例如手工构造对象）才退回旧的 wrapper / 全库引脚路径；此时警告写明降级原因（“cannot determine the unit … per-unit filtering skipped” 或 “cannot scope … to unit N … using all M pins”），单引脚符号（VCC/GND/PWR_FLAG/TestPoint）仍只产出一个引脚且不告警。
 
 ### 测试与 golden
@@ -288,11 +288,12 @@ lib_sym_pins = self.lib_symbol.symbol[self.unit.value - 1].pin
 
   `multi_unit_three` 期望 3 个网 `UA/UB/UC`，成员分别为 U1 的 `1/2/3`、`4/5/6`、`7/8/9`。`multi_unit_style0` 期望 11 个网：`COM_A`/`COM_B` 都含 `U1 pin 1`、`COM_C` 含 `U2 pin 1`；`VCC_A` 含 `U1 pin 8`（unit1/style1）、`VCC_B` 含 `U2 pin 8`（unit1/style2），unit2 无 pin 8。CLI 节点集合 U1 = `{1,2,3,4,5,8}`、U2 = `{1,6,7,8}`（style 2 只取 `_1_2` 的 6/7）。
 - golden 的 `(source ...)` 只保留文件名、`(date ...)` 固定为 `1970-01-01T00:00:00`，避免本机路径泄漏和每次导出产生 diff；`test_golden_netlist_has_no_local_paths` 守卫两者。
+- 声明检查回归：`test_parser_matches_kicad_cli_without_declaration` 在临时副本删除 `(body_styles demorgan)`，断言 9 网且 U2 仅 `{1,8}`（与 CLI 实测一致）；`74LS00`/`74LS132` 两个官方符号通过 skip 的 `ParsedValue`/`LibSymbol` 直接喂给 `_lib_unit_pins`，验证有声明时 style 2 参与、删除声明后不参与。
 - 真实 demo：`ecc83-pp.kicad_sch` 的 `U1` 三个单元应为 `{6,7,8}`（A/G/K）、`{1,2,3}`（A/G/K）、`{4,5,9}`（F1/F2/F1），加热丝引脚尖端 `(60.96,86.36)`/`(63.5,86.36)`/`(66.04,86.36)`；测试在 `KICAD_APP_PATH` 不存在时跳过。
 
 ### 已知限制
 
-- **body style ≠ 1**：按实例 `(body_style B)` 过滤 `_<unit>_{0,B}` 与 `_0_{0,B}`；若文件省略 `body_style` 则视为 1，无法区分 De Morgan 变体（KiCad 仅在非默认时写出该 token；库符号还需 `(body_styles demorgan)` 声明，否则 CLI 不认 `_N_2` 引脚）。
+- **body style ≠ 1**：按实例 `(body_style B)` 过滤 `_<unit>_{0,B}` 与 `_0_{0,B}`；若文件省略 `body_style` 则视为 1。`_lib_unit_pins` 与 `kicad-cli` 一样检查库符号的 `(body_styles demorgan)` 声明：未声明时 `_N_2` 子符号不参与选择，只保留 style 0 引脚（实测把 `multi_unit_style0.kicad_sch` 的声明删掉后，CLI 与 parser 都是 9 网、unit 2 仅 `{1,8}`）。KiCad 10.0.6 官方库中不存在“有 `_N_2` 却无声明”的符号（32/32 均声明）。
 - **共享 unit-0 引脚与 `(ref, pin)` 键**：`_lib_unit_pins` 会在每个 unit 的 `pins` 里返回 unit-0 共享引脚（与 `kicad-cli` 一致：`multi_unit_style0` 的 `/COM_A` 和 `/COM_B` 都含 `U1 pin 1`）。但 `netlist_parser` 以 `(ref, pin)` 为键，网表节点只能保留其中一个 unit 的坐标（遍历时后写覆盖）。这是数据模型限制，本 issue 不修。
 - **子符号名不可解析时整体回退（三种实测行为）**：若有任一子符号名不匹配 `<NAME>_<unit>_<style>`，`_lib_unit_pins` 对整个符号返回 `None`，进入 legacy 路径：
   - 有可用 wrapper：直接返回 wrapper 引脚（`skip_helpers.py` 的 `if results: return results`），**无告警**；但 wrapper 本身来自 skip 的 `symbol[unit - 1]` 索引，可能选到别的单元的引脚，所以“不丢引脚”并不成立（实测：畸形兄弟符号 + 可用 wrapper → 1 引脚、零告警）。

@@ -38,17 +38,25 @@ so its net nodes cannot represent that repetition; see
 ``docs/skip_library_notes.md`` §7 known limitations.
 """
 
+import contextlib
+import io
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sexpdata
 from sexpdata import Symbol
 
 from kcaa.utils.netlist_parser import SchematicParser
+from kcaa.utils.skip_helpers import _lib_declares_demorgan, _lib_unit_pins
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
 FIXTURE = FIXTURE_DIR / "multi_unit_style0.kicad_sch"
 GOLDEN = FIXTURE_DIR / "multi_unit_style0.netlist"
+KICAD_SYMBOL_DIR = (
+    Path(os.environ.get("KICAD_APP_PATH", "")) / "share/kicad/symbols/74xx.kicad_symdir"
+)
 
 
 def _tag(node):
@@ -175,3 +183,104 @@ class TestStyle0Views:
     def test_golden_net_count(self, golden):
         # COM_A/B/C + VCC_A/B + 6 unconnected pins (U1 2/3/4/5, U2 6/7).
         assert len(golden) == 11
+
+
+def _load_official_lib(name: str, drop_declaration: bool = False):
+    """Feed a real official library symbol to ``_lib_unit_pins``.
+
+    ``skip`` has no public library-file loader, so the symbol node is read
+    with ``sexpdata`` and wrapped in skip's own ``ParsedValue``/``LibSymbol``
+    (the same classes the schematic loader uses).  The KaTeX-level tables
+    are not needed because only ``.symbol`` / ``.pin`` / ``.body_styles``
+    are exercised.
+    """
+    path = KICAD_SYMBOL_DIR / f"{name}.kicad_sym"
+    if not path.is_file():
+        pytest.skip(f"KiCad symbol {name} not installed (KICAD_APP_PATH)")
+    tree = sexpdata.loads(path.read_text(encoding="utf-8"))
+    index = next(i for i, node in enumerate(tree) if _tag(node) == "symbol" and node[1] == name)
+    node = tree[index]
+    if drop_declaration:
+        node[:] = [child for child in node if _tag(child) != "body_styles"]
+
+    from skip.eeschema.lib_symbol import LibSymbol
+    from skip.sexp.parser import ParsedValue
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        return LibSymbol(ParsedValue(tree, node, [index], None))
+
+
+def _stub_lib(declaration):
+    """Minimal lib symbol for the unit-0 / unit-1 style-0 / style-1 / style-2 grid."""
+
+    def pin(number):
+        return SimpleNamespace(number=SimpleNamespace(value=number))
+
+    subs = [
+        SimpleNamespace(value="X_0_0", pin=[pin("1")]),
+        SimpleNamespace(value="X_1_0", pin=[pin("8")]),
+        SimpleNamespace(value="X_1_1", pin=[pin("2")]),
+        SimpleNamespace(value="X_1_2", pin=[pin("6")]),
+    ]
+    body_styles = SimpleNamespace(value=declaration) if declaration is not None else None
+    return SimpleNamespace(symbol=subs, body_styles=body_styles)
+
+
+class TestDemorganDeclaration:
+    @pytest.mark.parametrize(
+        "declaration",
+        ["demorgan", ["demorgan"], ["other", "DEMORGAN"]],
+    )
+    def test_declared_forms_enable_style2(self, declaration):
+        lib = _stub_lib(declaration)
+        assert _lib_declares_demorgan(lib)
+        assert {p.number.value for p in _lib_unit_pins(lib, 1, 2)} == {"1", "6", "8"}
+
+    @pytest.mark.parametrize("declaration", [None, "other"])
+    def test_undeclared_drops_style2(self, declaration):
+        lib = _stub_lib(declaration)
+        assert not _lib_declares_demorgan(lib)
+        assert {p.number.value for p in _lib_unit_pins(lib, 1, 2)} == {"1", "8"}
+
+    @pytest.mark.parametrize("name", ["74LS00", "74LS132"])
+    def test_official_demorgan_symbols_select_style2(self, name):
+        lib = _load_official_lib(name)
+        assert _lib_declares_demorgan(lib)
+        style1 = _lib_unit_pins(lib, 1, 1)
+        style2 = _lib_unit_pins(lib, 1, 2)
+        assert style2
+        assert {p.number.value for p in style2} == {p.number.value for p in style1}
+
+    def test_official_symbol_without_declaration_drops_style2(self):
+        lib = _load_official_lib("74LS00", drop_declaration=True)
+        assert not _lib_declares_demorgan(lib)
+        assert _lib_unit_pins(lib, 1, 2) == []
+
+
+class TestUndeclaredDemorganFixture:
+    def test_parser_matches_kicad_cli_without_declaration(self, tmp_path):
+        """Removing ``(body_styles demorgan)`` must match kicad-cli 10.0.6.
+
+        CLI measurement on this stripped copy: 9 nets, unit 1 style 2 keeps
+        only ``/COM_C`` (unit-0 pin 1) and ``/VCC_B`` (unit-1 style-0 pin 8);
+        the ``_1_2`` pins 6/7 are ignored.
+        """
+        declaration = "\t\t\t(body_styles demorgan)\n"
+        text = FIXTURE.read_text(encoding="utf-8")
+        assert declaration in text
+        stripped = tmp_path / FIXTURE.name
+        stripped.write_text(text.replace(declaration, ""), encoding="utf-8")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            parsed = SchematicParser(str(stripped)).parse()
+
+        assert set(_pins(parsed, "U1", "1")) == {"1", "2", "3", "8"}
+        assert set(_pins(parsed, "U1", "2")) == {"1", "4", "5"}
+        assert set(_pins(parsed, "U2", "1")) == {"1", "8"}
+        assert parsed["net_count"] == 9
+        nets = {
+            name: {(pin["component"], pin["pin"]) for pin in pins}
+            for name, pins in parsed["nets"].items()
+        }
+        assert nets["COM_C"] == {("U2", "1")}
+        assert nets["VCC_B"] == {("U2", "8")}

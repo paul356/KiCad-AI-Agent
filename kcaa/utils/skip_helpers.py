@@ -203,6 +203,33 @@ def _symbol_body_style(sym: Any) -> int:
     return style if style > 0 else 1
 
 
+def _lib_declares_demorgan(lib_sym: Any) -> bool:
+    """Return True when the library symbol declares the De Morgan body style.
+
+    KiCad writes ``(body_styles demorgan)`` on symbols that have
+    ``_<unit>_2`` sub-symbols; ``kicad-cli`` ignores those sub-symbols when
+    the declaration is missing (verified on a copy of the style-0 fixture
+    with the token removed: unit 1 style 2 then keeps only its style-0
+    pins).  The token is normally unquoted but is read through
+    ``ParsedValue.value`` so quoted and multi-value forms work as well.
+    """
+    try:
+        raw = lib_sym.body_styles
+    except Exception:
+        return False
+    if raw is None:
+        return False
+    value = getattr(raw, "value", raw)
+    if isinstance(value, str):
+        tokens = [value]
+    else:
+        try:
+            tokens = [str(token) for token in value]
+        except TypeError:
+            tokens = [str(value)]
+    return any(token.strip().lower() == "demorgan" for token in tokens)
+
+
 def _lib_unit_pins(lib_sym: Any, unit: int, body_style: int) -> list[Any] | None:
     """Return the lib pins that belong to one unit/body-style, or ``None``.
 
@@ -214,7 +241,9 @@ def _lib_unit_pins(lib_sym: Any, unit: int, body_style: int) -> list[Any] | None
 
     * unit 0 = shared by every unit, style 0 = shared by every body style;
     * a placed symbol of unit ``U`` / style ``B`` owns the pins of the
-      sub-symbols with unit in ``{0, U}`` and style in ``{0, B}``.
+      sub-symbols with unit in ``{0, U}`` and style in ``{0, B}``;
+    * style 2 exists only when the symbol declares ``(body_styles
+      demorgan)``; without it only style 0 applies (as in ``kicad-cli``).
 
     Pin numbers are unique per library symbol; overlap between selected
     sub-symbols is collapsed first-wins so one unit never reports the same
@@ -230,6 +259,17 @@ def _lib_unit_pins(lib_sym: Any, unit: int, body_style: int) -> list[Any] | None
         return None
     if not subsymbols:
         return None
+
+    # Body style 2 (De Morgan) exists only when the symbol declares it;
+    # otherwise kicad-cli ignores every ``_<unit>_2`` sub-symbol and the
+    # placement keeps just the style-0 pins.  Mirror that instead of
+    # selecting style 2 by name alone.
+    demorgan_declared = _lib_declares_demorgan(lib_sym)
+    allowed_styles = {0}
+    if body_style == 1:
+        allowed_styles.add(1)
+    elif body_style == 2 and demorgan_declared:
+        allowed_styles.add(2)
 
     pins: list[Any] = []
     seen: set[str] = set()
@@ -247,7 +287,7 @@ def _lib_unit_pins(lib_sym: Any, unit: int, body_style: int) -> list[Any] | None
             return None
         if int(match.group("unit")) not in (0, unit):
             continue
-        if int(match.group("style")) not in (0, body_style):
+        if int(match.group("style")) not in allowed_styles:
             continue
         try:
             sub_pins = list(sub.pin)
