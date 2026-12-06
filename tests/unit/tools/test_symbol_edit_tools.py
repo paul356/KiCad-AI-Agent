@@ -13,6 +13,7 @@ fixture so the extraction runs on disk.  Only the index manager
 
 import asyncio
 import contextlib
+import math
 import os
 from pathlib import Path
 import shutil
@@ -20,6 +21,7 @@ import tempfile
 from unittest.mock import MagicMock, patch
 
 import pytest
+import sexpdata
 import skip
 
 # ---------------------------------------------------------------------------
@@ -112,6 +114,25 @@ _PRIVATE_VALUE_LIB_TEXT = """
   (property "Footprint" "Package:PV" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
   (symbol "PrivateValue_1_1"
     (pin passive line (at 0 5.08 270) (length 2.54)
+      (name "" (effects (font (size 1.27 1.27))))
+      (number "1" (effects (font (size 1.27 1.27))))))
+)
+"""
+
+# Asymmetric body (bbox centre is off-anchor and changes under 180/270) with a
+# non-Reference field on the body's right side.  Used to prove that field
+# offsets rotate in the world frame rather than the lib frame.
+_ASYMMETRIC_LIB_TEXT = """
+(symbol "Asym"
+  (property "Reference" "U" (at 0 0 0) (effects (font (size 1.27 1.27))))
+  (property "Value" "Asym" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+  (property "MPN" "XYZ-1" (at 5 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+  (symbol "Asym_0_1"
+    (rectangle (start -1 2) (end 1 -1)))
+  (symbol "Asym_0_2"
+    (rectangle (start -4 20) (end 4 -10)))
+  (symbol "Asym_1_1"
+    (pin passive line (at -3 -0.5 0) (length 2)
       (name "" (effects (font (size 1.27 1.27))))
       (number "1" (effects (font (size 1.27 1.27))))))
 )
@@ -456,6 +477,152 @@ def _child_tags(raw_node: list) -> list[str]:
         for child in raw_node
         if isinstance(child, list) and child and isinstance(child[0], sexpdata.Symbol)
     ]
+
+
+def _sexp_tag(node: object) -> str | None:
+    """Return an s-expression node's head symbol, or None for non-nodes."""
+    if not (isinstance(node, list) and node and isinstance(node[0], sexpdata.Symbol)):
+        return None
+    return node[0].value()
+
+
+def _sexp_child(node: list, tag: str) -> list | None:
+    """Return the first direct child of *node* whose head is *tag*."""
+    for child in node[1:]:
+        if _sexp_tag(child) == tag:
+            return child
+    return None
+
+
+def _fixture_lib_symbol(name: str = "Device:R_Small") -> list:
+    """Return the raw library ``(symbol ...)`` node from the schematic fixture."""
+    tree = sexpdata.loads(Path(SCHEMATIC_PATH).read_text())
+    lib_symbols = next(node for node in tree if _sexp_tag(node) == "lib_symbols")
+    return next(
+        node
+        for node in lib_symbols[1:]
+        if _sexp_tag(node) == "symbol" and len(node) >= 2 and node[1] == name
+    )
+
+
+def _r_small_rotated_half_height(rotation: int) -> float:
+    """Half-height of R_Small's world-space geometry at *rotation*.
+
+    Computed from the fixture's rectangle corners and pin endpoints, so the
+    assertion does not reuse the production bbox helper or its variables.
+    """
+    lib = _fixture_lib_symbol()
+    points: list[tuple[float, float]] = []
+    for unit in lib[2:]:
+        if _sexp_tag(unit) != "symbol":
+            continue
+        for primitive in unit[2:]:
+            tag = _sexp_tag(primitive)
+            if tag == "rectangle":
+                start = _sexp_child(primitive, "start")
+                end = _sexp_child(primitive, "end")
+                points.extend(
+                    [
+                        (float(start[1]), float(start[2])),
+                        (float(end[1]), float(end[2])),
+                    ]
+                )
+            elif tag == "pin":
+                at = _sexp_child(primitive, "at")
+                length = _sexp_child(primitive, "length")
+                x, y = float(at[1]), float(at[2])
+                points.append((x, y))
+                if length is not None:
+                    radians = math.radians(float(at[3]) if len(at) > 3 else 0.0)
+                    points.append(
+                        (
+                            x + float(length[1]) * math.cos(radians),
+                            y + float(length[1]) * math.sin(radians),
+                        )
+                    )
+
+    def rotate(px: float, py: float) -> tuple[float, float]:
+        r = rotation % 360
+        if r == 0:
+            return px, py
+        if r == 90:
+            return -py, px
+        if r == 180:
+            return -px, -py
+        if r == 270:
+            return py, -px
+        raise AssertionError(f"unsupported rotation {rotation}")
+
+    # lib is Y-up; the placed world frame is Y-down.
+    world_ys = [-rotate(px, py)[1] for px, py in points]
+    return (max(world_ys) - min(world_ys)) / 2.0
+
+
+def _raw_property_node(raw_node: list, name: str) -> list:
+    """Return the direct ``(property ...)`` child named *name*."""
+    for node in _property_nodes(raw_node):
+        if _property_atom_text(_property_parts(node)[1]) == name:
+            return node
+    raise AssertionError(f"property {name!r} not found in {raw_node!r}")
+
+
+def _raw_property_at(raw_node: list, name: str) -> tuple[float, float, int]:
+    """Return ``(x, y, rotation)`` from a placed property's ``at`` child."""
+    at = _sexp_child(_raw_property_node(raw_node, name), "at")
+    assert at is not None, f"property {name!r} has no at node"
+    rotation = int(float(at[3])) if len(at) > 3 else 0
+    return float(at[1]), float(at[2]), rotation
+
+
+def _raw_property_justify(raw_node: list, name: str) -> list[str]:
+    """Return a placed property's ``justify`` token texts (empty if absent)."""
+    effects = _sexp_child(_raw_property_node(raw_node, name), "effects")
+    if effects is None:
+        return []
+    justify = _sexp_child(effects, "justify")
+    if justify is None:
+        return []
+    return [
+        token.value() if isinstance(token, sexpdata.Symbol) else str(token) for token in justify[1:]
+    ]
+
+
+def _asym_lib_raw() -> list:
+    """Return the asymmetric test library symbol raw node."""
+    return sexpdata.loads(_ASYMMETRIC_LIB_TEXT)
+
+
+def _write_asym_schematic(
+    path: Path,
+    placements: list[tuple[str, float, float]],
+    body_style: int = 1,
+) -> list:
+    """Copy the fixture and insert asymmetric symbols at ``(ref, x, y)``."""
+    from kcaa.tools.symbol_edit_tools import _add_lib_symbol, _build_placed_symbol
+    from kcaa.utils.schematic_sexp_utils import save_schematic
+
+    shutil.copy(SCHEMATIC_PATH, path)
+    sch = skip.Schematic(str(path))
+    lib_raw = _asym_lib_raw()
+    _add_lib_symbol(sch.lib_symbols, lib_raw, "Test")
+    for reference, x, y in placements:
+        sch.new_from_list(
+            _build_placed_symbol(
+                "Test:Asym",
+                x,
+                y,
+                0,
+                1,
+                reference,
+                "Asym",
+                "sch-uuid",
+                "proj",
+                lib_raw,
+                body_style=body_style,
+            )
+        )
+    save_schematic(str(path), sch)
+    return lib_raw
 
 
 # ---------------------------------------------------------------------------
@@ -906,6 +1073,109 @@ class TestPrivateLibraryFields:
         for bad in bad_nodes:
             with pytest.raises(ValueError, match="Malformed property node"):
                 _parse_lib_property(bad)
+
+
+class TestPlaceSymbolFieldPlacement:
+    """Reference/Value follow the rotated body, not a constant offset (#380)."""
+
+    @staticmethod
+    def _build(rotation: int, anchor: tuple[float, float] = (50.0, 60.0)) -> list:
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+
+        return _build_placed_symbol(
+            "Device:R_Small",
+            anchor[0],
+            anchor[1],
+            rotation,
+            1,
+            "R9",
+            "1k",
+            "sch-uuid",
+            "proj",
+            _fixture_lib_symbol(),
+        )
+
+    @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+    def test_fields_sit_horizontally_above_the_rotated_body(self, rotation):
+        anchor_x, anchor_y = 50.0, 60.0
+        raw = self._build(rotation, (anchor_x, anchor_y))
+        half_height = _r_small_rotated_half_height(rotation)
+
+        ref_x, ref_y, ref_rot = _raw_property_at(raw, "Reference")
+        val_x, val_y, val_rot = _raw_property_at(raw, "Value")
+
+        assert ref_x == pytest.approx(anchor_x, abs=1e-6)
+        assert val_x == pytest.approx(anchor_x, abs=1e-6)
+        # Literal 2.6 mm is the KiCad 10 calibration value, independent of the
+        # production FIELD_GAP constant this test is meant to constrain.
+        assert ref_y == pytest.approx(anchor_y - half_height - 2.6, abs=1e-6)
+        assert val_y == pytest.approx(ref_y + 2.4, abs=1e-6)
+        assert ref_rot == 0
+        assert val_rot == 0
+        assert _raw_property_justify(raw, "Reference") == []
+        assert _raw_property_justify(raw, "Value") == []
+
+
+class TestNonReferenceFieldRotation:
+    """Non-Reference/Value fields rotate with the body in world coordinates."""
+
+    @pytest.mark.parametrize(
+        ("rotation", "ref_xy", "val_xy"),
+        [
+            (0, (49.0, 55.4), (49.0, 57.8)),
+            (90, (49.5, 56.4), (49.5, 58.8)),
+            (180, (51.0, 56.4), (51.0, 58.8)),
+            (270, (50.5, 54.4), (50.5, 56.8)),
+        ],
+    )
+    def test_reference_and_value_use_the_asymmetric_bbox_centre(self, rotation, ref_xy, val_xy):
+        """Pin the off-anchor bbox centre so centring cannot regress silently."""
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+
+        raw = _build_placed_symbol(
+            "Test:Asym",
+            50.0,
+            60.0,
+            rotation,
+            1,
+            "U9",
+            "Asym",
+            "sch-uuid",
+            "proj",
+            _asym_lib_raw(),
+        )
+        assert _raw_property_at(raw, "Reference")[:2] == pytest.approx(ref_xy, abs=1e-6)
+        assert _raw_property_at(raw, "Value")[:2] == pytest.approx(val_xy, abs=1e-6)
+
+    @pytest.mark.parametrize(
+        ("rotation", "expected_dx", "expected_dy"),
+        [
+            (0, 5.0, 0.0),
+            (90, 0.0, -5.0),
+            (180, -5.0, 0.0),
+            (270, 0.0, 5.0),
+        ],
+    )
+    def test_mpn_stays_on_the_same_world_side_of_the_body(self, rotation, expected_dx, expected_dy):
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+
+        anchor_x, anchor_y = 50.0, 60.0
+        raw = _build_placed_symbol(
+            "Test:Asym",
+            anchor_x,
+            anchor_y,
+            rotation,
+            1,
+            "U9",
+            "Asym",
+            "sch-uuid",
+            "proj",
+            _asym_lib_raw(),
+        )
+
+        mpn_x, mpn_y, _ = _raw_property_at(raw, "MPN")
+        assert mpn_x == pytest.approx(anchor_x + expected_dx, abs=1e-6)
+        assert mpn_y == pytest.approx(anchor_y + expected_dy, abs=1e-6)
 
 
 class TestExtendsPropertyMerge:
@@ -2884,6 +3154,81 @@ class TestMoveComponent:
             except AttributeError:
                 continue
         pytest.fail("R1 not found in written schematic")
+
+    @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+    def test_rotation_repositions_fields_like_fresh_placement(self, tools, tmp_path, rotation):
+        """move_component(rotation=R) must match a fresh placement at R.
+
+        Uses an asymmetric body so 180/270 exercise a different bbox centre
+        and top edge than 0/90.
+        """
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+
+        schematic = tmp_path / "asym.kicad_sch"
+        lib_raw = _write_asym_schematic(schematic, [("U1", 50.0, 50.0)])
+
+        result = asyncio.run(
+            tools["move_component"](
+                schematic_path=str(schematic),
+                reference="U1",
+                rotation=rotation,
+            )
+        )
+        assert result.get("success") is True, result
+
+        direct = _build_placed_symbol(
+            "Test:Asym",
+            50.0,
+            50.0,
+            rotation,
+            1,
+            "U1",
+            "Asym",
+            "sch-uuid",
+            "proj",
+            lib_raw,
+        )
+
+        sch = skip.Schematic(str(schematic))
+        moved = next(sym for sym in sch.symbol if sym.property.Reference.value == "U1")
+        moved_raw = moved._pv._tree
+
+        for name in ("Reference", "Value", "MPN"):
+            expected = _raw_property_at(direct, name)
+            actual = _raw_property_at(moved_raw, name)
+            assert actual[0] == pytest.approx(expected[0], abs=1e-6), name
+            assert actual[1] == pytest.approx(expected[1], abs=1e-6), name
+
+        if rotation == 90:
+            # Explicit world-side check: the MPN starts on the body's right
+            # at (x+5, y) and must end above the anchor, not below it.
+            mpn_x, mpn_y, _ = _raw_property_at(moved_raw, "MPN")
+            assert mpn_x == pytest.approx(50.0, abs=1e-6)
+            assert mpn_y == pytest.approx(45.0, abs=1e-6)
+
+    def test_rotation_uses_the_placement_body_style(self, tools, tmp_path):
+        """A De Morgan placement (body_style 2) must measure the style-2 box."""
+        schematic = tmp_path / "asym_style2.kicad_sch"
+        _write_asym_schematic(schematic, [("U1", 50.0, 50.0)], body_style=2)
+
+        result = asyncio.run(
+            tools["move_component"](
+                schematic_path=str(schematic),
+                reference="U1",
+                rotation=180,
+            )
+        )
+        assert result.get("success") is True, result
+
+        sch = skip.Schematic(str(schematic))
+        moved = next(sym for sym in sch.symbol if sym.property.Reference.value == "U1")
+        moved_raw = moved._pv._tree
+
+        # Style-2 rectangle (-4,20)..(4,-10) rotated 180° at (50,50):
+        # world bbox x ∈ [46,54], y ∈ [40,70]; centred Reference at (50,37.4).
+        # Style 1 would give (51.0, 46.4).
+        assert _raw_property_at(moved_raw, "Reference")[:2] == pytest.approx((50.0, 37.4), abs=1e-6)
+        assert _raw_property_at(moved_raw, "Value")[:2] == pytest.approx((50.0, 39.8), abs=1e-6)
 
     def test_move_xy_only(self, tools, tmp_sch):
         """move_component with only x/y deltas should translate but not rotate."""

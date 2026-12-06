@@ -18,9 +18,11 @@ Tools tested:
 import asyncio
 import math
 import os
+from pathlib import Path
 import shutil
 
 import pytest
+import sexpdata
 
 from kcaa.tools.schematic_group_tools import (
     _GRID_MM,
@@ -34,11 +36,31 @@ from kcaa.tools.schematic_group_tools import (
     _iter_symbols,
     _snap_to_grid,
 )
+from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
+from kcaa.utils.symbol_geometry import lib_point_to_world
 
 FIXTURE_SCH = os.path.join(os.path.dirname(__file__), "fixtures", "tools_test.kicad_sch")
 _PLACED_REFS = ("R1", "R2", "R3", "R4", "R5", "R6", "R7", "C1")
 _TEST_GROUP = "test_power"
+
+# Asymmetric body with an off-centre bbox; 180/270 produce a different body
+# centre/top than 0/90, unlike the symmetric R_Small fixture.
+_ASYMMETRIC_LIB_TEXT = """
+(symbol "Asym"
+  (property "Reference" "U" (at 0 0 0) (effects (font (size 1.27 1.27))))
+  (property "Value" "Asym" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+  (property "MPN" "XYZ-1" (at 5 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+  (symbol "Asym_0_1"
+    (rectangle (start -1 2) (end 1 -1)))
+  (symbol "Asym_0_2"
+    (rectangle (start -4 20) (end 4 -10)))
+  (symbol "Asym_1_1"
+    (pin passive line (at -3 -0.5 0) (length 2)
+      (name "" (effects (font (size 1.27 1.27))))
+      (number "1" (effects (font (size 1.27 1.27))))))
+)
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +90,148 @@ def _get_tools() -> dict:
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+def _sexp_tag(node: object) -> str | None:
+    """Return an s-expression node's head symbol, or None for non-nodes."""
+    if not (isinstance(node, list) and node and isinstance(node[0], sexpdata.Symbol)):
+        return None
+    return node[0].value()
+
+
+def _sexp_child(node: list, tag: str) -> list | None:
+    """Return the first direct child of *node* whose head is *tag*."""
+    for child in node[1:]:
+        if _sexp_tag(child) == tag:
+            return child
+    return None
+
+
+def _r_small_rotated_half_height(rotation: int) -> float:
+    """Half-height of R_Small at *rotation*, from fixture rectangle/pin geometry."""
+    tree = sexpdata.loads(Path(FIXTURE_SCH).read_text())
+    lib_symbols = next(node for node in tree if _sexp_tag(node) == "lib_symbols")
+    lib = next(
+        node
+        for node in lib_symbols[1:]
+        if _sexp_tag(node) == "symbol" and len(node) >= 2 and node[1] == "Device:R_Small"
+    )
+    points: list[tuple[float, float]] = []
+    for unit in lib[2:]:
+        if _sexp_tag(unit) != "symbol":
+            continue
+        for primitive in unit[2:]:
+            tag = _sexp_tag(primitive)
+            if tag == "rectangle":
+                start = _sexp_child(primitive, "start")
+                end = _sexp_child(primitive, "end")
+                points.extend([(float(start[1]), float(start[2])), (float(end[1]), float(end[2]))])
+            elif tag == "pin":
+                at = _sexp_child(primitive, "at")
+                length = _sexp_child(primitive, "length")
+                x, y = float(at[1]), float(at[2])
+                points.append((x, y))
+                if length is not None:
+                    radians = math.radians(float(at[3]) if len(at) > 3 else 0.0)
+                    points.append(
+                        (
+                            x + float(length[1]) * math.cos(radians),
+                            y + float(length[1]) * math.sin(radians),
+                        )
+                    )
+
+    def rotate(px: float, py: float) -> tuple[float, float]:
+        r = rotation % 360
+        if r == 0:
+            return px, py
+        if r == 90:
+            return -py, px
+        if r == 180:
+            return -px, -py
+        if r == 270:
+            return py, -px
+        raise AssertionError(f"unsupported rotation {rotation}")
+
+    # lib is Y-up; the placed world frame is Y-down.
+    world_ys = [-rotate(px, py)[1] for px, py in points]
+    return (max(world_ys) - min(world_ys)) / 2.0
+
+
+def _raw_property_at(raw_node: list, name: str) -> tuple[float, float, int]:
+    """Return ``(x, y, rotation)`` from a raw symbol property's ``at``."""
+    for child in raw_node:
+        if _sexp_tag(child) != "property":
+            continue
+        atom = child[1]
+        text = atom.value() if isinstance(atom, sexpdata.Symbol) else atom
+        if text != name:
+            continue
+        at = _sexp_child(child, "at")
+        assert at is not None, f"property {name!r} has no at node"
+        rotation = int(float(at[3])) if len(at) > 3 else 0
+        return float(at[1]), float(at[2]), rotation
+    raise AssertionError(f"property {name!r} not found")
+
+
+def _symbol_property_at(sym: object, name: str) -> tuple[float, float, int]:
+    """Return ``(x, y, rotation)`` from a placed symbol property's ``at``."""
+    return _raw_property_at(sym._pv._tree, name)
+
+
+def _symbol_property_justify(sym: object, name: str) -> list[str]:
+    """Return a placed symbol property's justify token texts (empty if none)."""
+    for child in sym._pv._tree:
+        if _sexp_tag(child) != "property":
+            continue
+        atom = child[1]
+        text = atom.value() if isinstance(atom, sexpdata.Symbol) else atom
+        if text != name:
+            continue
+        effects = _sexp_child(child, "effects")
+        justify = _sexp_child(effects, "justify") if effects is not None else None
+        if justify is None:
+            return []
+        return [
+            token.value() if isinstance(token, sexpdata.Symbol) else str(token)
+            for token in justify[1:]
+        ]
+    raise AssertionError(f"property {name!r} not found")
+
+
+def _asym_lib_raw() -> list:
+    """Return the asymmetric test library symbol raw node."""
+    return sexpdata.loads(_ASYMMETRIC_LIB_TEXT)
+
+
+def _write_asym_group_schematic(
+    path: Path, body_style: int = 1, register_library: bool = True
+) -> list:
+    """Copy the fixture and add two asymmetric symbols for group rotation."""
+    from kcaa.tools.symbol_edit_tools import _add_lib_symbol, _build_placed_symbol
+
+    shutil.copy(FIXTURE_SCH, path)
+    sch = safe_schematic(str(path))
+    lib_raw = _asym_lib_raw()
+    if register_library:
+        _add_lib_symbol(sch.lib_symbols, lib_raw, "Test")
+    for reference, x, y in (("U1", 50.0, 50.0), ("U2", 70.0, 50.0)):
+        sch.new_from_list(
+            _build_placed_symbol(
+                "Test:Asym",
+                x,
+                y,
+                0,
+                1,
+                reference,
+                "Asym",
+                "sch-uuid",
+                "proj",
+                lib_raw,
+                body_style=body_style,
+            )
+        )
+    save_schematic(str(path), sch)
+    return lib_raw
 
 
 # ---------------------------------------------------------------------------
@@ -637,6 +801,127 @@ class TestPlaceSymbolGroup:
         assert "error" not in result
         assert result["placed_count"] == 4
 
+    def test_fields_move_when_lib_cache_is_missing(self, tools, tmp_path):
+        """Missing lib cache still follows the member (same fallback as move/rotate)."""
+        path = tmp_path / "place_missing_lib.kicad_sch"
+        _write_asym_group_schematic(path, register_library=False)
+
+        before = safe_schematic(str(path))
+        old_u1 = {
+            name: _symbol_property_at(
+                next(
+                    sym
+                    for sym in _iter_symbols(before)
+                    if _get_sym_property(sym, "Reference") == "U1"
+                ),
+                name,
+            )
+            for name in ("Reference", "Value", "MPN")
+        }
+
+        assigned = _run(tools["assign_symbols_to_group"](str(path), ["U1", "U2"], "no_lib"))
+        assert "error" not in assigned, assigned
+        result = _run(tools["place_symbol_group"](str(path), "no_lib"))
+        assert "error" not in result, result
+
+        sch = safe_schematic(str(path))
+        moved = next(
+            sym for sym in _iter_symbols(sch) if _get_sym_property(sym, "Reference") == "U1"
+        )
+        anchor_x, anchor_y, rotation = _get_sym_at(moved)
+        assert _symbol_property_at(moved, "Reference")[:2] == pytest.approx(
+            (anchor_x, anchor_y - 2.6), abs=1e-6
+        )
+        assert _symbol_property_at(moved, "Value")[:2] == pytest.approx(
+            (anchor_x, anchor_y - 0.2), abs=1e-6
+        )
+        assert _symbol_property_at(moved, "MPN")[:2] == pytest.approx(
+            lib_point_to_world(5.0, 0.0, anchor_x, anchor_y, int(rotation)), abs=1e-6
+        )
+        for name, old_value in old_u1.items():
+            assert _symbol_property_at(moved, name)[:2] != pytest.approx(old_value[:2], abs=1e-6), (
+                name
+            )
+
+    def test_fields_move_with_members_through_placement(self, tools, tmp_path):
+        """place_symbol_group must carry fields to the final anchors/rotations."""
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+        from kcaa.utils.symbol_geometry import compute_unit_bboxes, lib_bbox_to_world
+
+        path = tmp_path / "place_fields.kicad_sch"
+        lib_raw = _write_asym_group_schematic(path)
+
+        before = safe_schematic(str(path))
+        old_fields: dict[str, dict[str, tuple[float, float, int]]] = {}
+        for sym in _iter_symbols(before):
+            ref = _get_sym_property(sym, "Reference")
+            if ref not in ("U1", "U2"):
+                continue
+            old_fields[ref] = {
+                name: _symbol_property_at(sym, name) for name in ("Reference", "Value", "MPN")
+            }
+
+        assigned = _run(tools["assign_symbols_to_group"](str(path), ["U1", "U2"], "place_fields"))
+        assert "error" not in assigned, assigned
+        result = _run(tools["place_symbol_group"](str(path), "place_fields"))
+        assert "error" not in result, result
+
+        placed_u1 = next(p for p in result["placed"] if p["reference"] == "U1")
+        # Layout report value; the persisted angle is asserted from disk below.
+        assert placed_u1["rotation"] == 90  # wide body autorotates
+
+        sch = safe_schematic(str(path))
+        u1_sym = next(
+            sym for sym in _iter_symbols(sch) if _get_sym_property(sym, "Reference") == "U1"
+        )
+        assert _get_sym_at(u1_sym)[2] == 90
+        lib_bbox = compute_unit_bboxes(lib_raw)[1]
+        for sym in _iter_symbols(sch):
+            ref = _get_sym_property(sym, "Reference")
+            if ref not in ("U1", "U2"):
+                continue
+            anchor_x, anchor_y, rotation = _get_sym_at(sym)
+            world = lib_bbox_to_world(lib_bbox, anchor_x, anchor_y, int(rotation))
+            expected_ref = (
+                (world.min_x + world.max_x) / 2.0,
+                world.min_y - 2.6,
+            )
+            expected_val = (expected_ref[0], expected_ref[1] + 2.4)
+            assert _symbol_property_at(sym, "Reference")[:2] == pytest.approx(
+                expected_ref, abs=1e-6
+            ), ref
+            assert _symbol_property_at(sym, "Value")[:2] == pytest.approx(expected_val, abs=1e-6), (
+                ref
+            )
+
+            mpn = _symbol_property_at(sym, "MPN")
+            expected_mpn = lib_point_to_world(5.0, 0.0, anchor_x, anchor_y, int(rotation))
+            assert mpn[:2] == pytest.approx(expected_mpn, abs=1e-6), ref
+
+            direct = _build_placed_symbol(
+                "Test:Asym",
+                anchor_x,
+                anchor_y,
+                int(rotation),
+                1,
+                ref,
+                "Asym",
+                "sch-uuid",
+                "proj",
+                lib_raw,
+            )
+            direct_mpn = _raw_property_at(direct, "MPN")
+            assert mpn[0] - anchor_x == pytest.approx(direct_mpn[0] - anchor_x, abs=1e-6)
+            assert mpn[1] - anchor_y == pytest.approx(direct_mpn[1] - anchor_y, abs=1e-6)
+
+        # The autorotated member's fields must have left their pre-place spots.
+        moved = next(
+            sym for sym in _iter_symbols(sch) if _get_sym_property(sym, "Reference") == "U1"
+        )
+        for name, old_value in old_fields["U1"].items():
+            new_value = _symbol_property_at(moved, name)
+            assert new_value[:2] != pytest.approx(old_value[:2], abs=1e-6), name
+
 
 # ===========================================================================
 # MCP tool: move_symbol_group
@@ -661,6 +946,49 @@ class TestMoveSymbolGroup:
         assert backup is not None
         assert os.path.exists(backup)
 
+    def test_fields_translate_with_members(self, tools, tmp_path):
+        """move_symbol_group translates every field with its member."""
+        path = tmp_path / "move_fields.kicad_sch"
+        _write_asym_group_schematic(path)
+
+        assigned = _run(tools["assign_symbols_to_group"](str(path), ["U1", "U2"], "move_fields"))
+        assert "error" not in assigned, assigned
+
+        before = safe_schematic(str(path))
+        old: dict[str, tuple[tuple[float, float, float], dict[str, tuple[float, float, int]]]] = {}
+        for sym in _iter_symbols(before):
+            ref = _get_sym_property(sym, "Reference")
+            if ref not in ("U1", "U2"):
+                continue
+            old[ref] = (
+                _get_sym_at(sym),
+                {name: _symbol_property_at(sym, name) for name in ("Reference", "Value", "MPN")},
+            )
+        # The MPN sits 5 mm to the right of each member's anchor.
+        for anchor, fields in old.values():
+            assert fields["MPN"][0] - anchor[0] == pytest.approx(5.0, abs=1e-6)
+
+        result = _run(tools["move_symbol_group"](str(path), "move_fields", 30.0, 30.0))
+        assert "error" not in result, f"Unexpected error: {result.get('error')}"
+
+        sch = safe_schematic(str(path))
+        for sym in _iter_symbols(sch):
+            ref = _get_sym_property(sym, "Reference")
+            if ref not in ("U1", "U2"):
+                continue
+            old_at, old_fields = old[ref]
+            anchor_x, anchor_y, rotation = _get_sym_at(sym)
+            assert rotation == old_at[2], ref
+            assert (anchor_x, anchor_y) != pytest.approx(old_at[:2], abs=1e-6), ref
+            for name, old_value in old_fields.items():
+                expected = (
+                    anchor_x + (old_value[0] - old_at[0]),
+                    anchor_y + (old_value[1] - old_at[1]),
+                )
+                actual = _symbol_property_at(sym, name)
+                assert actual[:2] == pytest.approx(expected, abs=1e-6), (ref, name)
+                assert actual[:2] != pytest.approx(old_value[:2], abs=1e-6), (ref, name)
+
     def test_empty_group_returns_error(self, tools, sch_copy):
         result = _run(tools["move_symbol_group"](sch_copy, "nonexistent", 50.0, 50.0))
         assert "error" in result
@@ -679,6 +1007,120 @@ class TestRotateSymbolGroup:
         assert result["group_name"] == _TEST_GROUP
         assert result["rotated_count"] == 4
         assert result["rotation_delta"] == 90.0
+
+    def test_rotated_members_reposition_reference_and_value(self, tools, sch_with_group):
+        """Every rotated member gets horizontal Reference/Value above its body."""
+        from kcaa.tools.symbol_edit_tools import FIELD_GAP
+
+        _run(tools["place_symbol_group"](sch_with_group, _TEST_GROUP))
+        result = _run(tools["rotate_symbol_group"](sch_with_group, _TEST_GROUP, 90.0))
+        assert "error" not in result, f"Unexpected error: {result.get('error')}"
+
+        sch = safe_schematic(sch_with_group)
+        members = [
+            sym
+            for sym in _iter_symbols(sch)
+            if _get_sym_property(sym, "Reference") in ("R1", "R2", "R3", "R4")
+        ]
+        assert len(members) == 4
+        half_height = _r_small_rotated_half_height(90)
+
+        for sym in members:
+            ref = _get_sym_property(sym, "Reference")
+            anchor_x, anchor_y, rotation = _get_sym_at(sym)
+            assert rotation == 90.0, ref
+            ref_x, ref_y, ref_rot = _symbol_property_at(sym, "Reference")
+            val_x, val_y, val_rot = _symbol_property_at(sym, "Value")
+            assert ref_x == pytest.approx(anchor_x, abs=1e-6), ref
+            assert val_x == pytest.approx(anchor_x, abs=1e-6), ref
+            assert ref_y == pytest.approx(anchor_y - half_height - FIELD_GAP, abs=1e-6), ref
+            assert val_y == pytest.approx(ref_y + 2.4, abs=1e-6), ref
+            assert ref_rot == 0, ref
+            assert val_rot == 0, ref
+            assert _symbol_property_justify(sym, "Reference") == [], ref
+            assert _symbol_property_justify(sym, "Value") == [], ref
+
+    @pytest.mark.parametrize("body_style", [1, 2])
+    @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+    def test_rotated_asymmetric_members_reposition_fields(
+        self, tools, tmp_path, rotation, body_style
+    ):
+        """Group field placement matches a fresh placement at each rotation/style."""
+        from kcaa.tools.symbol_edit_tools import (
+            _build_placed_symbol,
+            _place_symbol_fields,
+            _raw_placement_unit_style,
+        )
+
+        path = tmp_path / "asym_group.kicad_sch"
+        lib_raw = _write_asym_group_schematic(path, body_style=body_style)
+
+        assigned = _run(tools["assign_symbols_to_group"](str(path), ["U1", "U2"], "asym_group"))
+        assert "error" not in assigned, assigned
+        placed = _run(tools["place_symbol_group"](str(path), "asym_group"))
+        assert "error" not in placed, placed
+
+        before = safe_schematic(str(path))
+        before_rotations: dict[str, float] = {}
+        for sym in _iter_symbols(before):
+            ref = _get_sym_property(sym, "Reference")
+            if ref not in ("U1", "U2"):
+                continue
+            anchor_x, anchor_y, member_rotation = _get_sym_at(sym)
+            unit_no, body_style = _raw_placement_unit_style(sym._pv._tree)
+            _place_symbol_fields(
+                sym._pv._tree,
+                lib_raw,
+                int(member_rotation),
+                (anchor_x, anchor_y),
+                unit_no,
+                None,
+                body_style,
+            )
+            mpn_x, mpn_y = lib_point_to_world(5.0, 0.0, anchor_x, anchor_y, int(member_rotation))
+            for child in sym._pv._tree:
+                if _sexp_tag(child) != "property":
+                    continue
+                atom = child[1]
+                if (atom.value() if isinstance(atom, sexpdata.Symbol) else atom) != "MPN":
+                    continue
+                at = _sexp_child(child, "at")
+                at[1], at[2] = mpn_x, mpn_y
+                break
+            before_rotations[ref] = member_rotation
+        save_schematic(str(path), before)
+
+        result = _run(tools["rotate_symbol_group"](str(path), "asym_group", float(rotation)))
+        assert "error" not in result, result
+
+        sch = safe_schematic(str(path))
+        members = [
+            sym for sym in _iter_symbols(sch) if _get_sym_property(sym, "Reference") in ("U1", "U2")
+        ]
+        assert len(members) == 2
+
+        for sym in members:
+            ref = _get_sym_property(sym, "Reference")
+            anchor_x, anchor_y, actual_rotation = _get_sym_at(sym)
+            assert actual_rotation == (before_rotations[ref] + rotation) % 360, ref
+            direct = _build_placed_symbol(
+                "Test:Asym",
+                anchor_x,
+                anchor_y,
+                int(actual_rotation),
+                1,
+                ref,
+                "Asym",
+                "sch-uuid",
+                "proj",
+                lib_raw,
+                body_style=body_style,
+            )
+            for name in ("Reference", "Value", "MPN"):
+                expected = _raw_property_at(direct, name)
+                actual = _symbol_property_at(sym, name)
+                assert actual[0] == pytest.approx(expected[0], abs=1e-6), (ref, name)
+                assert actual[1] == pytest.approx(expected[1], abs=1e-6), (ref, name)
 
     def test_zero_rotation_is_noop(self, tools, sch_with_group):
         _run(tools["place_symbol_group"](sch_with_group, _TEST_GROUP))

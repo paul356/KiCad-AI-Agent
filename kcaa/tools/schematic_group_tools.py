@@ -31,7 +31,13 @@ import sexpdata
 
 logger = logging.getLogger(__name__)
 
-from kcaa.tools.symbol_edit_tools import _find_property_by_name
+from kcaa.tools.symbol_edit_tools import (
+    _cached_lib_symbol_raw,
+    _find_property_by_name,
+    _placement_at_value,
+    _raw_placement_unit_style,
+    _reposition_symbol_fields,
+)
 from kcaa.utils.netlist_parser import extract_netlist
 from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
@@ -764,20 +770,52 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         # Apply positions (use assignment, not in-place, to persist through sch.write)
         for sym in _iter_symbols(sch):
             ref = _get_sym_property(sym, "Reference") or ""
+            old_at = sym.at.value
+            old_x = float(old_at[0])
+            old_y = float(old_at[1])
+            old_rot = float(old_at[2]) if len(old_at) > 2 else 0.0
             if ref == anchor_ref:
-                sym.at.value = [anchor_x, anchor_y, sym.at.value[2]]
+                new_x, new_y, new_rot = anchor_x, anchor_y, old_rot
             else:
                 layout_entry = next((s for s in relative_layout if s["reference"] == ref), None)
                 if layout_entry is None:
                     continue
-                world_x = _snap_to_grid(anchor_x + layout_entry["dx"])
-                world_y = _snap_to_grid(anchor_y + layout_entry["dy"])
-                new_rot = layout_entry.get("rotation", 0) or 0
-                sym.at.value = [
-                    world_x,
-                    world_y,
-                    new_rot if new_rot else sym.at.value[2],
-                ]
+                new_x = _snap_to_grid(anchor_x + layout_entry["dx"])
+                new_y = _snap_to_grid(anchor_y + layout_entry["dy"])
+                layout_rot = layout_entry.get("rotation", 0) or 0
+                new_rot = float(layout_rot) if layout_rot else old_rot
+            sym.at.value = _placement_at_value(old_at, new_x, new_y, new_rot)
+
+            try:
+                lib_raw = _cached_lib_symbol_raw(sch, sym.lib_id.value)
+                unit_no, body_style = _raw_placement_unit_style(sym._pv._tree)
+                try:
+                    mv = sym.mirror.value
+                    mirror_val = mv.value() if hasattr(mv, "value") else mv
+                except AttributeError:
+                    mirror_val = None
+                # Unified fallback with move_component/rotate_symbol_group:
+                # a missing lib cache still moves the fields (Reference/Value
+                # land at the anchor) instead of leaving them at stale spots.
+                _reposition_symbol_fields(
+                    sym._pv._tree,
+                    old_x=old_x,
+                    old_y=old_y,
+                    old_rot=old_rot,
+                    new_x=new_x,
+                    new_y=new_y,
+                    new_rot=new_rot,
+                    lib_sym_raw=lib_raw if lib_raw is not None else [],
+                    unit=unit_no,
+                    body_style=body_style,
+                    mirror=mirror_val,
+                )
+            except Exception:
+                log.debug(
+                    "place_symbol_group: failed to reposition fields for %s",
+                    ref,
+                    exc_info=True,
+                )
 
         try:
             backup_path = save_schematic(schematic_path, sch)
@@ -918,15 +956,48 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
                         )
 
         # Apply moves (use assignment, not in-place, to persist through sch.write)
+        member_coords = {m["reference"]: (m["x"], m["y"]) for m in members}
         for sym in _iter_symbols(sch):
             ref = _get_sym_property(sym, "Reference") or ""
             if ref in moved_positions:
                 new_x, new_y = moved_positions[ref]
-                sym.at.value = [
-                    _snap_to_grid(new_x),
-                    _snap_to_grid(new_y),
-                    sym.at.value[2],
-                ]
+                old_x, old_y = member_coords[ref]
+                old_at = sym.at.value
+                old_rot = float(old_at[2]) if len(old_at) > 2 else 0.0
+                new_x = _snap_to_grid(new_x)
+                new_y = _snap_to_grid(new_y)
+                sym.at.value = _placement_at_value(old_at, new_x, new_y, old_rot)
+                try:
+                    lib_raw = _cached_lib_symbol_raw(sch, sym.lib_id.value)
+                    unit_no, body_style = _raw_placement_unit_style(sym._pv._tree)
+                    try:
+                        mv = sym.mirror.value
+                        mirror_val = mv.value() if hasattr(mv, "value") else mv
+                    except AttributeError:
+                        mirror_val = None
+                    # Pure translation: no rotation, no Reference/Value reflow,
+                    # matching move_component(rotation=0). A missing lib cache
+                    # falls back to [] and does not block the translation.
+                    _reposition_symbol_fields(
+                        sym._pv._tree,
+                        old_x=old_x,
+                        old_y=old_y,
+                        old_rot=old_rot,
+                        new_x=new_x,
+                        new_y=new_y,
+                        new_rot=old_rot,
+                        lib_sym_raw=lib_raw if lib_raw is not None else [],
+                        unit=unit_no,
+                        body_style=body_style,
+                        mirror=mirror_val,
+                        reflow_fields=False,
+                    )
+                except Exception:
+                    log.debug(
+                        "move_symbol_group: failed to move fields for %s",
+                        ref,
+                        exc_info=True,
+                    )
 
         try:
             backup_path = save_schematic(schematic_path, sch)
@@ -1053,11 +1124,39 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
             }
 
         # Apply rotations (use assignment, not in-place, to persist through sch.write)
+        reposition_fields = rotation_delta % 360 != 0
+        member_meta = {m["reference"]: (m["x"], m["y"], m["rotation"]) for m in members}
         for sym in _iter_symbols(sch):
             ref = _get_sym_property(sym, "Reference") or ""
             if ref in new_positions:
                 nx, ny, nr = new_positions[ref]
-                sym.at.value = [nx, ny, nr]
+                old_ax, old_ay, old_rot = member_meta[ref]
+                sym.at.value = _placement_at_value(sym.at.value, nx, ny, nr)
+                if not reposition_fields:
+                    continue
+                try:
+                    unit_no, body_style = _raw_placement_unit_style(sym._pv._tree)
+                except (AttributeError, ValueError, TypeError):
+                    unit_no, body_style = 1, 1
+                try:
+                    mv = sym.mirror.value
+                    mirror_val = mv.value() if hasattr(mv, "value") else mv
+                except AttributeError:
+                    mirror_val = None
+                lib_raw = _cached_lib_symbol_raw(sch, sym.lib_id.value)
+                _reposition_symbol_fields(
+                    sym._pv._tree,
+                    old_x=old_ax,
+                    old_y=old_ay,
+                    old_rot=old_rot,
+                    new_x=nx,
+                    new_y=ny,
+                    new_rot=nr,
+                    lib_sym_raw=lib_raw if lib_raw is not None else [],
+                    unit=unit_no,
+                    body_style=body_style,
+                    mirror=mirror_val,
+                )
 
         try:
             backup_path = save_schematic(schematic_path, sch)

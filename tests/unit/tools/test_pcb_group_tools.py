@@ -40,7 +40,7 @@ from kcaa.utils.pcb_footprint_utils import (
     get_fp_at,
     get_fp_property,
 )
-from kcaa.utils.pcb_sexp_utils import load_pcb
+from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
 FIXTURE_PCB = os.path.join(os.path.dirname(__file__), "fixtures", "test_group_placement.kicad_pcb")
 
@@ -834,6 +834,80 @@ class TestRotateGroup:
 
         assert abs(ax_after - ax_before) < 1e-6
         assert abs(ay_after - ay_before) < 1e-6
+
+    def test_rotate_group_45_keeps_reference_angle_with_footprint(self, tools, board_copy):
+        """Group rotation advances text angles by the same +delta as pads."""
+        _run(tools["place_footprint_group"](board_copy, "usb_c"))
+
+        # Co-rotate every member's text/pad angles with its footprint so the
+        # post-rotation invariant (text angle == footprint rotation) is
+        # meaningful from an arbitrary starting orientation.
+        data = load_pcb(board_copy)
+        for ref in _USB_C_REFS:
+            fp = find_footprint(data, ref)
+            _, _, footprint_rot = get_fp_at(fp)
+            for child in fp:
+                if not (isinstance(child, list) and child):
+                    continue
+                if str(child[0]) not in ("pad", "property", "fp_text"):
+                    continue
+                for sub in child:
+                    if isinstance(sub, list) and sub and str(sub[0]) == "at":
+                        if len(sub) > 3:
+                            sub[3] = footprint_rot
+                        break
+        save_pcb(board_copy, data)
+
+        result = _run(tools["rotate_footprint_group"](board_copy, "usb_c", 45.0))
+        assert "error" not in result, f"Unexpected error: {result.get('error')}"
+
+        data = load_pcb(board_copy)
+        for ref in _USB_C_REFS:
+            fp = find_footprint(data, ref)
+            footprint_rot = get_fp_at(fp)[2]
+            reference = _prop_node(fp, "Reference")
+            assert reference is not None, ref
+            ref_at = next(
+                sub for sub in reference if isinstance(sub, list) and sub and str(sub[0]) == "at"
+            )
+            assert float(ref_at[3]) == pytest.approx(footprint_rot), ref
+
+    def test_rotate_group_45_preserves_text_offset_from_footprint(self, tools, board_copy):
+        """Text advances by +45 from its own angle, not the footprint angle."""
+        _run(tools["place_footprint_group"](board_copy, "usb_c"))
+
+        before: dict[str, tuple[float, float]] = {}
+        data = load_pcb(board_copy)
+        for ref in _USB_C_REFS:
+            fp = find_footprint(data, ref)
+            _, _, footprint_rot = get_fp_at(fp)
+            reference = _prop_node(fp, "Reference")
+            assert reference is not None, ref
+            ref_at = next(
+                sub for sub in reference if isinstance(sub, list) and sub and str(sub[0]) == "at"
+            )
+            ref_angle = (footprint_rot + 30.0) % 360.0
+            ref_at[3:] = [ref_angle]
+            before[ref] = (footprint_rot, ref_angle)
+        save_pcb(board_copy, data)
+
+        result = _run(tools["rotate_footprint_group"](board_copy, "usb_c", 45.0))
+        assert "error" not in result, f"Unexpected error: {result.get('error')}"
+
+        data = load_pcb(board_copy)
+        for ref in _USB_C_REFS:
+            fp = find_footprint(data, ref)
+            footprint_rot = get_fp_at(fp)[2]
+            reference = _prop_node(fp, "Reference")
+            assert reference is not None, ref
+            ref_at = next(
+                sub for sub in reference if isinstance(sub, list) and sub and str(sub[0]) == "at"
+            )
+            old_footprint_rot, old_ref_angle = before[ref]
+            assert footprint_rot == pytest.approx((old_footprint_rot + 45.0) % 360.0), ref
+            assert float(ref_at[3]) == pytest.approx((old_ref_angle + 45.0) % 360.0), ref
+            # The 30-degree text/footprint offset is preserved, not collapsed.
+            assert float(ref_at[3]) != pytest.approx(footprint_rot), ref
 
     def test_rotate_group_returns_correct_metadata(self, tools, board_copy):
         """rotate_group returns group_name, anchor_ref, rotation_delta, rotated_count."""

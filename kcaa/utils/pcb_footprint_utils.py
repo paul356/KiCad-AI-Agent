@@ -370,13 +370,13 @@ def get_fp_layer(fp_node: list[Any]) -> str | None:
 # Child node types whose `at` rotation must track footprint rotation.
 # In KiCad 10 PCB format pads and property/fp_text nodes store absolute
 # board-space rotation.  When the footprint rotates by delta, their stored
-# angle advances by the same delta — pcbnew `SetOrientationDegrees(45)` on C1
-# (footprint 90 -> 45) moves Reference 0 -> 315 and pad 0 -> 315.
+# angle advances by the same +delta (the sign KiCad uses for pads too).
 #
 # fp_text_box is deliberately NOT here: it has no `(at ...)` node, its
 # `(angle ...)` is already footprint-relative, so a rotation keeps it valid.
 _PAD_TYPES = {"pad"}
 _TEXT_TYPES = {"property", "fp_text"}
+_ROTATING_CHILD_TYPES = _PAD_TYPES | _TEXT_TYPES
 
 
 def _propagate_rotation_delta(fp_node: list[Any], delta: float) -> None:
@@ -393,7 +393,7 @@ def _propagate_rotation_delta(fp_node: list[Any], delta: float) -> None:
         if not (isinstance(child, list) and len(child) >= 1):
             continue
         child_type = _sym(child[0])
-        if child_type not in _PAD_TYPES and child_type not in _TEXT_TYPES:
+        if child_type not in _ROTATING_CHILD_TYPES:
             continue
         for sub in child:
             if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
