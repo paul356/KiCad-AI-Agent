@@ -3,6 +3,7 @@ Tests for SchematicParser / netlist_parser pin-angle extraction.
 """
 
 import os
+import re
 
 import pytest
 
@@ -35,9 +36,63 @@ def _pins_of(comp: dict) -> list:
 PIN_TOUCH_FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "pin_touch.kicad_sch")
 POWER_TOUCH_FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "power_touch.kicad_sch")
 MID_WIRE_FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "mid_wire.kicad_sch")
+WIRE_THREE_ENDS_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "wire_three_ends.kicad_sch"
+)
+WIRE_FOUR_ENDS_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "wire_four_ends.kicad_sch"
+)
 SINGLE_PIN_FIXTURE = os.path.join(
     os.path.dirname(__file__), "fixtures", "single_pin_symbol.kicad_sch"
 )
+JUNCTION_T_FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "junction_t.kicad_sch")
+JUNCTION_CROSS_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "junction_cross.kicad_sch"
+)
+JUNCTION_SINGLE_WIRE_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "junction_single_wire.kicad_sch"
+)
+JUNCTION_FOUR_WAY_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "junction_four_way.kicad_sch"
+)
+JUNCTION_THREE_MID_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "junction_three_mid.kicad_sch"
+)
+JUNCTION_ON_BUS_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "junction_on_bus.kicad_sch"
+)
+JUNCTION_COLLINEAR_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "junction_collinear.kicad_sch"
+)
+
+# ``(junction (at x y) (diameter 0) (color 0 0 0 0) (uuid "…"))`` — the
+# fixtures keep every element on one line and nest at most one level, so a
+# non-recursive pattern is enough to strip dots for the no-dot variants.
+_JUNCTION_ELEMENT = re.compile(r"\(junction\b[^()]*(?:\([^()]*\)[^()]*)*\)")
+
+
+def _parse_without_junctions(fixture: str, tmp_path) -> dict:
+    """Parse a copy of *fixture* with every ``(junction …)`` element removed."""
+    with open(fixture, encoding="utf-8") as fh:
+        text = fh.read()
+    stripped = _JUNCTION_ELEMENT.sub("", text)
+    assert stripped != text, f"{fixture} has no junction element to remove"
+    assert "(junction" not in stripped, f"junction strip in {fixture} left a dot behind"
+    path = tmp_path / (os.path.splitext(os.path.basename(fixture))[0] + "_nodot.kicad_sch")
+    path.write_text(stripped, encoding="utf-8")
+    return SchematicParser(str(path)).parse()
+
+
+def _net_of(parsed: dict) -> dict[tuple[str, str], str]:
+    """Map ``(component, pin)`` to the net name carrying it."""
+    return {
+        (p["component"], str(p["pin"])): net for net, pins in parsed["nets"].items() for p in pins
+    }
+
+
+def _pins_in(parsed: dict, net: str) -> set[tuple[str, str]]:
+    """Return the ``(component, pin)`` members of *net*."""
+    return {(p["component"], str(p["pin"])) for p in parsed["nets"][net]}
 
 
 @pytest.fixture(scope="module")
@@ -206,6 +261,36 @@ class TestMidWireAnchorConnectivity:
         assert mid_parsed["nets"].get("Net-(R4-Pin2)") == [{"component": "R4", "pin": "2"}]
 
 
+class TestWireEndpointConnectivity:
+    """Coincident wire endpoints connect with no junction dot.
+
+    KiCad joins any number of wire ends that share one coordinate, so
+    three or four wires radiating from a point are a single net without a
+    dot (unlike a mid-segment crossing, which needs one).
+    """
+
+    def test_three_wire_ends_are_one_net(self):
+        parsed = SchematicParser(WIRE_THREE_ENDS_FIXTURE).parse()
+        assert parsed["junctions"] == []
+        net_of = _net_of(parsed)
+        net = net_of[("R1", "1")]
+        assert net_of[("R2", "2")] == net == net_of[("R3", "1")]
+        assert _pins_in(parsed, net) == {("R1", "1"), ("R2", "2"), ("R3", "1")}
+
+    def test_four_wire_ends_are_one_net(self):
+        parsed = SchematicParser(WIRE_FOUR_ENDS_FIXTURE).parse()
+        assert parsed["junctions"] == []
+        net_of = _net_of(parsed)
+        net = net_of[("R1", "1")]
+        assert net_of[("R2", "2")] == net == net_of[("R3", "1")] == net_of[("R4", "1")]
+        assert _pins_in(parsed, net) == {
+            ("R1", "1"),
+            ("R2", "2"),
+            ("R3", "1"),
+            ("R4", "1"),
+        }
+
+
 class TestSinglePinSymbolConnectivity:
     """Regression for #251: a single-pin symbol keeps its pin and net.
 
@@ -226,6 +311,169 @@ class TestSinglePinSymbolConnectivity:
 
     def test_pin_lands_on_the_labelled_net(self, single_pin_netlist):
         assert single_pin_netlist["nets"]["POWER"] == [{"component": "MGT1", "pin": "1"}]
+
+
+class TestJunctionConnectivity:
+    """Junction dots decide wire-to-wire connectivity.
+
+    ``_build_netlist`` attaches pins, labels and power tips to the wire
+    bodies they sit on, and unions each wire's own two ends. What it must
+    not assume is that wires meeting anywhere else are connected: KiCad
+    marks wire-to-wire connections with a junction dot, so a T-tap's wire
+    endpoint landing mid-trunk, or two wires crossing mid-segment, form one
+    net only when the ``(junction …)`` element is present. Coincident wire
+    endpoints are already joined by the per-wire end union (Step 1) and
+    keep that behaviour with or without a dot.
+    """
+
+    def test_t_junction_with_dot_joins_trunk_and_branch(self):
+        """R3's branch wire ends mid-trunk at the dot; all three trunk/branch
+        pins must share one net."""
+        parsed = SchematicParser(JUNCTION_T_FIXTURE).parse()
+        net_of = _net_of(parsed)
+        assert net_of[("R1", "1")] == net_of[("R2", "2")] == net_of[("R3", "2")]
+        assert _pins_in(parsed, net_of[("R1", "1")]) == {
+            ("R1", "1"),
+            ("R2", "2"),
+            ("R3", "2"),
+        }
+
+    def test_t_junction_without_dot_is_two_nets(self, tmp_path):
+        """Removing the same dot leaves the trunk pair and the branch pin on
+        separate nets — the dot is the only thing joining them."""
+        parsed = _parse_without_junctions(JUNCTION_T_FIXTURE, tmp_path)
+        net_of = _net_of(parsed)
+        assert net_of[("R1", "1")] == net_of[("R2", "2")]
+        assert net_of[("R3", "2")] != net_of[("R1", "1")]
+        assert _pins_in(parsed, net_of[("R1", "1")]) == {("R1", "1"), ("R2", "2")}
+        assert _pins_in(parsed, net_of[("R3", "2")]) == {("R3", "2")}
+
+    def test_crossing_wires_with_dot_are_one_net(self):
+        """A horizontal and a vertical wire cross mid-segment under the dot;
+        all four pins must land on one net, and the junction coordinate must
+        resolve to it in point_to_net."""
+        parsed = SchematicParser(JUNCTION_CROSS_FIXTURE).parse()
+        net_of = _net_of(parsed)
+        net = net_of[("R1", "2")]
+        assert net_of[("R2", "2")] == net == net_of[("R3", "2")] == net_of[("R4", "1")]
+        assert _pins_in(parsed, net) == {("R1", "2"), ("R2", "2"), ("R3", "2"), ("R4", "1")}
+        assert parsed["point_to_net"][(120.0, 100.0)] == net
+
+    def test_crossing_wires_without_dot_are_two_nets(self, tmp_path):
+        """Without the dot each wire keeps its own two pins; a geometric
+        crossing alone must not merge them."""
+        parsed = _parse_without_junctions(JUNCTION_CROSS_FIXTURE, tmp_path)
+        net_of = _net_of(parsed)
+        assert net_of[("R1", "2")] == net_of[("R2", "2")]
+        assert net_of[("R3", "2")] == net_of[("R4", "1")]
+        assert net_of[("R1", "2")] != net_of[("R3", "2")]
+        assert _pins_in(parsed, net_of[("R1", "2")]) == {("R1", "2"), ("R2", "2")}
+        assert _pins_in(parsed, net_of[("R3", "2")]) == {("R3", "2"), ("R4", "1")}
+
+    def test_dot_on_a_single_wire_changes_no_net(self, tmp_path):
+        """A dot touching only one wire is a no-op for net membership; it
+        only contributes its own coordinate to point_to_net."""
+        with_dot = SchematicParser(JUNCTION_SINGLE_WIRE_FIXTURE).parse()
+        without_dot = _parse_without_junctions(JUNCTION_SINGLE_WIRE_FIXTURE, tmp_path)
+        assert with_dot["nets"] == without_dot["nets"]
+        net_of = _net_of(with_dot)
+        assert with_dot["point_to_net"][(110.0, 100.0)] == net_of[("R1", "1")]
+
+    def test_four_way_junction_unions_every_wire_at_the_point(self):
+        """Two wires crossing mid-segment plus two diagonal stubs all meet
+        under one dot; every wire's pin must land on the single shared net.
+        (The stubs end on the dot, so this alone cannot tell an all-hits
+        union from a first-two one — see the three-mid test below.)"""
+        parsed = SchematicParser(JUNCTION_FOUR_WAY_FIXTURE).parse()
+        net_of = _net_of(parsed)
+        net = net_of[("R1", "1")]
+        assert _pins_in(parsed, net) == {
+            ("R1", "1"),
+            ("R2", "2"),
+            ("R3", "2"),
+            ("R4", "1"),
+            ("R5", "1"),
+            ("R6", "1"),
+        }
+        assert sum(1 for pins in parsed["nets"].values() if len(pins) > 1) == 1
+
+    def test_four_way_without_dot_is_three_nets(self, tmp_path):
+        """Without the dot the crossing pair, the other crossing pair and
+        the stub pair stay apart; only the shared wire endpoint joins the
+        two stubs (Step 1)."""
+        parsed = _parse_without_junctions(JUNCTION_FOUR_WAY_FIXTURE, tmp_path)
+        net_of = _net_of(parsed)
+        assert _pins_in(parsed, net_of[("R1", "1")]) == {("R1", "1"), ("R2", "2")}
+        assert _pins_in(parsed, net_of[("R3", "2")]) == {("R3", "2"), ("R4", "1")}
+        assert _pins_in(parsed, net_of[("R5", "1")]) == {("R5", "1"), ("R6", "1")}
+        assert len({net_of[("R1", "1")], net_of[("R3", "2")], net_of[("R5", "1")]}) == 3
+
+    def test_collinear_endpoint_wires_stay_connected_with_or_without_dot(self, tmp_path):
+        """Two collinear wires sharing an endpoint are one net via the wire
+        end union; adding or removing a dot there must not change that."""
+        with_dot = SchematicParser(JUNCTION_COLLINEAR_FIXTURE).parse()
+        without_dot = _parse_without_junctions(JUNCTION_COLLINEAR_FIXTURE, tmp_path)
+        for parsed in (with_dot, without_dot):
+            net_of = _net_of(parsed)
+            assert net_of[("R1", "1")] == net_of[("R2", "2")]
+            assert _pins_in(parsed, net_of[("R1", "1")]) == {("R1", "1"), ("R2", "2")}
+
+    def test_third_wire_through_the_point_is_unioned_too(self):
+        """The diagonal wire crosses the dot only internally — neither end is
+        at the junction — so an implementation that unions just the first
+        two hits drops it. Three wires hit (2 + 2 + 1 pins)."""
+        parsed = SchematicParser(JUNCTION_THREE_MID_FIXTURE).parse()
+        junction_xy = (parsed["junctions"][0]["x"], parsed["junctions"][0]["y"])
+        assert len(parsed["wires"]) == 3
+        for wire in parsed["wires"]:
+            assert (wire["start"]["x"], wire["start"]["y"]) != junction_xy
+            assert (wire["end"]["x"], wire["end"]["y"]) != junction_xy
+        net = _net_of(parsed)[("R1", "1")]
+        assert _pins_in(parsed, net) == {
+            ("R1", "1"),
+            ("R2", "2"),
+            ("R3", "2"),
+            ("R4", "1"),
+            ("R5", "1"),
+        }
+
+    def test_off_grid_junction_coordinate_is_rounded(self, tmp_path):
+        """The dot sits 0.00004 mm off the wires; at the parser's ROUND=4 it
+        is the same point as the on-grid crossing, so it must merge the same
+        way and be queryable at the rounded coordinate."""
+        with open(JUNCTION_CROSS_FIXTURE, encoding="utf-8") as fh:
+            text = fh.read()
+        off_grid = text.replace("(junction (at 120.0 100.0)", "(junction (at 120.00004 100.0)")
+        assert off_grid != text
+        path = tmp_path / "junction_off_grid.kicad_sch"
+        path.write_text(off_grid, encoding="utf-8")
+        parsed = SchematicParser(str(path)).parse()
+        net = _net_of(parsed)[("R1", "2")]
+        assert _pins_in(parsed, net) == {("R1", "2"), ("R2", "2"), ("R3", "2"), ("R4", "1")}
+        assert parsed["point_to_net"][(120.0, 100.0)] == net
+
+    def test_dot_on_a_bus_merges_nothing(self, tmp_path):
+        """Buses are outside netlist connectivity: a dot that only touches
+        bus segments must leave nets and the point table untouched, even
+        though the bus runs through it and the bus ends carry pins."""
+        with_dot = SchematicParser(JUNCTION_ON_BUS_FIXTURE).parse()
+        without_dot = _parse_without_junctions(JUNCTION_ON_BUS_FIXTURE, tmp_path)
+        assert with_dot["buses"] and with_dot["wires"] == []
+        assert with_dot["nets"] == without_dot["nets"]
+        assert with_dot["point_to_net"] == without_dot["point_to_net"]
+        assert (120.0, 100.0) not in with_dot["point_to_net"]
+        net_of = _net_of(with_dot)
+        assert _pins_in(with_dot, net_of[("R1", "1")]) == {("R1", "1")}
+        assert _pins_in(with_dot, net_of[("R2", "2")]) == {("R2", "2")}
+
+    def test_netlist_output_keeps_junctions_out_of_nets(self):
+        """Connectivity may use dots, but the netlist shape is unchanged:
+        ``junctions`` stays the parsed element list and no net is named
+        after a junction."""
+        parsed = SchematicParser(JUNCTION_T_FIXTURE).parse()
+        assert parsed["junctions"] == [{"x": 120.0, "y": 100.0}]
+        for pins in parsed["nets"].values():
+            assert all(set(pin) == {"component", "pin"} for pin in pins)
 
 
 class TestNetlistPinDirection:

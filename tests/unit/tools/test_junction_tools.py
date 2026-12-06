@@ -184,13 +184,13 @@ def _junction_positions(path: str) -> list[dict[str, float]]:
     return extract_netlist(path)["junctions"]
 
 
-# What the parser can and cannot express: it unions pins, labels and power
-# pins onto wire interiors unconditionally, but it never unions two wires
-# meeting at a dot.  So a kept-case netlist comparison before/after is
-# vacuous — deleting the protected junction leaves ``nets`` identical
-# either way.  The structural assertions (``candidates == []``,
-# ``deleted_count == 0``, the junction still on disk) are the real
-# evidence for the keep rule; the netlist cannot serve as a witness.
+# The parser unions pins, labels and power pins onto wire interiors
+# unconditionally, and (since #362) unions every wire through a junction
+# dot.  These tests still assert structure rather than netlist diffs: the
+# keep rule is about which junctions the tools leave on disk, and
+# ``nets`` equality before/after a delete is not the property under test.
+# The structural assertions (``candidates == []``, ``deleted_count == 0``,
+# the junction still on disk) are the real evidence for the keep rule.
 
 
 def _pin_mtime(path: str) -> int:
