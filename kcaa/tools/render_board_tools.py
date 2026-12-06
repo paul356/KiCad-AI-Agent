@@ -30,6 +30,7 @@ import matplotlib.patches as mpatches  # noqa: E402
 import matplotlib.patheffects as mpatheffects  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
+from kcaa.tools.render_lock import render_locked
 from kcaa.utils.config import model_supports_vision
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
@@ -1679,6 +1680,7 @@ def _resolve_excluded_nets(patterns: list[str], board_nets: set[str]) -> tuple[s
     return matched, unmatched
 
 
+@render_locked
 def render_board(
     pcb_path: str,
     connect_pads: list[str] | None = None,
