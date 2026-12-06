@@ -63,9 +63,15 @@ class Obstacle:
     net: str | None
     kind: ObstacleKind
     ref: str | None = None  # footprint reference for diagnostics
-    name: str | None = None  # pad name for diagnostics (kind == "pad")
     track_centerline: tuple[tuple[float, float], tuple[float, float]] | None = None
     track_width: float | None = None
+    # Pad number.  This is part of the audit identity, not just a
+    # diagnostic: ``_is_terminal_pad`` compares ``(ref, name)`` to decide
+    # whether a pad may be exempted as the route's own terminal pad.
+    # Contract: pad obstacles carry the pad number, or ``""`` when the
+    # pad declares none (matching ``router._get_pad_name`` — never
+    # ``None``); non-pad obstacles keep ``None``.
+    name: str | None = None
 
 
 @dataclass
