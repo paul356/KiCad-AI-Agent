@@ -146,9 +146,12 @@ def route_engine(
     ``MAX_SHOVE_DEPTH`` as the chain cap.
 
     ``extra_fixed`` extends the fixed-solid set that *shoved* tracks must
-    keep clear of, without making the route walk around it (used by
-    multi-leg routes: the copper of earlier legs is same-net to the
-    route — legal to touch — but foreign to every shoved track).
+    keep clear of, without making the route walk around it.  Two users:
+    multi-leg routes hand over earlier-leg copper (same-net to the route —
+    legal to touch — but foreign to every shoved track), and the router
+    hands over the route's own net copper (pads incl. endpoint pads,
+    tracks, vias), which a shoved foreign track must clear even though the
+    route line may touch it.
 
     ``net`` is the route's net, used by the final DRC audit to exempt
     same-net copper (the route's own pads / earlier legs): same-net
@@ -2226,6 +2229,18 @@ def _family_hull(shape, margin: float) -> Polygon:
     return hull
 
 
+def _obstacle_desc(o: Obstacle) -> str:
+    """Human-readable obstacle identity for DRC failure messages.
+
+    Pads carry their footprint reference and pad name (``pad R5.1``) so a
+    failed audit names the exact copper that was hit, not just its kind.
+    """
+    ident = ".".join(part for part in (o.ref, o.name) if part)
+    if ident:
+        return f"{o.kind} {ident} (net {o.net})"
+    return f"{o.kind} (net {o.net})"
+
+
 def _audit_final_copper(
     out_path: Sequence[tuple[float, float]],
     width: float,
@@ -2235,6 +2250,8 @@ def _audit_final_copper(
     moved_pairs: Sequence[tuple[TrackObstacle, TrackObstacle]],
     orig_obstacle_ids: set[int],
     clearance: float,
+    *,
+    terminal_pads: Sequence[tuple[str | None, str | None]] = (),
 ) -> None:
     """Final post-shove DRC audit of the engine output.
 
@@ -2246,22 +2263,35 @@ def _audit_final_copper(
     equal non-None nets are exempt (same-net copper needs no gap, ``None``
     nets are always audited).  Raises :class:`PnsFailure` on the first
     violation — the engine never hands back a DRC-violating polyline.
+
+    ``terminal_pads`` optionally names the route's own start/end pads as
+    ``(ref, pad_number)``.  Such a pad is exempt for the route line even
+    when its net metadata is missing or has been rewritten, but only the
+    instance that actually touches/contains one of the route endpoints
+    (a same-named edge-connector finger elsewhere is still audited).
+    When identities ARE supplied they are authoritative: a pad near an
+    endpoint that is not one of them is foreign copper and is audited
+    (no distance-based guessing).  When no identities are supplied (the
+    engine's internal audits), only a pad whose copper genuinely contains
+    the route's first or last point is treated as the terminal pad; a
+    pad merely grazing an endpoint is still audited.
     """
-    displaced_copper: list[tuple[Polygon, str | None, str]] = [
+    displaced_copper: list[tuple[Polygon, str | None, str, None]] = [
         (
             LineString(disp.points).buffer(disp.width / 2.0, cap_style="round", quad_segs=512),
             disp.net,
             f"shoved track (net {disp.net})",
+            None,
         )
         for _orig, disp in moved_pairs
     ]
-    world: list[tuple[Polygon, str | None, str]] = [
-        (o.shape, o.net, f"{o.kind} (net {o.net})")
+    world: list[tuple[Polygon, str | None, str, Obstacle | None]] = [
+        (o.shape, o.net, _obstacle_desc(o), o)
         for o in obstacles
         if (o.shape is not None and not o.shape.is_empty and id(o) not in orig_obstacle_ids)
     ]
     world.extend(
-        (o.shape, o.net, f"{o.kind} (net {o.net})")
+        (o.shape, o.net, _obstacle_desc(o), o)
         for o in extra_fixed
         if o.shape is not None and not o.shape.is_empty
     )
@@ -2270,15 +2300,42 @@ def _audit_final_copper(
     if not out_path or len(out_path) < 2:
         return
     route_copper = LineString(list(out_path)).buffer(width / 2.0, cap_style="round", quad_segs=512)
-    world.append((route_copper, net, f"route line (net {net})"))
+    world.append((route_copper, net, f"route line (net {net})", None))
+    terminal_pts = (Point(*out_path[0]), Point(*out_path[-1]))
+    terminal_ids = set(terminal_pads)
+
+    def _is_terminal_pad(other: Obstacle | None, poly: Polygon) -> bool:
+        if other is None or other.kind != "pad" or poly is not route_copper:
+            return False
+        if (other.ref, other.name) in terminal_ids:
+            # Identity alone is not enough: an edge connector may declare
+            # another finger with the same (ref, pad number) far from
+            # this route.  Only exempt the instance that actually touches
+            # one of the route's endpoints.
+            return any(
+                other.shape.contains(pt) or other.shape.distance(pt) <= 1e-6 for pt in terminal_pts
+            )
+        if terminal_ids:
+            # The caller named the terminal pads, so anything else is
+            # foreign copper.  Never guess: a pad within float noise of
+            # an endpoint is still a real clearance violation.
+            return False
+        # Engine-internal audit (no terminal identities available): the
+        # pad whose copper covers the route's own endpoint is the
+        # terminal pad, even when its net metadata is missing.  Mere
+        # proximity is not enough -- a foreign pad grazing the endpoint
+        # must still be audited.
+        return any(other.shape.contains(pt) for pt in terminal_pts)
 
     tree = STRtree([w[0] for w in world])
     auditees: list[tuple[Polygon, str | None, str]] = [(route_copper, net, "route line")]
-    auditees.extend(displaced_copper)
+    auditees.extend((poly, n, label) for poly, n, label, _o in displaced_copper)
     for poly, n, label in auditees:
         for gi in tree.query(poly.buffer(clearance)):
-            other_poly, other_net, other_desc = world[gi]
+            other_poly, other_net, other_desc, other = world[gi]
             if other_poly is poly:
+                continue
+            if _is_terminal_pad(other, poly):
                 continue
             if n is not None and other_net is not None and n == other_net:
                 continue  # same net: no DRC gap required
@@ -2286,7 +2343,8 @@ def _audit_final_copper(
             if d < clearance - 1e-9:
                 raise PnsFailure(
                     f"final DRC audit: {label} comes within {d:.4f} mm of "
-                    f"{other_desc} (needs {clearance} mm clearance)"
+                    f"{other_desc} (needs {clearance} mm clearance)",
+                    last_path=list(out_path),
                 )
 
 
@@ -2426,6 +2484,60 @@ def _walkaround_solids(
             (round((b[0] - a[0]) / _SNAP), round((b[1] - a[1]) / _SNAP)) for a, b in zip(p, p[1:])
         )
 
+    def _hull_for(obs: Obstacle) -> Polygon:
+        """Family hull for ``obs``, keeping the terminal anchors reachable.
+
+        A route terminal may sit exactly on the true clearance envelope
+        of a foreign obstacle (a pad one pitch away, the route's own
+        half-width included).  The hull margin carries CLEARANCE_EPS
+        beyond that envelope, so the hull would swallow the anchor and
+        ``walkaround_line`` would then project the end onto an arbitrary
+        hull side -- returning a polyline that never reaches the
+        requested endpoint.  The pad-replacement pass later bridges that
+        gap with straight copper through the neighbour, which is exactly
+        the direction-dependent ``0.0000 mm`` audit failure (#359).
+        Drop the epsilon only for such a hull: at the true envelope the
+        anchor lies on the hull edge (allowed, endpoint preserved).  An
+        anchor genuinely inside the envelope keeps the inflated hull, so
+        the walkaround cannot place it and fails loudly ("cannot walk
+        around ... obstacle") instead of emitting copper; the final DRC
+        audit remains the backstop.
+
+        Known limitation: when the anchor lies on the exact envelope of
+        a long thin obstacle, ``_family_hull`` keeps its rounded buffer
+        (the octagon guard rejects the area ratio).  Walking the sampled
+        arc chords can then cut a few micrometres inside the envelope,
+        and the final audit rejects the route.  This is loud (never
+        silent copper) and only affects anchors in a non-0/45° direction
+        around such a hull; 0°/45° anchors ride the flat family edges and
+        are routed.  Anchors that fall on the family octagon's slack --
+        on the true envelope but inside the octagon, i.e. a non-0/45°
+        direction -- take the inflated hull and fail likewise (measured
+        at 10°/22.5°/30°; at 10° forward fails while reverse routes,
+        which is pre-existing behaviour, not introduced by this fix).
+        In every case the route either comes back audit-clean or fails
+        loudly; it never emits silent copper.  Fixing these would need an
+        arc/slack-aware hull, which is out of scope for #359.
+        """
+        hull = _family_hull(obs.shape, hull_margin)
+        if hull.is_empty:
+            return hull
+        anchors = (pts[0], pts[-1])
+        if not any(hull.contains(Point(*p)) for p in anchors):
+            return hull
+        exact = _family_hull(obs.shape, clearance + half_w)
+        if exact.is_empty:
+            return hull
+        # ``contains`` is False for a point on the boundary, but the
+        # exact envelope lands the anchor exactly on it and float noise
+        # can put it a few ulps inside; treat that as on the edge (the
+        # case this whole branch is for).
+        if any(
+            exact.contains(Point(*p)) and exact.boundary.distance(Point(*p)) > 1e-9 for p in anchors
+        ):
+            return hull  # anchor genuinely inside the clearance envelope
+        return exact
+
     seen_paths.add(_sig(pts))
     for it in range(max_iter):
         hit = node.nearest(pts, dfence=probe)
@@ -2458,7 +2570,7 @@ def _walkaround_solids(
         # The hull is snapped onto the 0/45/90 family (outer octagon):
         # walking family edges yields family-only segments, so no
         # arbitrary-angle chords remain on the detour.
-        hull = _family_hull(obs.shape, hull_margin)
+        hull = _hull_for(obs)
         if hull.is_empty:
             raise PnsFailure(
                 f"obstacle {obs.kind} has an empty hull",

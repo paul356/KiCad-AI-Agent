@@ -6,6 +6,7 @@ These modules are pure helpers (no FastMCP dependency) so they can be
 imported and tested without the mcp.tool() decoration pattern.
 """
 
+from decimal import Decimal
 import os
 import shutil
 
@@ -16,6 +17,7 @@ from kcaa.utils.pcb_footprint_utils import (
     LAYER_FLIP_MAP,
     _fp_property_is_hidden,
     find_footprint,
+    flip_fp_geometry,
     flip_fp_layers,
     get_fp_at,
     get_fp_layer,
@@ -25,6 +27,7 @@ from kcaa.utils.pcb_footprint_utils import (
     upsert_fp_property,
 )
 from kcaa.utils.pcb_sexp_utils import _serialize, load_pcb, save_pcb
+from kcaa.utils.sexp_utils import normalize_number
 
 FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_board.kicad_pcb")
@@ -136,6 +139,14 @@ class TestGetFpAt:
         assert rot == pytest.approx(90.0)
 
 
+def _at_angle(node: list) -> float:
+    """Return the rotation of *node*'s ``at`` entry (0 when omitted)."""
+    for sub in node:
+        if isinstance(sub, list) and len(sub) >= 3 and str(sub[0]) == "at":
+            return float(sub[3]) if len(sub) > 3 else 0.0
+    raise AssertionError("node has no at entry")
+
+
 class TestSetFpAt:
     def setup_method(self):
         self.data = load_pcb(BOARD_FIXTURE)
@@ -147,6 +158,36 @@ class TestSetFpAt:
         assert x == pytest.approx(55.5)
         assert y == pytest.approx(66.6)
         assert rot == pytest.approx(45.0)
+
+    @pytest.mark.parametrize(
+        ("rotation", "text_angle", "description_angle", "pad_angle"),
+        [
+            (0, 270, 0, 270),
+            (45, 315, 45, 315),
+            (90, 0, 90, 0),
+            (200, 110, 200, 110),
+            (300, 210, 300, 210),
+        ],
+    )
+    def test_rotation_propagates_plus_delta_to_text_and_pads(
+        self, rotation, text_angle, description_angle, pad_angle
+    ):
+        """pcbnew SetOrientationDegrees advances text and pad angles the same way.
+
+        C1 starts at 90° with Reference/Value/Datasheet at 0, Description at
+        90, and pads at 0; rotating to the target angle moves every child by
+        +delta.
+        """
+        fp = find_footprint(self.data, "C1")
+        set_fp_at(fp, 20.0, 30.0, rotation)
+
+        for name in ("Reference", "Value", "Datasheet"):
+            assert _at_angle(_property_node(fp, name)) == text_angle
+        assert _at_angle(_property_node(fp, "Description")) == description_angle
+        pads = [
+            sub for sub in fp if isinstance(sub, list) and len(sub) > 0 and str(sub[0]) == "pad"
+        ]
+        assert [_at_angle(pad) for pad in pads] == [pad_angle, pad_angle]
 
 
 class TestGetFpProperty:
@@ -425,8 +466,212 @@ class TestFlipFpLayers:
         flip_fp_layers(fp)
         assert get_fp_layer(fp) == original
 
+    def test_flips_courtyard_and_adhesive_layer_ids(self):
+        """KiCad 10 layer ids: F.CrtYd and F.Adhes (F.Adhesive is a user name)."""
+        s = sexpdata.Symbol
+
+        def line(layer):
+            return [
+                s("fp_line"),
+                [s("start"), 0, 0],
+                [s("end"), 1, 1],
+                [s("layer"), layer],
+            ]
+
+        fp = [
+            s("footprint"),
+            "Layers",
+            [s("layer"), "F.Cu"],
+            [s("at"), 0, 0],
+            line("F.CrtYd"),
+            line("F.Adhes"),
+            line("F.Adhesive"),
+        ]
+
+        flip_fp_layers(fp)
+
+        layers = []
+        for child in fp:
+            if isinstance(child, list) and str(child[0]) == "fp_line":
+                layers.append(
+                    next(
+                        sub[1] for sub in child if isinstance(sub, list) and str(sub[0]) == "layer"
+                    )
+                )
+        assert layers == ["B.CrtYd", "B.Adhes", "B.Adhesive"]
+
+
+class TestFlipFpGeometry:
+    def test_fp_curve_points_mirrored(self):
+        s = sexpdata.Symbol
+        fp = [
+            s("footprint"),
+            "Curve",
+            [s("layer"), "F.Cu"],
+            [s("at"), 0, 0],
+            [
+                s("fp_curve"),
+                [
+                    s("pts"),
+                    [s("xy"), 0, 1],
+                    [s("xy"), 2, 3],
+                    [s("xy"), 4, 5],
+                    [s("xy"), 6, 7],
+                ],
+                [s("layer"), "F.SilkS"],
+            ],
+        ]
+
+        flip_fp_geometry(fp)
+
+        curve = next(
+            child for child in fp if isinstance(child, list) and str(child[0]) == "fp_curve"
+        )
+        pts = next(sub for sub in curve if isinstance(sub, list) and str(sub[0]) == "pts")
+        points = [
+            [point[1], point[2]]
+            for point in pts
+            if isinstance(point, list) and str(point[0]) == "xy"
+        ]
+        assert points == [[0, -1], [2, -3], [4, -5], [6, -7]]
+
+    def test_fp_text_box_mirrored(self):
+        """Real serialized shape: pts + relative angle + effects, no at node."""
+        s = sexpdata.Symbol
+        fp = [
+            s("footprint"),
+            "TextBox",
+            [s("layer"), "F.Cu"],
+            [s("at"), 20, 30, 90],
+            [
+                s("fp_text_box"),
+                "NOTE",
+                [
+                    s("pts"),
+                    [s("xy"), 28, -19],
+                    [s("xy"), 30.5, -14.669873],
+                    [s("xy"), 27.901924, -13.169873],
+                    [s("xy"), 25.401924, -17.5],
+                ],
+                [s("margins"), 1.0025, 1.0025, 1.0025, 1.0025],
+                [s("angle"), -60],
+                [s("layer"), "F.SilkS"],
+                [s("effects"), [s("font"), [s("size"), 1.27, 1.27]], [s("justify"), s("left")]],
+                [s("border"), s("yes")],
+                [s("stroke"), [s("width"), 0.1], [s("type"), s("default")]],
+                [s("knockout"), s("no")],
+            ],
+        ]
+
+        flip_fp_geometry(fp)
+
+        box = next(
+            child for child in fp if isinstance(child, list) and str(child[0]) == "fp_text_box"
+        )
+        pts = next(sub for sub in box if isinstance(sub, list) and str(sub[0]) == "pts")
+        points = [
+            [point[1], point[2]]
+            for point in pts
+            if isinstance(point, list) and str(point[0]) == "xy"
+        ]
+        assert points == [
+            [28, 19],
+            [30.5, 14.669873],
+            [27.901924, 13.169873],
+            [25.401924, 17.5],
+        ]
+        angle = next(sub for sub in box if isinstance(sub, list) and str(sub[0]) == "angle")
+        assert angle[1] == 240
+        effects = next(sub for sub in box if isinstance(sub, list) and str(sub[0]) == "effects")
+        justify = next(sub for sub in effects if isinstance(sub, list) and str(sub[0]) == "justify")
+        assert [str(word) for word in justify[1:]] == ["left", "mirror"]
+        assert "unlocked" not in sexpdata.dumps(box)
+
+    def test_fp_text_box_rotation_keeps_relative_angle(self):
+        """A rotate leaves the footprint-relative (angle ...) untouched."""
+        s = sexpdata.Symbol
+        fp = [
+            s("footprint"),
+            "TextBox",
+            [s("layer"), "F.Cu"],
+            [s("at"), 20, 30, 90],
+            [
+                s("fp_text_box"),
+                "NOTE",
+                [s("pts"), [s("xy"), 28, -19]],
+                [s("angle"), -60],
+                [s("layer"), "F.SilkS"],
+            ],
+        ]
+
+        set_fp_at(fp, 20, 30, 45)
+
+        box = next(
+            child for child in fp if isinstance(child, list) and str(child[0]) == "fp_text_box"
+        )
+        angle = next(sub for sub in box if isinstance(sub, list) and str(sub[0]) == "angle")
+        assert angle[1] == -60
+        assert not any(isinstance(sub, list) and str(sub[0]) == "at" for sub in box), (
+            "text box must not gain an at node"
+        )
+
+    def test_zone_geometry_untouched_and_layer_flipped(self):
+        """Current documented behaviour, NOT KiCad parity.
+
+        pcbnew mirrors the zone outline about the footprint position
+        (measured: (1 2)(5 2)(5 8)(1 8) -> (39 2)(35 2)(35 8)(39 8) for a
+        footprint at x=20).  kcaa deliberately keeps the geometry untouched
+        and flips only the layer; this test locks in that known limitation.
+        """
+        s = sexpdata.Symbol
+        fp = [
+            s("footprint"),
+            "Zone",
+            [s("layer"), "F.Cu"],
+            [s("at"), 10, 20],
+            [
+                s("zone"),
+                [s("net"), 0],
+                [s("layer"), "F.Cu"],
+                [
+                    s("polygon"),
+                    [s("pts"), [s("xy"), 1, 2], [s("xy"), 5, 2], [s("xy"), 5, 8]],
+                ],
+            ],
+        ]
+
+        flip_fp_geometry(fp)
+        flip_fp_layers(fp)
+
+        zone = next(child for child in fp if isinstance(child, list) and str(child[0]) == "zone")
+        layer = next(sub for sub in zone if isinstance(sub, list) and str(sub[0]) == "layer")
+        assert layer[1] == "B.Cu"
+        polygon = next(sub for sub in zone if isinstance(sub, list) and str(sub[0]) == "polygon")
+        pts = next(sub for sub in polygon if isinstance(sub, list) and str(sub[0]) == "pts")
+        points = [
+            [point[1], point[2]]
+            for point in pts
+            if isinstance(point, list) and str(point[0]) == "xy"
+        ]
+        assert points == [[1, 2], [5, 2], [5, 8]]
+        assert _at_angle(fp) == 180.0
+
 
 class TestLayerFlipMap:
     def test_all_entries_are_symmetric(self):
         for src, dst in LAYER_FLIP_MAP.items():
             assert LAYER_FLIP_MAP.get(dst) == src, f"{src} -> {dst} has no reverse mapping"
+
+
+def test_normalize_number_preserves_large_ints():
+    """Values above 2**53 must not be routed through float and truncated."""
+    value = 2**53 + 1
+    result = normalize_number(value)
+    assert result == value
+    assert isinstance(result, int)
+
+
+def test_normalize_number_rejects_non_contract_types():
+    for value in (True, Decimal("1.0"), "1.0", None):
+        with pytest.raises(TypeError):
+            normalize_number(value)

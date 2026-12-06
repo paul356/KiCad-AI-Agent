@@ -38,6 +38,13 @@ to the board on the same layer as the source pad.  Obstacles include:
 * Existing tracks of *other* nets.
 * Keepout zones on the active layer.
 
+A track *displaced* by the shove stage is foreign to the route's own
+net: it must keep full DRC clearance from every piece of route-net
+copper (pads — including the route's endpoint pads — tracks, and vias),
+so a shove can never land it on the route it is clearing a path for.
+Such a displacement is re-audited before the route is returned; if no
+clean displacement exists the route detours or fails loudly.
+
 Only copper on the requested routing layer blocks a single-layer route;
 copper on other layers is a parallel plane and is ignored.  The board
 bounds check exempts the two endpoint pads' rectangles: a pad whose
@@ -158,9 +165,13 @@ for the human-readable summary.
 | `RouteFailure: Pad <ref>/<pad> has no copper shape on layer '<layer>'` | The pad exists, but no same-named pad has a copper shape on the requested layer. |
 | `RouteFailure: No obstacle-avoiding path from <a> to <b> across layers [...]` | No combination of exit points / via transitions yields a clear path.  Check obstacles and via pairs. |
 | `RouteFailure: Via at (x, y) would extend outside the board` | At least one via pad does not fit inside the Edge.Cuts board outline.  Move the route or shrink the board. |
+| `RouteFailure: Final DRC check failed ... comes within <d> mm of pad <ref>.<pad> (net <net>)` | The final audit found route copper closer than the required clearance.  Pad identities (`ref.number`) make the offender locatable; the route's own terminal pads are exempt by identity (regardless of their net metadata), and only the instance touching the route endpoint. |
 
 The tool returns `{"error": "..."}` on any of the above; the board
-file is **not** modified on failure.
+file is **not** modified on failure.  When the router has the failed
+polyline, the response also carries `failed_path` (a list of
+`{"x": ..., "y": ...}` points) for inspection — it is never written to
+the board or backed up.
 
 A footprint may declare several pads with the same name — edge-connector
 fingers sharing a net, e.g. a micro:bit edge connector exposing several
