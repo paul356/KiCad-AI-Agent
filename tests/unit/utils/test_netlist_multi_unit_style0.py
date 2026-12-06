@@ -2,9 +2,15 @@
 
 Issue #377 scopes a placed symbol's lib pins by KiCad's sub-symbol names
 ``<NAME>_<unit>_<style>``, selecting ``unit ∈ {0, U}`` and
-``style ∈ {0, B}``.  This fixture exercises the two branches the SPLIT3
-fixture cannot: a pin in ``STYLE0_0_0`` (unit 0 *and* style 0, shared by
-every unit and every body style) and a De Morgan body style.
+``style ∈ {0, B}``.  This fixture exercises the three cases the SPLIT3
+fixture cannot:
+
+* ``STYLE0_0_0`` pin 1 — unit 0 *and* style 0, shared by every unit and
+  every body style;
+* ``STYLE0_1_0`` pin 8 — unit 1 only, but style 0: it must appear in both
+  the style-1 and the De Morgan style-2 view of unit 1 and nowhere in
+  unit 2;
+* the De Morgan style-2 body (``STYLE0_1_2``) itself.
 
 Layout (all placements are real, with wires and labels):
 
