@@ -62,10 +62,16 @@ class Obstacle:
     layers: frozenset[str]
     net: str | None
     kind: ObstacleKind
-    ref: str | None = None  # footprint reference for diagnostics
-    name: str | None = None  # pad name for diagnostics (kind == "pad")
+    ref: str | None = None  # footprint reference; with ``name`` it forms the audit identity
     track_centerline: tuple[tuple[float, float], tuple[float, float]] | None = None
     track_width: float | None = None
+    # Pad number.  This is part of the audit identity, not just a
+    # diagnostic: ``_is_terminal_pad`` compares ``(ref, name)`` to decide
+    # whether a pad may be exempted as the route's own terminal pad.
+    # Contract: pad obstacles carry the pad number, or ``""`` when the
+    # pad declares none (matching ``router._get_pad_name`` — never
+    # ``None``); non-pad obstacles keep ``None``.
+    name: str | None = None
 
 
 @dataclass
@@ -137,7 +143,15 @@ def build_world_model(
                 obs = _npth_obstacle(sub, fp_x, fp_y, fp_rot)
                 if obs is not None:
                     model.obstacles.append(obs)
-                obs = _pad_obstacle(sub, fp_x, fp_y, fp_rot, net_filter, ref=fp_ref)
+                obs = _pad_obstacle(
+                    sub,
+                    fp_x,
+                    fp_y,
+                    fp_rot,
+                    net_filter,
+                    ref=fp_ref,
+                    name=_pad_name(sub),
+                )
                 if obs is not None:
                     model.obstacles.append(obs)
         elif tag == "segment":
@@ -254,6 +268,17 @@ def _node_at3(node: list[Any]) -> tuple[float, float, float]:
     except (TypeError, ValueError):
         return 0.0, 0.0, 0.0
     return x, y, rot
+
+
+def _pad_name(pad_node: list[Any]) -> str:
+    """Return a pad's number/name (``"20"``), or ``""`` when absent.
+
+    The empty string is deliberate: ``router._get_pad_name`` already uses
+    ``""`` for a nameless pad, and the audit compares terminal identities
+    as ``(ref, name)`` tuples, so the two extraction paths must agree.
+    (``None`` stays reserved for non-pad obstacles in ``Obstacle.name``.)
+    """
+    return _sym(pad_node[1]) if len(pad_node) >= 2 else ""
 
 
 def _segment_obstacle(seg_node: list[Any], net_filter: str | None) -> Obstacle | None:
@@ -444,6 +469,7 @@ def _pad_obstacle(
     net_filter: str | None,
     *,
     ref: str | None = None,
+    name: str | None = None,
 ) -> Obstacle | None:
     """Build a pad obstacle for SMD / THT pads (not NPTH).
 
@@ -513,14 +539,13 @@ def _pad_obstacle(
     if poly.is_empty or not poly.is_valid:
         return None
 
-    pad_name = _sym(pad_node[1]) if len(pad_node) >= 2 else None
     return Obstacle(
         shape=poly,
         layers=copper_layers,
         net=pad_net,
         kind="pad",
         ref=ref,
-        name=pad_name or None,
+        name=name,
     )
 
 

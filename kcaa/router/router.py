@@ -106,7 +106,26 @@ logger = logging.getLogger(__name__)
 
 
 class RouteFailure(RuntimeError):
-    """Raised when no valid route can be found."""
+    """Raised when no valid route can be found.
+
+    ``last_path`` carries the polyline the engine/router had at the
+    failure point (the failed audit's geometry when the failure is a
+    post-adjustment DRC violation), so a caller can inspect *where* the
+    route died instead of only reading a message.  ``detail`` is an
+    optional free-form diagnostic bag (stage, displaced tracks, ...).
+    Nothing here is written to the board file on failure.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        last_path: Sequence[tuple[float, float]] | None = None,
+        detail: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.last_path = list(last_path) if last_path is not None else None
+        self.detail = detail
 
 
 class ProFileMissing(RuntimeError):
@@ -1180,7 +1199,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     f"{req.ref_b}/{req.pad_b} at {width}mm track width on layer "
                     f"{layer} (leg {li + 1}/{n_legs}): {exc}"
                 )
-                raise RouteFailure(msg) from exc
+                raise RouteFailure(msg, last_path=exc.last_path) from exc
             print(
                 f"  [route] PNS leg {li + 1}/{n_legs} on {layer}: "
                 f"{len(eng.path)} pts  shoved={len(eng.shoved_tracks)}"
@@ -2069,7 +2088,8 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 raise RouteFailure(
                     f"No obstacle-avoiding path from {req.ref_a}/{req.pad_a} to "
                     f"{req.ref_b}/{req.pad_b} at {width}mm track width on layer "
-                    f"{start_layer}: {exc}"
+                    f"{start_layer}: {exc}",
+                    last_path=exc.last_path,
                 ) from exc
             print(
                 f"  [route] PNS: {len(eng.path)} pts"
@@ -2872,12 +2892,15 @@ def _final_path_drc(
             moved_pairs=moved_pairs,
             orig_obstacle_ids=orig_obstacle_ids,
             clearance=clearance,
+            terminal_pads=((req.ref_a, req.pad_a), (req.ref_b, req.pad_b)),
         )
     except PnsFailure as exc:
         _dump_viz("fail-final-drc", pts, pad_viz, buffered, route_bbox)
         raise RouteFailure(
             f"Final DRC check failed for {req.ref_a}/{req.pad_a} -> "
-            f"{req.ref_b}/{req.pad_b} on {layer}: {exc}"
+            f"{req.ref_b}/{req.pad_b} on {layer}: {exc}",
+            last_path=list(pts),
+            detail={"stage": "final-drc", "layer": layer},
         ) from exc
 
 
