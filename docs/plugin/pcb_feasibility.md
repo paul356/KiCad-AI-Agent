@@ -16,9 +16,9 @@ The schematic-editing plugin must be stable and the feasibility spike below must
 
 ## 3. The `skip` Library and PCB Files
 
-The `skip` library (`kicad-skip` on PyPI) is a pure-Python S-expression parser and writer for KiCad file formats. Feasibility has been validated with a round-trip spike (see §3.2).
+The `skip` library (`kicad-skip` on PyPI) is a pure-Python S-expression parser and writer for KiCad file formats. A round-trip spike validated the operations below on the development board file that was current at the time (see §3.2); that spike has not been re-run on a file saved by KiCad 10.
 
-### 3.1 Spike Results (KiCad 10-format `.kicad_pcb`)
+### 3.1 Spike Results (development board file)
 
 The following operations were tested and **confirmed working**:
 
