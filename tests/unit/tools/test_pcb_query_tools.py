@@ -1115,10 +1115,11 @@ class TestGetFootprintText:
         assert item["size_width_mm"] == pytest.approx(1.27)
         assert item["thickness_mm"] == pytest.approx(0.1)
 
-    def test_reads_legacy_fp_text_nodes(self, tools, tmp_path):
+    def test_reads_property_and_fp_text_user_ignores_legacy_reference(self, tools, tmp_path):
         board = _write_text_board(
-            tmp_path / "legacy.kicad_pcb",
+            tmp_path / "mixed_text.kicad_pcb",
             "10 20",
+            '\t\t(property "Reference" "R1")\n'
             '\t\t(fp_text reference "R1"\n'
             "\t\t\t(at 0 -1.2)\n"
             '\t\t\t(layer "F.SilkS")\n'
@@ -1137,8 +1138,6 @@ class TestGetFootprintText:
         )
         result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
         by_field = {item["field"]: item for item in result["items"]}
-        assert set(by_field) == {"Reference", "Value", "NAME"}
+        assert set(by_field) == {"Reference", "NAME"}
         assert by_field["Reference"]["text"] == "R1"
-        assert by_field["Reference"]["visible"] is True
-        assert by_field["Value"]["text"] == "10k"
         assert by_field["NAME"]["text"] == "NAME"

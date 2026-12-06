@@ -307,12 +307,7 @@ def _get_fp_pads_world(fp_node: list[Any]) -> list[dict[str, Any]]:
                 with contextlib.suppress(ValueError, TypeError):
                     rel_x, rel_y = float(psub[1]), float(psub[2])
             elif isinstance(psub, list) and len(psub) >= 2 and _sym(psub[0]) == "net":
-                # KiCad 8.x: (net "name") — 2 elements
-                # KiCad <8:  (net N "name") — 3 elements
-                if len(psub) >= 3 and not isinstance(psub[1], str):
-                    net_name = _sym(psub[2])
-                else:
-                    net_name = _sym(psub[1])
+                net_name = _sym(psub[1]) if isinstance(psub[1], str) else ""
         abs_x = fp_x + rel_x * cos_t + rel_y * sin_t
         abs_y = fp_y - rel_x * sin_t + rel_y * cos_t
         pads.append({"x": abs_x, "y": abs_y, "net": net_name})
@@ -350,10 +345,7 @@ def _get_fp_local_pads(fp_node: list[Any]) -> list[dict[str, Any]]:
                 with contextlib.suppress(ValueError, TypeError):
                     pad_w, pad_h = float(psub[1]), float(psub[2])
             elif isinstance(psub, list) and len(psub) >= 2 and _sym(psub[0]) == "net":
-                if len(psub) >= 3 and not isinstance(psub[1], str):
-                    net_name = _sym(psub[2])
-                else:
-                    net_name = _sym(psub[1])
+                net_name = _sym(psub[1]) if isinstance(psub[1], str) else ""
         pads.append(
             {
                 "lx": lx,

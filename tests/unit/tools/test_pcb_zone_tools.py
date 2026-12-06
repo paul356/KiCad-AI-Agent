@@ -99,24 +99,6 @@ def tmp_pcb(tmp_path):
     return str(dst)
 
 
-@pytest.fixture()
-def tmp_pcb_legacy_net_table(tmp_path):
-    """Fixture rewritten with a numbered net table in the KiCad 9 shape.
-
-    Position and shape match KiCad 9; KiCad 10 still loads the table. It is not
-    a byte-exact KiCad 9 save of this board.
-    """
-    dst = tmp_path / "test_board_with_zones_legacy_net_table.kicad_pcb"
-    shutil.copy2(FIXTURE_PCB, dst)
-    text = dst.read_text(encoding="utf-8")
-    table = '\t(net 0 "")\n\t(net 1 "GND")\n\t(net 2 "VCC")\n'
-    # KiCad 9 put the net table between (setup ...) and the footprints. A missed
-    # anchor fails the test below (net stays None) instead of passing.
-    text = text.replace("\t(footprint ", table + "\t(footprint ", 1)
-    dst.write_text(text, encoding="utf-8")
-    return str(dst)
-
-
 def _find_zone_node(data, zone_uuid):
     """Return the top-level ``(zone ...)`` node with *zone_uuid*."""
     for item in data:
@@ -367,35 +349,6 @@ class TestAddZone:
         assert added["net"] is None
         assert added["net_name"] == "GND"
 
-    def test_add_copper_zone_with_legacy_net_table(self, tmp_pcb_legacy_net_table):
-        """A numbered net table in the KiCad 9 shape supplies the netcode.
-
-        The board format itself is still KiCad 10, so the zone is written in the
-        v10 name-only form even though the netcode was resolved.
-        """
-        result = _run(
-            self.add_zone(
-                pcb_path=tmp_pcb_legacy_net_table,
-                layer="F.Cu",
-                polygon_pts=[
-                    {"x": 70.0, "y": 10.0},
-                    {"x": 90.0, "y": 10.0},
-                    {"x": 90.0, "y": 30.0},
-                    {"x": 70.0, "y": 30.0},
-                ],
-                net_name="GND",
-                ctx=None,
-            )
-        )
-        assert result["added"] is True
-        assert result["net"] == 1
-        assert result["net_name"] == "GND"
-
-        after = _run(self.list_zones(tmp_pcb_legacy_net_table, None))
-        added = next(z for z in after["zones"] if z["uuid"] == result["zone_uuid"])
-        assert added["net"] is None
-        assert added["net_name"] == "GND"
-
     def test_add_zone_creates_backup(self, tmp_pcb):
         _run(
             self.add_zone(
@@ -592,11 +545,11 @@ class TestBareSymbolAtoms:
 
     def test_find_net_and_build_zone_write_plain_string(self):
         """Reproduces #295: a bare net-table name must be written back quoted."""
-        data = [[sexpdata.Symbol("net"), 1, sexpdata.Symbol("GND")]]
+        data = [[sexpdata.Symbol("net"), sexpdata.Symbol("GND")]]
         found = _find_net_by_name(data, "GND")
         assert found is not None
         net_id, name = found
-        assert net_id == 1
+        assert net_id is None
         assert name == "GND"
         assert type(name) is str
 
@@ -626,15 +579,7 @@ class TestBareSymbolAtoms:
         assert "(net GND)" not in dumped
         assert "net_name" not in dumped
 
-    @pytest.mark.parametrize(
-        "net_node",
-        [
-            [sexpdata.Symbol("net"), 1, sexpdata.Symbol("GND")],
-            [sexpdata.Symbol("net"), sexpdata.Symbol("GND")],
-        ],
-        ids=["with-id", "id-less"],
-    )
-    def test_find_net_by_name_pad_fallback_is_plain_str(self, net_node):
+    def test_find_net_by_name_pad_fallback_is_plain_str(self):
         """Reproduces #295: KiCad 10 boards may omit the net table.
 
         The net then lives in the pad and must still come back as a plain str.
@@ -648,7 +593,7 @@ class TestBareSymbolAtoms:
                     "1",
                     sexpdata.Symbol("smd"),
                     sexpdata.Symbol("rect"),
-                    net_node,
+                    [sexpdata.Symbol("net"), sexpdata.Symbol("GND")],
                 ],
             ]
         ]

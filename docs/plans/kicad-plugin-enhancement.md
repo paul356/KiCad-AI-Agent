@@ -144,8 +144,8 @@ The following capabilities were researched but decided not to implement. Researc
 
 #### Approach B: kicad-cli Export
 - Instead of going through KiCad GUI, use a separate process `kicad-cli` to export files → **no cross-process issue, no GUI dependency**.
-- PCB: `kicad-cli pcb export svg --output out.svg board.kicad_pcb` (KiCad 7+).
-- Schematic: `kicad-cli sch export svg --output out.svg sheet.kicad_sch` (KiCad 7+, `--recursive` can export hierarchical sub-sheets).
+- PCB: `kicad-cli pcb export svg --output out.svg board.kicad_pcb` (KiCad 10+).
+- Schematic: `kicad-cli sch export svg --output out.svg sheet.kicad_sch` (KiCad 10+, `--recursive` can export hierarchical sub-sheets).
 
 #### ✅ Feasibility (2026-08-04 research conclusion: most of the pipeline already exists)
 - **PCB pipeline implemented**: `kcaa/tools/export_tools.py`'s `generate_thumbnail_with_cli` already uses `kicad-cli pcb export svg` to generate PCB image and return to LLM (fastmcp `Image`).

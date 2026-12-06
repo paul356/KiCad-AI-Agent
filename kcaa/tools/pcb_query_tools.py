@@ -43,11 +43,10 @@ log = logging.getLogger(__name__)
 
 
 def _collect_top_level_nets(data: list[Any]) -> tuple[dict[int, str], dict[str, int]]:
-    """Return board net lookup tables from top-level ``(net ...)`` entries.
+    """Return board net lookup tables from top-level ``(net "<name>")`` entries.
 
-    Supports both KiCad 8 format ``(net <id> "<name>")`` and KiCad 10 format
-    ``(net "<name>")``. For KiCad 10, net IDs are assigned sequentially starting
-    from 1 (ID 0 is reserved for unconnected).
+    KiCad 10 writes only the net name. Net IDs are assigned sequentially
+    starting from 1 (ID 0 is reserved for unconnected).
     """
     net_id_to_name: dict[int, str] = {}
     net_name_to_id: dict[str, int] = {}
@@ -55,20 +54,8 @@ def _collect_top_level_nets(data: list[Any]) -> tuple[dict[int, str], dict[str, 
     for item in data:
         if not (isinstance(item, list) and len(item) >= 2 and _sym(item[0]) == "net"):
             continue
-        # KiCad 8: (net <id> "<name>")
-        if len(item) >= 3:
-            try:
-                net_id = int(item[1])
-                net_name = _sym(item[2])
-                net_id_to_name[net_id] = net_name
-                if net_name:
-                    net_name_to_id[net_name] = net_id
-                if net_id >= next_id:
-                    next_id = net_id + 1
-                continue
-            except (TypeError, ValueError):
-                pass
-        # KiCad 10: (net "<name>")
+        if not isinstance(item[1], str):
+            continue
         net_name = _sym(item[1])
         if net_name and net_name not in net_name_to_id:
             net_id_to_name[next_id] = net_name
@@ -82,22 +69,14 @@ def _parse_net_ref(
     net_name_to_id: dict[str, int],
     net_id_to_name: dict[int, str],
 ) -> tuple[int | None, str]:
-    """Parse a KiCad net reference in either legacy or name-only form.
+    """Parse a KiCad 10 net reference ``(net "<name>")``.
 
-    Supports:
-    - KiCad 8: ``(net <id> "<name>")``
-    - KiCad 10: ``(net "<name>")``
+    KiCad 10 writes only the net name; the numeric form
+    ``(net <id> "<name>")`` is the KiCad ≤9 dialect and is not supported.
+    The name is resolved through *net_name_to_id*; an unknown name returns
+    ``(None, name)``.
     """
-    if len(net_node) >= 3:
-        try:
-            net_id = int(net_node[1])
-            net_name = _sym(net_node[2])
-            return net_id, net_name
-        except (TypeError, ValueError):
-            pass
-
-    # KiCad 10 format: (net "<name>")
-    if len(net_node) >= 2:
+    if len(net_node) >= 2 and isinstance(net_node[1], str):
         raw = _sym(net_node[1])
         if raw in net_name_to_id:
             return net_name_to_id[raw], raw
@@ -218,16 +197,16 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             lay for lay in layers if lay["type"] in ("signal", "mixed", "power", "jumper")
         ]
 
-        # KiCad 8 has net 0 with empty name, KiCad 10 doesn't
-        has_empty_net = any(name == "" for name in pad_net_names) or net_count == 0
-        adjusted_net_count = max(0, net_count - 1) if has_empty_net else net_count
+        # KiCad 10 has no net 0: the count is the declared net table, or the
+        # distinct pad nets when the board omits the top-level table.
+        effective_net_count = net_count if net_count else len(pad_net_names)
 
         return {
             "thickness_mm": thickness,
             "copper_layer_count": len(copper_layers),
             "all_layers": layers,
             "footprint_count": footprint_count,
-            "net_count": adjusted_net_count if net_count else len(pad_net_names),
+            "net_count": effective_net_count,
             "segment_count": segment_count,
             "via_count": via_count,
             "generator": generator,
@@ -513,7 +492,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         """Read text-field geometry for footprint fields on a PCB.
 
         Covers the Reference/Value/Datasheet/Description properties and any
-        user-defined fields, including legacy ``fp_text`` nodes.  Each item
+        user-defined fields, including ``fp_text user`` nodes.  Each item
         reports both the file-local offset and the corresponding absolute
         board position, so callers can detect silk text that overlaps pads
         and then fix it with ``set_footprint_text``.
@@ -1782,14 +1761,7 @@ def _find_sub_pq(items: list, name: str) -> list | None:
 
 
 def _get_net_name_pq(net_node: list) -> str | None:
-    """Extract net name from a (net ...) reference.
-
-    Handles KiCad 8 ``(net <id> "<name>")`` and KiCad 10 ``(net "<name>")``.
-    """
-    if len(net_node) >= 3:
-        raw = net_node[2]
-    elif len(net_node) >= 2:
-        raw = net_node[1]
-    else:
-        return None
-    return _sym(raw)
+    """Extract the net name from a KiCad 10 ``(net "<name>")`` reference."""
+    if len(net_node) >= 2 and isinstance(net_node[1], str):
+        return _sym(net_node[1])
+    return None

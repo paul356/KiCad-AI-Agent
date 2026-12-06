@@ -808,55 +808,6 @@ class TestSetFootprintText:
         assert after["relative_x"] == pytest.approx(before["relative_x"])
         assert after["relative_y"] == pytest.approx(before["relative_y"])
 
-    def test_writes_legacy_fp_text_nodes(self, tools, query_tools, tmp_path):
-        board = tmp_path / "legacy.kicad_pcb"
-        board.write_text(
-            "(kicad_pcb\n"
-            "\t(version 20260206)\n"
-            '\t(generator "pcbnew")\n'
-            "\t(layers\n"
-            '\t\t(0 "F.Cu" signal)\n'
-            '\t\t(2 "B.Cu" signal)\n'
-            "\t)\n"
-            '\t(footprint "Test:R1"\n'
-            '\t\t(layer "F.Cu")\n'
-            "\t\t(at 10 20)\n"
-            '\t\t(fp_text reference "R1"\n'
-            "\t\t\t(at 0 -1.2)\n"
-            '\t\t\t(layer "F.SilkS")\n'
-            "\t\t\t(effects (font (size 1.27 1.27)))\n"
-            "\t\t)\n"
-            "\t)\n"
-            ")\n",
-            encoding="utf-8",
-        )
-        result = _run(
-            tools["set_footprint_text"](
-                pcb_path=str(board),
-                items=[
-                    {
-                        "reference": "R1",
-                        "field": "Reference",
-                        "size_mm": 0.8,
-                        "thickness_mm": 0.1,
-                        "visible": False,
-                    }
-                ],
-                ctx=None,
-            )
-        )
-        assert result["success"] is True, result
-        text = board.read_text(encoding="utf-8")
-        assert "fp_text reference" in text
-        assert "(size 0.8 0.8)" in text
-        assert "(thickness 0.1)" in text
-        assert "(hide yes)" in text
-        item = _read_text_item(query_tools, str(board), "R1", "Reference")
-        assert item["size_mm"] == pytest.approx(0.8)
-        assert item["size_width_mm"] == pytest.approx(0.8)
-        assert item["thickness_mm"] == pytest.approx(0.1)
-        assert item["visible"] is False
-
     def test_preserves_unknown_tokens(self, tools, board_copy):
         path = Path(board_copy)
         text = path.read_text(encoding="utf-8")

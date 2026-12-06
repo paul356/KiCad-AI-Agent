@@ -153,7 +153,7 @@ For large schematics:
 If netlist extraction fails:
 
 1. **Check file paths**: Ensure the schematic file exists and has the correct extension
-2. **Verify file format**: Make sure the schematic is a valid KiCad 6+ .kicad_sch file
+2. **Verify file format**: Make sure the schematic is a valid KiCad 10.0+ .kicad_sch file
 3. **Check file permissions**: Ensure you have read access to the file
 4. **Look for syntax errors**: Recent edits might have corrupted the schematic file
 5. **Try a simpler schematic**: Start with a small test case to verify functionality

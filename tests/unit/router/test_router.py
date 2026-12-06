@@ -484,9 +484,8 @@ def _make_dense_board(tmp_path: Path, x1_at: tuple[float, float]) -> Path:
 		(0 "F.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "VCC")
-	(net 2 "GND")
+	(net "VCC")
+	(net "GND")
 	(footprint "R"
 		(layer "F.Cu")
 		(at 30.0 30.0 0.0)
@@ -495,13 +494,13 @@ def _make_dense_board(tmp_path: Path, x1_at: tuple[float, float]) -> Path:
 			(at -0.5 0.0)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 		(pad "2" smd rect
 			(at 0.5 0.0)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "C"
@@ -512,7 +511,7 @@ def _make_dense_board(tmp_path: Path, x1_at: tuple[float, float]) -> Path:
 			(at 0.0 -0.5)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "X"
@@ -523,7 +522,7 @@ def _make_dense_board(tmp_path: Path, x1_at: tuple[float, float]) -> Path:
 			(at 0.0 0.0)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 2 "GND")
+			(net "GND")
 		)
 	)
 	(gr_rect
@@ -634,7 +633,7 @@ def _make_pad_exit_stub_board(tmp_path: Path) -> Path:
 			(at 0.0 0.0)
 			(size {2 * h} {2 * h})
 			(layers "F.Cu" "F.Mask")
-			(net 2 "GND")
+			(net "GND")
 		)
 	)
 """
@@ -645,9 +644,8 @@ def _make_pad_exit_stub_board(tmp_path: Path) -> Path:
 		(0 "F.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "VCC")
-	(net 2 "GND")
+	(net "VCC")
+	(net "GND")
 	(footprint "R"
 		(layer "F.Cu")
 		(at {ax} {ay} 0.0)
@@ -656,7 +654,7 @@ def _make_pad_exit_stub_board(tmp_path: Path) -> Path:
 			(at 0.0 0.0)
 			(size 0.8 0.3)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "C"
@@ -667,7 +665,7 @@ def _make_pad_exit_stub_board(tmp_path: Path) -> Path:
 			(at 0.0 0.0)
 			(size 0.8 0.3)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 {foreign}	(gr_rect
@@ -1484,153 +1482,6 @@ def test_same_net_pad_polygons_reads_bare_reference_atom():
     assert type(ref) is str
 
 
-def test_same_net_pad_polygons_reads_legacy_fp_text_reference():
-    """KiCad 6/7 store the reference as ``(fp_text reference "R7" ...)``;
-    the same-net pad identity must resolve so audit messages name the pad."""
-    fp = [
-        sexpdata.Symbol("footprint"),
-        [sexpdata.Symbol("at"), 10.0, 20.0],
-        [
-            sexpdata.Symbol("fp_text"),
-            sexpdata.Symbol("reference"),
-            "R7",
-            [sexpdata.Symbol("at"), 0.0, 0.0],
-        ],
-        [
-            sexpdata.Symbol("pad"),
-            "1",
-            sexpdata.Symbol("smd"),
-            sexpdata.Symbol("rect"),
-            [sexpdata.Symbol("at"), 0.0, 0.0],
-            [sexpdata.Symbol("size"), 1.0, 1.0],
-            [sexpdata.Symbol("layers"), "F.Cu"],
-            [sexpdata.Symbol("net"), "VCC"],
-        ],
-    ]
-    found = _same_net_pad_polygons([fp], "VCC")
-    assert len(found) == 1
-    _poly, _players, ref, pad_name, _center = found[0]
-    assert ref == "R7"
-    assert pad_name == "1"
-
-
-def _endpoint_exemption_board(tmp_path: Path, ref_decl: str) -> Path:
-    """Two VCC pads inside R7.1's footprint (pad 1 is the route endpoint,
-    pad 2 is a same-net transit pad) plus the VCC endpoint C1.1.
-    ``ref_decl`` selects the legacy ``(fp_text reference ...)`` or the
-    modern ``(property "Reference" ...)`` footprint identity."""
-    board = f"""(kicad_pcb
-	(version 20260206)
-	(generator "test")
-	(layers
-		(0 "F.Cu" signal)
-		(31 "B.Cu" signal)
-		(44 "Edge.Cuts" user)
-	)
-	(net 0 "")
-	(net 1 "VCC")
-	(footprint "R"
-		(layer "F.Cu")
-		(at 30.0 30.0 0.0)
-		{ref_decl}
-		(pad "1" smd rect
-			(at 0.0 0.0)
-			(size 0.5 0.5)
-			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
-		)
-		(pad "2" smd rect
-			(at 1.5 0.0)
-			(size 0.5 0.5)
-			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
-		)
-	)
-	(footprint "C"
-		(layer "F.Cu")
-		(at 60.0 30.0 0.0)
-		(property "Reference" "C1")
-		(pad "1" smd rect
-			(at 0.0 0.0)
-			(size 0.5 0.5)
-			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
-		)
-	)
-	(gr_rect
-		(start 20.0 20.0)
-		(end 70.0 60.0)
-		(stroke (width 0.1) (type solid))
-		(fill none)
-		(layer "Edge.Cuts")
-	)
-)
-"""
-    dst = tmp_path / "board.kicad_pcb"
-    dst.write_text(board, encoding="utf-8")
-    return dst
-
-
-def test_legacy_fp_text_endpoint_exemption_matches_modern_property(tmp_path: Path) -> None:
-    """KiCad 6/7 ``(fp_text reference ...)`` boards must classify same-net
-    pads exactly like KiCad 8+ ``(property "Reference" ...)`` boards: the
-    endpoint pad is exempted from the transit-obstacle set, while the
-    non-endpoint same-net pad stays an obstacle and keeps its R7.2
-    identity in audit messages."""
-    from kcaa.router.route_engine import _obstacle_desc
-    from kcaa.router.router import (
-        _endpoint_union_bbox,
-        _layer_engine_obstacles,
-        _same_net_part_of_endpoint,
-    )
-    from kcaa.router.world_model import build_world_model
-
-    forms = {
-        "legacy": '(fp_text reference R7 (at 0.0 1.0) (layer "F.SilkS"))',
-        "modern": '(property "Reference" "R7" (at 0.0 1.0) (layer "F.SilkS"))',
-    }
-    derived: dict[str, tuple] = {}
-    for form, decl in forms.items():
-        form_dir = tmp_path / form
-        form_dir.mkdir()
-        board = _endpoint_exemption_board(form_dir, decl)
-        data = load_pcb(str(board))
-
-        pads = _same_net_pad_polygons(data, "VCC")
-        by_id = {(ref, name): poly for poly, _pl, ref, name, _c in pads}
-        assert ("R7", "1") in by_id and ("R7", "2") in by_id
-
-        end_a = _endpoint_union_bbox(pads, "R7", "1", (30.0, 30.0))
-        assert end_a is not None
-        assert _same_net_part_of_endpoint("R7", "1", by_id[("R7", "1")], "R7", "1", end_a)
-        assert not _same_net_part_of_endpoint("R7", "2", by_id[("R7", "2")], "R7", "1", end_a)
-
-        req = RouteRequest(
-            pcb_path=str(board),
-            ref_a="R7",
-            pad_a="1",
-            ref_b="C1",
-            pad_b="1",
-            net="VCC",
-        )
-        model = build_world_model(str(board), net_filter="VCC", data=data)
-        obstacles = _layer_engine_obstacles(
-            model, data, req, "F.Cu", "F.Cu", "F.Cu", (30.0, 30.0), (60.0, 30.0)
-        )
-        same_net = [o for o in obstacles if o.kind == "pad" and o.net == "VCC"]
-        centers = {(round(o.shape.centroid.x, 3), round(o.shape.centroid.y, 3)) for o in same_net}
-        labels = {_obstacle_desc(o) for o in same_net}
-        derived[form] = (end_a, centers, labels)
-
-    # The two board formats must derive identical exemption geometry.
-    assert derived["legacy"] == derived["modern"]
-    _end_a, centers, labels = derived["legacy"]
-    # Endpoint pads R7.1 (30,30) and C1.1 (60,30) are exempted; the
-    # non-endpoint same-net R7.2 pad remains a transit obstacle.
-    assert centers == {(31.5, 30.0)}, centers
-    assert labels == {"pad R7.2 (net VCC)"}, labels
-
-
 # ---------------------------------------------------------------------------
 # ref_b pad coord branch
 # ---------------------------------------------------------------------------
@@ -1703,14 +1554,14 @@ def test_duplicate_pad_name_resolves_to_layer_matching_pad(tmp_path: Path) -> No
         "\t\t\t(at 0.0 0.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         '\t\t(pad "T" thru_hole custom\n'
         "\t\t\t(at 2.0 0.0)\n"
         "\t\t\t(size 1.6 1.6)\n"
         "\t\t\t(drill 1.0)\n"
         '\t\t\t(layers "*.Cu" "*.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -1768,14 +1619,14 @@ def test_same_named_multi_pad_retries_blocked_first_candidate(tmp_path: Path) ->
         "\t\t\t(at 2.0 1.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         # Second declared pad: clear, trivially routable.
         '\t\t(pad "T" smd rect\n'
         "\t\t\t(at 5.0 1.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
         # Keepout covering the first 'T' pad (world 62,45) only.
@@ -1851,14 +1702,14 @@ def test_multi_candidate_retry_uses_single_parse_and_shared_tree(tmp_path: Path)
         "\t\t\t(at 2.0 1.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         # Second declared pad: clear, trivially routable.
         '\t\t(pad "T" smd rect\n'
         "\t\t\t(at 5.0 1.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
         # Keepout covering the first 'T' pad (world 62,45) only.
@@ -1947,13 +1798,13 @@ def test_all_multi_pad_candidates_blocked_fail_with_aggregate(tmp_path: Path) ->
         "\t\t\t(at 2.0 1.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         '\t\t(pad "T" smd rect\n'
         "\t\t\t(at 5.0 1.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
         "\t(zone\n"
@@ -2010,14 +1861,14 @@ def test_candidate_without_size_node_rejected_not_misresolved(tmp_path: Path) ->
         "\t\t\t(at 2.0 1.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         # Second candidate: custom pad WITHOUT (size ...).  Fails the
         # retry honestly instead of borrowing the first pad's size.
         '\t\t(pad "T" smd custom\n'
         "\t\t\t(at 5.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
         # Keepout covering the FIRST pad (world 62,45) only, so the
@@ -2090,13 +1941,13 @@ def test_multi_layer_via_not_on_same_net_pad(tmp_path: Path) -> None:
         "\t\t\t(at 0.0 0.0)\n"
         "\t\t\t(size 2.0 2.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         '\t\t(pad "2" smd rect\n'
         "\t\t\t(at 5.0 0.0)\n"
         "\t\t\t(size 2.0 2.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
         # X1: duplicate T pads — THT variant on B.Cu (endpoint).
@@ -2112,7 +1963,7 @@ def test_multi_layer_via_not_on_same_net_pad(tmp_path: Path) -> None:
         "\t\t\t(size 1.6 1.6)\n"
         "\t\t\t(drill 1.0)\n"
         '\t\t\t(layers "*.Cu" "*.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -2170,7 +2021,7 @@ def test_multi_layer_route_avoids_same_net_tht_hole(tmp_path: Path) -> None:
         "\t\t\t(size 4.0 4.0)\n"
         "\t\t\t(drill 3.0)\n"
         '\t\t\t(layers "*.Cu" "*.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -2240,7 +2091,7 @@ def _board_with_bay_connector(tmp_path: Path) -> Path:
         "\t\t\t(at 2.0 2.0)\n"
         "\t\t\t(size 1.0 1.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -2510,7 +2361,7 @@ def test_plated_thru_hole_pad_still_pad_obstacle(tmp_path: Path) -> None:
             "\t\t(size 2.0 2.0)\n"
             "\t\t(drill 1.0)\n"
             '\t\t(layers "*.Cu" "*.Mask")\n'
-            '\t\t(net 1 "VCC")\n'
+            '\t\t(net "VCC")\n'
             "\t)\n"
         ),
         tmp_path,
@@ -2731,8 +2582,7 @@ def _make_clear_board(tmp_path: Path) -> str:
 		(0 "F.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "VCC")
+	(net "VCC")
 	(footprint "R"
 		(layer "F.Cu")
 		(at 30.0 30.0 0.0)
@@ -2741,7 +2591,7 @@ def _make_clear_board(tmp_path: Path) -> str:
 			(at -0.5 0.0)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "C"
@@ -2752,7 +2602,7 @@ def _make_clear_board(tmp_path: Path) -> str:
 			(at 0.0 -0.5)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(gr_rect
@@ -2829,8 +2679,7 @@ def test_engine_detour_linearizes_skeleton(tmp_path: Path) -> None:
 		(0 "F.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "VCC")
+	(net "VCC")
 	(footprint "R"
 		(layer "F.Cu")
 		(at 30.0 30.0 0.0)
@@ -2839,7 +2688,7 @@ def test_engine_detour_linearizes_skeleton(tmp_path: Path) -> None:
 			(at -0.5 0.0)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "C"
@@ -2850,7 +2699,7 @@ def test_engine_detour_linearizes_skeleton(tmp_path: Path) -> None:
 			(at 0.0 -0.5)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "BLOCK"
@@ -2861,7 +2710,7 @@ def test_engine_detour_linearizes_skeleton(tmp_path: Path) -> None:
 			(at 0.0 0.0)
 			(size 4.0 4.0)
 			(layers "F.Cu" "F.Mask")
-			(net 2 "OTHER")
+			(net "OTHER")
 		)
 	)
 	(gr_rect
@@ -2999,7 +2848,7 @@ def _x1_tht_on_b_cu() -> str:
         "\t\t\t(size 1.6 1.6)\n"
         "\t\t\t(drill 1.0)\n"
         '\t\t\t(layers "*.Cu" "*.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -3128,13 +2977,13 @@ def test_pns_multi_layer_via_not_on_same_net_pad(tmp_path: Path) -> None:
         "\t\t\t(at 0.0 0.0)\n"
         "\t\t\t(size 2.0 2.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         '\t\t(pad "2" smd rect\n'
         "\t\t\t(at 5.0 0.0)\n"
         "\t\t\t(size 2.0 2.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -3317,9 +3166,8 @@ def _make_two_layer_board(tmp_path: Path, extra: str = "") -> Path:
 		(31 "B.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "VCC")
-	(net 2 "GND")
+	(net "VCC")
+	(net "GND")
 	(footprint "R"
 		(layer "F.Cu")
 		(at 30.0 30.0 0.0)
@@ -3328,7 +3176,7 @@ def _make_two_layer_board(tmp_path: Path, extra: str = "") -> Path:
 			(at -0.5 0.0)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "C"
@@ -3339,7 +3187,7 @@ def _make_two_layer_board(tmp_path: Path, extra: str = "") -> Path:
 			(at 0.0 -0.5)
 			(size 0.5 0.5)
 			(layers "B.Cu" "B.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(gr_rect
@@ -3483,7 +3331,7 @@ def test_waypoints_via_shifts_off_blocked_site(tmp_path: Path) -> None:
         "\t\t\t(at 0.0 0.0)\n"
         "\t\t\t(size 0.3 0.3)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 1 "VCC")\n'
+        '\t\t\t(net "VCC")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -3515,7 +3363,7 @@ def test_waypoints_failure_renders_png_evidence(tmp_path: Path) -> None:
         "\t\t\t(at 0.0 0.0)\n"
         "\t\t\t(size 4.0 4.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 2 "GND")\n'
+        '\t\t\t(net "GND")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -3670,7 +3518,7 @@ def test_waypoints_tol_circle_blocked_falls_back_exact(tmp_path: Path) -> None:
     behavior, the waypoint is just passed through / continued)."""
     pcb_path = Path(_make_clear_board(tmp_path))
     text = pcb_path.read_text()
-    text = text.replace('\t(net 1 "VCC")\n', '\t(net 1 "VCC")\n\t(net 2 "GND")\n')
+    text = text.replace('\t(net "VCC")\n', '\t(net "VCC")\n\t(net "GND")\n')
     text = (
         text.rstrip()[:-1] + '\n\t(footprint "user_add:blocker"\n'
         '\t\t(layer "F.Cu")\n'
@@ -3680,7 +3528,7 @@ def test_waypoints_tol_circle_blocked_falls_back_exact(tmp_path: Path) -> None:
         "\t\t\t(at 0.0 0.0)\n"
         "\t\t\t(size 6.0 6.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 2 "GND")\n'
+        '\t\t\t(net "GND")\n'
         "\t\t)\n"
         "\t)\n"
         ")\n"
@@ -3752,7 +3600,7 @@ def _make_ring_board(
             '\t\t(pad "1" smd rect\n\t\t\t(at 0.0 0.0)\n'
             "\t\t\t(size 2.0 2.0)\n"
             '\t\t\t(layers "F.Cu" "F.Mask")\n'
-            '\t\t\t(net 2 "GND")\n\t\t)\n\t)\n'
+            '\t\t\t(net "GND")\n\t\t)\n\t)\n'
         )
     sn = ""
     if same_net_pad is not None:
@@ -3764,7 +3612,7 @@ def _make_ring_board(
             '\t\t(pad "1" smd rect\n\t\t\t(at 0.0 0.0)\n'
             "\t\t\t(size 2.0 2.0)\n"
             '\t\t\t(layers "F.Cu" "F.Mask")\n'
-            '\t\t\t(net 1 "VCC")\n\t\t)\n\t)\n'
+            '\t\t\t(net "VCC")\n\t\t)\n\t)\n'
         )
     pcb = f"""(kicad_pcb
 \t(version 20260206)
@@ -3773,9 +3621,8 @@ def _make_ring_board(
 \t\t(0 "F.Cu" signal)
 \t\t(44 "Edge.Cuts" user)
 \t)
-\t(net 0 "")
-\t(net 1 "VCC")
-\t(net 2 "GND")
+\t(net "VCC")
+\t(net "GND")
 \t(footprint "R"
 \t\t(layer "F.Cu")
 \t\t(at 20.5 35.0 0.0)
@@ -3784,7 +3631,7 @@ def _make_ring_board(
 \t\t\t(at -0.5 0.0)
 \t\t\t(size 0.5 0.5)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 1 "VCC")
+\t\t\t(net "VCC")
 \t\t)
 \t)
 \t(footprint "C"
@@ -3795,7 +3642,7 @@ def _make_ring_board(
 \t\t\t(at 0.0 -0.5)
 \t\t\t(size 0.5 0.5)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 1 "VCC")
+\t\t\t(net "VCC")
 \t\t)
 \t)
 \t(gr_rect
@@ -4156,7 +4003,7 @@ def test_pns_parallel_lane_preferred_over_snake_detour(tmp_path: Path) -> None:
 
     pcb_path = Path(_make_clear_board(tmp_path))
     text = pcb_path.read_text()
-    text = text.replace('\t(net 1 "VCC")\n', '\t(net 1 "VCC")\n\t(net 2 "GND")\n')
+    text = text.replace('\t(net "VCC")\n', '\t(net "VCC")\n\t(net "GND")\n')
     # Move C1 to (30, 60) and R1's pad to the footprint origin so the
     # net runs straight up the x=30 column.
     text = text.replace("(at 60.0 40.0 0.0)", "(at 30.0 60.0 0.0)")
@@ -4173,7 +4020,7 @@ def test_pns_parallel_lane_preferred_over_snake_detour(tmp_path: Path) -> None:
         "\t\t\t(at 0.0 0.0)\n"
         "\t\t\t(size 0.8 0.8)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 2 "GND")\n'
+        '\t\t\t(net "GND")\n'
         "\t\t)\n"
         "\t)\n"
         for i, y in enumerate((40.0, 45.0, 50.0), start=1)
@@ -4247,12 +4094,12 @@ def _make_clear_board_with_track(tmp_path: Path) -> str:
     the shove write path."""
     pcb_path = Path(_make_clear_board(tmp_path))
     text = pcb_path.read_text()
-    text = text.replace('\t(net 1 "VCC")\n', '\t(net 1 "VCC")\n\t(net 2 "GND")\n')
+    text = text.replace('\t(net "VCC")\n', '\t(net "VCC")\n\t(net "GND")\n')
     text = (
         text.rstrip()[:-1]
         + (
             "\n\t(segment (start 40.0 25.0) (end 55.0 40.0) "
-            '(width 0.25) (layer "F.Cu") (net 2 "GND"))\n'
+            '(width 0.25) (layer "F.Cu") (net "GND"))\n'
         )
         + ")\n"
     )
@@ -4272,12 +4119,12 @@ def _make_clear_board_with_parallel_track(tmp_path: Path) -> str:
     pcb_path = Path(_make_clear_board(tmp_path))
     text = pcb_path.read_text()
     text = text.replace("(at 60.0 40.0 0.0)", "(at 60.0 30.5 0.0)")
-    text = text.replace('\t(net 1 "VCC")\n', '\t(net 1 "VCC")\n\t(net 2 "GND")\n')
+    text = text.replace('\t(net "VCC")\n', '\t(net "VCC")\n\t(net "GND")\n')
     text = (
         text.rstrip()[:-1]
         + (
             "\n\t(segment (start 35.0 30.2) (end 55.0 30.2) "
-            '(width 0.25) (layer "F.Cu") (net 2 "GND"))\n'
+            '(width 0.25) (layer "F.Cu") (net "GND"))\n'
         )
         + ")\n"
     )
@@ -4471,7 +4318,7 @@ def _make_blocked_single_layer_board(tmp_path: Path) -> str:
     search fails (grid_a_star refuses a blocked start)."""
     pcb_path = Path(_make_clear_board(tmp_path))
     text = pcb_path.read_text()
-    text = text.replace('\t(net 1 "VCC")\n', '\t(net 1 "VCC")\n\t(net 2 "GND")\n')
+    text = text.replace('\t(net "VCC")\n', '\t(net "VCC")\n\t(net "GND")\n')
     wall = (
         '\t(footprint "W"\n'
         '\t\t(layer "F.Cu")\n'
@@ -4481,7 +4328,7 @@ def _make_blocked_single_layer_board(tmp_path: Path) -> str:
         "\t\t\t(at -0.5 0.0)\n"
         "\t\t\t(size 6.0 6.0)\n"
         '\t\t\t(layers "F.Cu" "F.Mask")\n'
-        '\t\t\t(net 2 "GND")\n'
+        '\t\t\t(net "GND")\n'
         "\t\t)\n"
         "\t)\n"
     )
@@ -4657,8 +4504,7 @@ _ROTATED_PAD_BOARD = """(kicad_pcb
 		(0 "F.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "VCC")
+	(net "VCC")
 	(footprint "R"
 		(layer "F.Cu")
 		(at 30.0 30.0 45.0)
@@ -4667,7 +4513,7 @@ _ROTATED_PAD_BOARD = """(kicad_pcb
 			(at 0.0 0.0 45.0)
 			(size 2.0 6.0)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "C"
@@ -4678,7 +4524,7 @@ _ROTATED_PAD_BOARD = """(kicad_pcb
 			(at 0.0 0.0)
 			(size 2.0 2.0)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(gr_rect
@@ -4858,19 +4704,19 @@ def _make_qfn_pitch_board(tmp_path: Path) -> Path:
     """
     pads = []
     # Right-side QFN pads: 0.825 x 0.2, pitch 0.4; pad 20 is the target.
-    for name, dy, net, nid in [
-        ("18", 0.8, "Net-(U1-X32MI)", 2),
-        ("19", 0.4, "Net-(U1-X32MI)", 2),
-        ("20", 0.0, "Net-(U1-VINTA)", 1),
-        ("21", -0.4, "Net-(U1-X32MI)", 2),
-        ("22", -0.8, "Net-(U1-X32MI)", 2),
+    for name, dy, net in [
+        ("18", 0.8, "Net-(U1-X32MI)"),
+        ("19", 0.4, "Net-(U1-X32MI)"),
+        ("20", 0.0, "Net-(U1-VINTA)"),
+        ("21", -0.4, "Net-(U1-X32MI)"),
+        ("22", -0.8, "Net-(U1-X32MI)"),
     ]:
         pads.append(
             f"""\t(pad "{name}" smd rect
 \t\t(at 0.4625 {dy})
 \t\t(size 0.825 0.2)
 \t\t(layers "F.Cu" "F.Mask")
-\t\t(net {nid} "{net}")
+\t\t(net "{net}")
 \t)"""
         )
     pcb = (
@@ -4882,10 +4728,9 @@ def _make_qfn_pitch_board(tmp_path: Path) -> Path:
 \t\t(31 "B.Cu" signal)
 \t\t(44 "Edge.Cuts" user)
 \t)
-\t(net 0 "")
-\t(net 1 "Net-(U1-VINTA)")
-\t(net 2 "Net-(U1-X32MI)")
-\t(net 3 "/GND")
+\t(net "Net-(U1-VINTA)")
+\t(net "Net-(U1-X32MI)")
+\t(net "/GND")
 \t(footprint "QFN"
 \t\t(layer "F.Cu")
 \t\t(at 42.5 18.2 0)
@@ -4902,13 +4747,13 @@ def _make_qfn_pitch_board(tmp_path: Path) -> Path:
 \t\t\t(at 0 0)
 \t\t\t(size 0.56 0.62)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 1 "Net-(U1-VINTA)")
+\t\t\t(net "Net-(U1-VINTA)")
 \t\t)
 \t\t(pad "2" smd rect
 \t\t\t(at 0 -0.96)
 \t\t\t(size 0.56 0.62)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 3 "/GND")
+\t\t\t(net "/GND")
 \t\t)
 \t)
 \t(gr_rect
@@ -5063,9 +4908,8 @@ def _make_same_net_track_board(tmp_path: Path) -> Path:
 		(31 "B.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "/N")
-	(net 2 "/F")
+	(net "/N")
+	(net "/F")
 	(footprint "R"
 		(layer "F.Cu")
 		(at 1.0 2.0 0.0)
@@ -5074,7 +4918,7 @@ def _make_same_net_track_board(tmp_path: Path) -> Path:
 			(at 0.0 0.0)
 			(size 0.54 0.64)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "/N")
+			(net "/N")
 		)
 	)
 	(footprint "R"
@@ -5085,11 +4929,11 @@ def _make_same_net_track_board(tmp_path: Path) -> Path:
 			(at 0.0 0.0)
 			(size 0.54 0.64)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "/N")
+			(net "/N")
 		)
 	)
-	(segment (start 3.0 2.6) (end 9.0 2.6) (width 0.2) (layer "F.Cu") (net 1 "/N"))
-	(segment (start 4.0 2.15) (end 8.0 2.15) (width 0.2) (layer "F.Cu") (net 2 "/F"))
+	(segment (start 3.0 2.6) (end 9.0 2.6) (width 0.2) (layer "F.Cu") (net "/N"))
+	(segment (start 4.0 2.15) (end 8.0 2.15) (width 0.2) (layer "F.Cu") (net "/F"))
 	(gr_rect
 		(start 0.0 0.0)
 		(end 12.0 4.0)
@@ -5165,9 +5009,8 @@ def test_pns_displaced_foreign_track_is_audited_against_endpoint_pad(
 		(31 "B.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "/N")
-	(net 2 "/F")
+	(net "/N")
+	(net "/F")
 	(footprint "R"
 		(layer "F.Cu")
 		(at 1.0 2.0 0.0)
@@ -5176,7 +5019,7 @@ def test_pns_displaced_foreign_track_is_audited_against_endpoint_pad(
 			(at 0.0 0.0)
 			(size 0.54 0.64)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "/N")
+			(net "/N")
 		)
 	)
 	(footprint "R"
@@ -5187,10 +5030,10 @@ def test_pns_displaced_foreign_track_is_audited_against_endpoint_pad(
 			(at 0.0 0.0)
 			(size 2.0 2.0)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "/N")
+			(net "/N")
 		)
 	)
-	(segment (start 3.0 3.5) (end 4.0 3.5) (width 0.2) (layer "F.Cu") (net 2 "/F"))
+	(segment (start 3.0 3.5) (end 4.0 3.5) (width 0.2) (layer "F.Cu") (net "/F"))
 	(gr_rect
 		(start 0.0 0.0)
 		(end 12.0 4.0)

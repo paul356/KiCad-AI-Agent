@@ -1903,8 +1903,8 @@ def _resolve_board_net(data: list[Any], name: str | None) -> tuple[int | None, s
     numberless form the board already uses.  A fresh name always appends its
     own numbered declaration.
 
-    The id is only ever the numeric first element of a KiCad 8
-    ``(net <id> "<name>")`` node.  A digital-string FIRST element in a
+    The id is only ever the numeric first element of a numbered net
+    declaration.  A digital-string FIRST element in a
     two-element numberless node is the *name*, not an id: ``(net "3")``
     declares a net *named* ``"3"`` on KiCad 10, so treating it as id 3 would
     make the pad reference write ``(net 3 "3")`` — numbered form — against a

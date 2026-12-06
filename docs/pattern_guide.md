@@ -170,7 +170,7 @@ If your circuits aren't being recognized:
 If the pattern recognition process fails entirely:
 
 1. **Check file paths**: Ensure the schematic file exists and has the correct extension
-2. **Verify schematic format**: Make sure it's a valid KiCad 6+ .kicad_sch file
+2. **Verify schematic format**: Make sure it's a valid KiCad 10.0+ .kicad_sch file
 3. **Check file permissions**: Ensure you have read access to the file
 4. **Try a simpler schematic**: Start with a small test case to verify functionality
 

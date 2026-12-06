@@ -2188,7 +2188,6 @@ class TestBareSymbolAtoms:
             "(kicad_pcb"
             " (footprint R1"
             '  (layer "F.Cu")'
-            '  (fp_text reference "R1" (at 0 1.5) (layer "F.SilkS"))'
             '  (property Reference "R1" (at 0 1.5) (layer "F.SilkS"))'
             " )"
             ")"
@@ -2198,7 +2197,7 @@ class TestBareSymbolAtoms:
         out = normalize_footprint_for_library(fp, 20260206, "MyLib")
 
         props = [c for c in out if isinstance(c, list) and c and str(c[0]) == "property"]
-        assert props == [], "duplicate instance property must be dropped"
+        assert props == [], "the Reference property must become fp_text"
         ref_texts = [
             c
             for c in out
@@ -2207,7 +2206,7 @@ class TestBareSymbolAtoms:
             and str(c[0]) == "fp_text"
             and str(c[1]) == "reference"
         ]
-        assert len(ref_texts) == 1, "the existing fp_text must be kept, not duplicated"
+        assert len(ref_texts) == 1, "the converted fp_text must not be duplicated"
         lib, name = split_footprint_header(out)
         assert (lib, name) == (None, "R1")
         assert type(name) is str

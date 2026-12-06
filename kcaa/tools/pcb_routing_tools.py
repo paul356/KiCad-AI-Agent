@@ -750,18 +750,10 @@ def _find_sub(items: list, name: str) -> list | None:
 
 
 def _get_net_name(net_node: list) -> str | None:
-    """Extract the net name from a (net ...) reference.
-
-    Handles both KiCad 8 ``(net <id> "<name>")`` and
-    KiCad 10 ``(net "<name>")`` formats.
-    """
-    if len(net_node) >= 3:
-        raw = net_node[2]
-    elif len(net_node) >= 2:
-        raw = net_node[1]
-    else:
-        return None
-    return _sym(raw)
+    """Extract the net name from a KiCad 10 ``(net "<name>")`` reference."""
+    if len(net_node) >= 2 and isinstance(net_node[1], str):
+        return _sym(net_node[1])
+    return None
 
 
 def _segment_fields(node: list) -> dict | None:
@@ -770,8 +762,7 @@ def _segment_fields(node: list) -> dict | None:
     Returns ``None`` for anything that is not a segment node, and for a
     segment whose numeric fields cannot be parsed (malformed coordinates
     in a hand-edited board).  Field order is not assumed (the node is
-    scanned); ``net`` is the net *name*, tolerating both KiCad 8
-    ``(net <id> "<name>")`` and KiCad 10 ``(net "<name>")``.
+    scanned); ``net`` is the name from the ``(net "<name>")`` node.
     """
     if not isinstance(node, list) or len(node) < 2 or node[0] != sexpdata.Symbol("segment"):
         return None

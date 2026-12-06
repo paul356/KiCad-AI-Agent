@@ -214,37 +214,29 @@ def _get_layer_str(node: list[Any]) -> str | None:
 def _footprint_ref(node: list[Any]) -> str | None:
     """Return a footprint's reference designator, or ``None``.
 
-    Accepts the ``(property "Reference" "R5" ...)`` form used by KiCad 8+
-    and the legacy ``(fp_text reference "R5" ...)`` form.
+    Reads the ``(property "Reference" "R5" ...)`` node KiCad 10 writes.
     """
     for sub in node:
-        if not _is_list(sub):
-            continue
-        tag = _sym(sub[0])
-        if tag == "property" and len(sub) >= 3 and _sym(sub[1]) == "Reference":
-            return _sym(sub[2])
-        if tag == "fp_text" and len(sub) >= 3 and _sym(sub[1]) == "reference":
+        if (
+            _is_list(sub)
+            and _sym(sub[0]) == "property"
+            and len(sub) >= 3
+            and _sym(sub[1]) == "Reference"
+        ):
             return _sym(sub[2])
     return None
 
 
 def _get_net(node: list[Any]) -> str | None:
-    """Return the net name from a ``(net ...)`` subnode.
+    """Return the net name from a ``(net "<name>")`` subnode.
 
-    Supports both legacy ``(net "VCC")`` and KiCad 9+ ``(net 1 "VCC")``
-    (id + name) formats.
+    KiCad 10 writes only the net name; the numeric form
+    ``(net <id> "<name>")`` is the KiCad ≤9 dialect and is not supported.
     """
     sub = _get_sub(node, "net")
-    if sub is None or len(sub) < 2:
+    if sub is None or len(sub) < 2 or not isinstance(sub[1], str):
         return None
-    # KiCad 9+: (net <id> "<name>") — name is the last string.
-    for v in reversed(sub[1:]):
-        if isinstance(v, str):
-            return _sym(v)
-        s = _sym(v)
-        if s and not s.lstrip("-").isdigit():
-            return s
-    return None
+    return _sym(sub[1])
 
 
 def _node_xy(node: list[Any], tag: str) -> tuple[float, float] | None:
@@ -351,7 +343,7 @@ def _oriented_rect(x1: float, y1: float, x2: float, y2: float, width: float) -> 
 def _arc_obstacle(arc_node: list[Any], net_filter: str | None) -> Obstacle | None:
     """Build a track obstacle from an ``arc`` node (3-point form).
 
-    KiCad 9+ ``(arc (start X Y) (mid X Y) (end X Y) (width W) (layer L)
+    KiCad 10 ``(arc (start X Y) (mid X Y) (end X Y) (width W) (layer L)
     (net N))`` — the arc is sampled to a polyline (via the PNS ArcSeg
     3-point reconstruction) and buffered by half the width, mirroring
     ``_segment_obstacle`` semantics.

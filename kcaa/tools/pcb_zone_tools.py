@@ -132,19 +132,21 @@ def _get_layer_names(data: list[Any]) -> set[str]:
 
 
 def _find_net_by_name(data: list[Any], net_name: str) -> tuple[int | None, str] | None:
-    """Return ``(net_id, canonical_name)`` for *net_name*, or None if absent."""
-    for item in data:
-        if isinstance(item, list) and len(item) >= 3 and _sym(item[0]) == "net":
-            try:
-                net_id = int(item[1])
-            except (TypeError, ValueError):
-                continue
-            name = _sym(item[2])
-            if name == net_name:
-                return net_id, name
+    """Return ``(None, name)`` for the net named *net_name*, or None if absent.
 
-    # KiCad 9/10 boards may omit the top-level net table and use name-only net
-    # references directly in pads: (net "GND").
+    A net is named by a top-level ``(net "<name>")`` declaration or referenced
+    by name directly on pads as ``(net "<name>")``.
+    """
+    for item in data:
+        if (
+            isinstance(item, list)
+            and len(item) == 2
+            and _sym(item[0]) == "net"
+            and isinstance(item[1], str)
+        ):
+            name = _sym(item[1])
+            if name == net_name:
+                return None, name
     for item in data:
         if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
             continue
@@ -154,10 +156,9 @@ def _find_net_by_name(data: list[Any], net_name: str) -> tuple[int | None, str] 
             for psub in sub:
                 if not (isinstance(psub, list) and len(psub) >= 2 and _sym(psub[0]) == "net"):
                     continue
-                if len(psub) >= 3:
-                    raw_name = _sym(psub[2])
-                else:
-                    raw_name = _sym(psub[1])
+                if not isinstance(psub[1], str):
+                    continue
+                raw_name = _sym(psub[1])
                 if raw_name == net_name:
                     return None, raw_name
     return None
