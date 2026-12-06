@@ -22,7 +22,11 @@ tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip
   20 mm, that footprint keeps a per-reference error while the rest of the
   batch is still applied.
 - Flip a footprint between F.Cu and B.Cu: **flip_footprint(pcb_path,
-  reference)**.  All child layer items are updated automatically.
+  reference)**.  All child layer items are updated automatically, and the
+  geometry is mirrored by KiCad's flip rules (pad local coordinates/angles,
+  graphics, text position and mirror flag, footprint rotation), so the
+  component's board position is unchanged — only the pad-relative geometry
+  reflects across the footprint origin.
 - Update a footprint property (Reference, Value, Datasheet, or custom field)
   on one or more footprints: **set_footprint_property(pcb_path, items)**.
   Each ``items`` entry is ``{"reference", "property_name", "value"}``, so
