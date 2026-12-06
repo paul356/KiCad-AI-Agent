@@ -79,6 +79,15 @@ def golden() -> dict[str, set[tuple[str, str]]]:
 
 GOLDENS = sorted(FIXTURE_DIR.glob("multi_unit_*.netlist"))
 
+# Path-shaped fragments only: a bare "~" is KiCad's legal unnamed-pin
+# marker (``(name "~")`` / ``(pinfunction "~_1")``), not a home directory.
+LOCAL_PATH_FRAGMENTS = ("/home/", "/tmp/", "/Users/", "/root/", "~/", "~\\", "\\tmp\\")
+
+
+def _assert_no_local_path_fragments(text: str, label: str) -> None:
+    for fragment in LOCAL_PATH_FRAGMENTS:
+        assert fragment not in text, f"{label} leaks local path {fragment!r}"
+
 
 @pytest.mark.parametrize("golden_path", GOLDENS, ids=lambda path: path.name)
 def test_golden_netlist_has_no_local_paths(golden_path: Path) -> None:
@@ -89,8 +98,7 @@ def test_golden_netlist_has_no_local_paths(golden_path: Path) -> None:
     those metadata tokens and the repository never records a home/temp path.
     """
     text = golden_path.read_text(encoding="utf-8")
-    for fragment in ("/home/", "/tmp/", "/Users/", "/root/", "~", "\\tmp\\"):
-        assert fragment not in text, f"{golden_path.name} leaks local path {fragment!r}"
+    _assert_no_local_path_fragments(text, golden_path.name)
 
     tree = sexpdata.loads(text)
     design = next(node for node in tree if _tag(node) == "design")
@@ -98,6 +106,17 @@ def test_golden_netlist_has_no_local_paths(golden_path: Path) -> None:
     date = next(child for child in design if _tag(child) == "date")
     assert source[1] == golden_path.with_suffix(".kicad_sch").name
     assert date[1] == "1970-01-01T00:00:00"
+
+
+def test_golden_guard_allows_unnamed_pin_marker() -> None:
+    """``(name "~")`` is valid KiCad content, not a home-directory path."""
+    inline = (
+        '(export (design (source "inline.kicad_sch") '
+        '(date "1970-01-01T00:00:00")) '
+        '(libparts (libpart (pins (pin (name "~") (pinfunction "~_1"))))))'
+    )
+    _assert_no_local_path_fragments(inline, "inline netlist")
+    assert '(name "~")' in inline
 
 
 class TestThreeUnitPins:

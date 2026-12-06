@@ -276,7 +276,7 @@ lib_sym_pins = self.lib_symbol.symbol[self.unit.value - 1].pin
 ### 测试与 golden
 
 - 夹具：`tests/unit/utils/fixtures/multi_unit_three.kicad_sch`（`Fixture:SPLIT3`，`SPLIT3_0_0` 共享图形 + `SPLIT3_1_1`/`_2_1`/`_3_1` 各 3 引脚，三个实例不同锚点，真实导线 + 标签）。
-- 夹具：`tests/unit/utils/fixtures/multi_unit_style0.kicad_sch`（`Fixture:STYLE0`，`(body_styles demorgan)`；`STYLE0_0_0` 的 unit-0/style-0 引脚 `COM` + `_1_1`/`_2_1`/`_1_2`；实例 U1 unit1 style1、U1 unit2 style1、U2 unit1 style2 各带导线与标签，覆盖 unit 0、style 0 和 De Morgan 三个分支）。
+- 夹具：`tests/unit/utils/fixtures/multi_unit_style0.kicad_sch`（`Fixture:STYLE0`，`(body_styles demorgan)`；`STYLE0_0_0` 的 unit-0/style-0 引脚 `COM`、`STYLE0_1_0` 的 unit-1/style-0 引脚 `VCC`，以及 `_1_1`/`_2_1`/`_1_2`；实例 U1 unit1 style1、U1 unit2 style1、U2 unit1 style2 各带导线与标签。`COM` 覆盖 unit 0，`VCC` 覆盖“unit 特定 + style 0”并同时出现在 style1 与 De Morgan style2）。
 - golden：`tests/unit/utils/fixtures/multi_unit_three.netlist`、`multi_unit_style0.netlist`，均由 **KiCad 10.0.6** 的 `kicad-cli` 生成：
 
   ```bash
@@ -286,7 +286,7 @@ lib_sym_pins = self.lib_symbol.symbol[self.unit.value - 1].pin
       -o multi_unit_style0.netlist multi_unit_style0.kicad_sch
   ```
 
-  `multi_unit_three` 期望 3 个网 `UA/UB/UC`，成员分别为 U1 的 `1/2/3`、`4/5/6`、`7/8/9`。`multi_unit_style0` 期望 9 个网：`COM_A`/`COM_B` 都含 `U1 pin 1`、`COM_C` 含 `U2 pin 1`，CLI 节点集合 U1 = `{1,2,3,4,5}`、U2 = `{1,6,7}`（style 2 只取 `_1_2` 的 6/7）。
+  `multi_unit_three` 期望 3 个网 `UA/UB/UC`，成员分别为 U1 的 `1/2/3`、`4/5/6`、`7/8/9`。`multi_unit_style0` 期望 11 个网：`COM_A`/`COM_B` 都含 `U1 pin 1`、`COM_C` 含 `U2 pin 1`；`VCC_A` 含 `U1 pin 8`（unit1/style1）、`VCC_B` 含 `U2 pin 8`（unit1/style2），unit2 无 pin 8。CLI 节点集合 U1 = `{1,2,3,4,5,8}`、U2 = `{1,6,7,8}`（style 2 只取 `_1_2` 的 6/7）。
 - golden 的 `(source ...)` 只保留文件名、`(date ...)` 固定为 `1970-01-01T00:00:00`，避免本机路径泄漏和每次导出产生 diff；`test_golden_netlist_has_no_local_paths` 守卫两者。
 - 真实 demo：`ecc83-pp.kicad_sch` 的 `U1` 三个单元应为 `{6,7,8}`（A/G/K）、`{1,2,3}`（A/G/K）、`{4,5,9}`（F1/F2/F1），加热丝引脚尖端 `(60.96,86.36)`/`(63.5,86.36)`/`(66.04,86.36)`；测试在 `KICAD_APP_PATH` 不存在时跳过。
 
@@ -294,7 +294,10 @@ lib_sym_pins = self.lib_symbol.symbol[self.unit.value - 1].pin
 
 - **body style ≠ 1**：按实例 `(body_style B)` 过滤 `_<unit>_{0,B}` 与 `_0_{0,B}`；若文件省略 `body_style` 则视为 1，无法区分 De Morgan 变体（KiCad 仅在非默认时写出该 token；库符号还需 `(body_styles demorgan)` 声明，否则 CLI 不认 `_N_2` 引脚）。
 - **共享 unit-0 引脚与 `(ref, pin)` 键**：`_lib_unit_pins` 会在每个 unit 的 `pins` 里返回 unit-0 共享引脚（与 `kicad-cli` 一致：`multi_unit_style0` 的 `/COM_A` 和 `/COM_B` 都含 `U1 pin 1`）。但 `netlist_parser` 以 `(ref, pin)` 为键，网表节点只能保留其中一个 unit 的坐标（遍历时后写覆盖）。这是数据模型限制，本 issue 不修。
-- **子符号名不可解析时整体回退**：若有任一子符号名不匹配 `<NAME>_<unit>_<style>`，`_lib_unit_pins` 返回 `None`，整个符号退回旧的 wrapper → 全库路径。不丢引脚，但该符号会重新暴露 ghost-pin 风险（并输出降级 warning）。
+- **子符号名不可解析时整体回退（三种实测行为）**：若有任一子符号名不匹配 `<NAME>_<unit>_<style>`，`_lib_unit_pins` 对整个符号返回 `None`，进入 legacy 路径：
+  - 有可用 wrapper：直接返回 wrapper 引脚（`skip_helpers.py` 的 `if results: return results`），**无告警**；但 wrapper 本身来自 skip 的 `symbol[unit - 1]` 索引，可能选到别的单元的引脚，所以“不丢引脚”并不成立（实测：畸形兄弟符号 + 可用 wrapper → 1 引脚、零告警）。
+  - 无 wrapper 且库定义有多个引脚：落到 raw-lib 兜底，发 `cannot scope the raw lib definition ... using all N pins` 告警（实测 2 个库引脚 → 1 条 warning）。
+  - 无 wrapper 且库定义仅 1 个引脚：raw-lib 兜底只写 `resolved 1 pin(s) ... (single-pin symbol)` debug，无告警。
 - **选中集合为空**：`unit_pins == []` 时返回 0 引脚且只写 debug（`unit N (body style B) of X has no pins`）。对越界 unit / 未定义 body style 符合 KiCad 语义（不回退成“所有引脚”），但畸形文件不会告警。
 - **非 KiCad 结构**：子符号可解析、同时顶层 `symbol` 直接挂引脚时，`unit_pins == []` 的提前返回会丢掉顶层引脚；KiCad 不产生这种文件。
 - 本条只修引脚几何。demo `ecc83-pp.kicad_sch` 修复后 nets 20（修复前 25），仍不等于 `kicad-cli` 的 13；差值来自两个**范围外既有问题**，与多单元引脚无关：(a) 自定义 `lib_id` 的电源符号（如 `ecc83-pp:GND`，reference `#PWR0n`）不参与命名网合并（#376）；(b) `(mirror y)` 的 `CP` 电容 C1 引脚 1/2 世界坐标互换（本次改动前后完全一致，属独立 mirror 语义问题）。

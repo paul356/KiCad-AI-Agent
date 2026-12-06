@@ -97,6 +97,9 @@
 							(num "3")
 						)
 						(pin
+							(num "8")
+						)
+						(pin
 							(num "6")
 						)
 						(pin
@@ -164,6 +167,9 @@
 						)
 						(pin
 							(num "3")
+						)
+						(pin
+							(num "8")
 						)
 						(pin
 							(num "6")
@@ -250,6 +256,11 @@
 					(name "D2")
 					(type "passive")
 				)
+				(pin
+					(num "8")
+					(name "VCC")
+					(type "passive")
+				)
 			)
 		)
 	)
@@ -290,6 +301,28 @@
 		)
 		(net
 			(code "4")
+			(name "/VCC_A")
+			(class "Default")
+			(node
+				(ref "U1")
+				(pin "8")
+				(pinfunction "VCC_8")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "5")
+			(name "/VCC_B")
+			(class "Default")
+			(node
+				(ref "U2")
+				(pin "8")
+				(pinfunction "VCC_8")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "6")
 			(name "unconnected-(U1A-A1-Pad2)")
 			(class "Default")
 			(node
@@ -300,7 +333,7 @@
 			)
 		)
 		(net
-			(code "5")
+			(code "7")
 			(name "unconnected-(U1A-A2-Pad3)")
 			(class "Default")
 			(node
@@ -311,7 +344,7 @@
 			)
 		)
 		(net
-			(code "6")
+			(code "8")
 			(name "unconnected-(U1B-B1-Pad4)")
 			(class "Default")
 			(node
@@ -322,7 +355,7 @@
 			)
 		)
 		(net
-			(code "7")
+			(code "9")
 			(name "unconnected-(U1B-B2-Pad5)")
 			(class "Default")
 			(node
@@ -333,7 +366,7 @@
 			)
 		)
 		(net
-			(code "8")
+			(code "10")
 			(name "unconnected-(U2A-D1-Pad6)")
 			(class "Default")
 			(node
@@ -344,7 +377,7 @@
 			)
 		)
 		(net
-			(code "9")
+			(code "11")
 			(name "unconnected-(U2A-D2-Pad7)")
 			(class "Default")
 			(node

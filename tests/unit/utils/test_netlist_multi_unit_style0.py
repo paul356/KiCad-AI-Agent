@@ -13,9 +13,12 @@ Layout (all placements are real, with wires and labels):
 * U2 unit 1, body style 2 @ (200, 100)  (De Morgan, declared via
   ``(body_styles demorgan)``)
 
-Lib pins: ``STYLE0_0_0`` pin 1 ``COM`` (shared), ``STYLE0_1_1`` pins 2/3,
-``STYLE0_2_1`` pins 4/5, ``STYLE0_1_2`` pins 6/7.  Each view must select
-COM plus only its own unit/style pins.
+Lib pins: ``STYLE0_0_0`` pin 1 ``COM`` (unit 0 and style 0: shared by
+every unit and every body style), ``STYLE0_1_0`` pin 8 ``VCC`` (unit 1,
+style 0: unit-specific but present in styles 1 and 2),
+``STYLE0_1_1`` pins 2/3, ``STYLE0_2_1`` pins 4/5, ``STYLE0_1_2`` pins 6/7.
+Each view must select COM plus only its own unit/style pins, and VCC in
+both unit-1 body styles but not in unit 2.
 
 Golden ``multi_unit_style0.netlist`` was produced by KiCad 10.0.6:
 
@@ -89,9 +92,9 @@ def _pins(parsed: dict, ref: str, unit: str) -> dict[str, dict]:
 
 class TestStyle0Views:
     def test_unit_pin_sets(self, parsed):
-        assert set(_pins(parsed, "U1", "1")) == {"1", "2", "3"}
+        assert set(_pins(parsed, "U1", "1")) == {"1", "2", "3", "8"}
         assert set(_pins(parsed, "U1", "2")) == {"1", "4", "5"}
-        assert set(_pins(parsed, "U2", "1")) == {"1", "6", "7"}
+        assert set(_pins(parsed, "U2", "1")) == {"1", "6", "7", "8"}
 
     @pytest.mark.parametrize(
         "ref,unit,net,x",
@@ -114,17 +117,42 @@ class TestStyle0Views:
         assert float(pin["y"]) == pytest.approx(107.62, abs=1e-6)
         assert golden[net] == {(ref, "1")}
 
+    @pytest.mark.parametrize(
+        "ref,unit,net,x",
+        [
+            ("U1", "1", "VCC_A", 97.46),  # unit 1 / style 1
+            ("U2", "1", "VCC_B", 197.46),  # unit 1 / style 2 (De Morgan)
+        ],
+    )
+    def test_unit_specific_style0_pin_in_both_body_styles(self, parsed, golden, ref, unit, net, x):
+        """``STYLE0_1_0`` pin 8 belongs to unit 1 only but every body style.
+
+        Both the style-1 and the De Morgan style-2 placement must select it;
+        the kicad-cli nets are the source of truth for presence.
+        """
+        pin = _pins(parsed, ref, unit)["8"]
+        assert pin["name"] == "VCC"
+        assert float(pin["x"]) == pytest.approx(x, abs=1e-6)
+        assert float(pin["y"]) == pytest.approx(89.84, abs=1e-6)
+        assert golden[net] == {(ref, "8")}
+
+    def test_unit_specific_style0_pin_absent_from_unit2(self, parsed, golden):
+        """A ``_1_0`` pin is unit 1 only: unit 2 must not report it, and
+        kicad-cli emits exactly one ``U1 pin 8`` net (the unit-1 one)."""
+        assert "8" not in _pins(parsed, "U1", "2")
+        assert {name for name, members in golden.items() if ("U1", "8") in members} == {"VCC_A"}
+
     def test_unit1_style1_selects_only_style1_pins(self, parsed, golden):
         by_num = _pins(parsed, "U1", "1")
         assert by_num["2"]["name"] == "A1"
         assert by_num["3"]["name"] == "A2"
-        assert _golden_ref_pins(golden)["U1"] == {"1", "2", "3", "4", "5"}
+        assert _golden_ref_pins(golden)["U1"] == {"1", "2", "3", "4", "5", "8"}
 
     def test_unit1_style2_selects_style2_pins(self, parsed, golden):
         by_num = _pins(parsed, "U2", "1")
         assert by_num["6"]["name"] == "D1"
         assert by_num["7"]["name"] == "D2"
-        assert _golden_ref_pins(golden)["U2"] == {"1", "6", "7"}
+        assert _golden_ref_pins(golden)["U2"] == {"1", "6", "7", "8"}
 
     def test_shared_unit0_pin_repeats_in_each_unit(self, parsed, golden):
         """A unit-0 pin is drawn in every unit — also in kicad-cli.
@@ -138,6 +166,6 @@ class TestStyle0Views:
         assert golden["COM_B"] == {("U1", "1")}
         assert golden["COM_C"] == {("U2", "1")}
 
-    def test_golden_has_one_net_per_pin_outside_shared_pins(self, golden):
-        # 3 label nets + 6 unconnected pins (U1 2/3/4/5, U2 6/7).
-        assert len(golden) == 9
+    def test_golden_net_count(self, golden):
+        # COM_A/B/C + VCC_A/B + 6 unconnected pins (U1 2/3/4/5, U2 6/7).
+        assert len(golden) == 11
