@@ -14,7 +14,9 @@ from fastmcp import Context, FastMCP
 from kcaa.tools.pcb_placement_helpers import find_collisions, find_nearest_free_position
 from kcaa.utils.pcb_footprint_utils import (
     find_footprint,
+    flip_fp_geometry,
     flip_fp_layers,
+    get_copper_layer_stack,
     get_fp_at,
     get_fp_layer,
     set_fp_at,
@@ -227,6 +229,17 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         Toggles the primary layer (F.Cu ↔ B.Cu) and flips all child element
         layers (silkscreen, courtyard, fab, mask, paste) accordingly.
 
+        The geometry is mirrored the same way KiCad 10 does for a
+        ``FOOTPRINT::Flip``: the footprint is reflected about its own X axis,
+        so its board position does not move but pad local coordinates,
+        graphic shapes, text positions and the footprint/pad/text rotations
+        are all updated, and text gains/loses its ``mirror`` justify token.
+        Layer tokens including inner copper are mirrored across the stackup
+        (``In1.Cu`` ↔ ``In2.Cu`` on a 4-layer board, or the corresponding
+        renamed layers).  Flipping twice restores the component orientation;
+        text angles are stored modulo 180, so a stored 270 comes back as 90
+        (same orientation, different serialized value).
+
         A .kicad_pcb.bak backup is created before writing.
 
         Args:
@@ -244,15 +257,23 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             return {"error": str(exc)}
 
         old_layer = get_fp_layer(fp) or "unknown"
-        fp_x, fp_y, fp_rot = get_fp_at(fp)
-        flip_fp_layers(fp)
+        fp_x, fp_y, _ = get_fp_at(fp)
+        copper_stack = get_copper_layer_stack(data)
+        # Mirror the geometry first (this also rewrites the footprint's own
+        # rotation to (180 - rot) % 360), then move every layer token — inner
+        # copper layers mirror across the stackup when the board declares them.
+        flip_fp_geometry(fp)
+        flip_fp_layers(fp, len(copper_stack) or None, copper_stack or None)
         new_layer = get_fp_layer(fp) or "unknown"
+        _, _, new_rot = get_fp_at(fp)
 
         # Collision check: the flipped footprint now lives on the destination
-        # layer, so only same-side footprints can conflict
+        # layer with its mirrored geometry and new rotation, so only same-side
+        # footprints can conflict — and the bbox must be computed from the
+        # flipped node, not the pre-flip shape.
         collisions = find_collisions(
             data,
-            [(reference, fp_x, fp_y, fp_rot)],
+            [(reference, fp_x, fp_y, new_rot)],
             layer=new_layer,
         )
         if collisions:
