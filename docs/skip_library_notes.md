@@ -232,6 +232,68 @@ ODrive v3 工程 `two_ax_PCB.kicad_sch`，U2A（`unit 1` @ (101.6, 93.8022, 90°
 
 ---
 
+## 7. 多单元符号：`Symbol.pin` 的 `symbol[unit - 1]` 索引错误导致引脚串单元
+
+### 问题描述
+
+`skip/eeschema/schematic/symbol.py` 的 `Symbol.pin` 在判断符号是多单元后这样取本单元引脚：
+
+```python
+lib_sym_pins = self.lib_symbol.symbol[self.unit.value - 1].pin
+```
+
+`LibSymbol.symbol` 是 **文件中所有** 子符号的列表，顺序为书写顺序。KiCad 生成的库符号通常先写共享图形子符号 `<NAME>_0_<style>`，再写各单元子符号；因此 `unit - 1` 完全对不上：
+
+| 实例 unit | `symbol[unit-1]` | 实际内容 | 结果 |
+|---|---|---|---|
+| 1 | `ECC83_0_1` | 单元 0 共享图形（无引脚） | wrapper 为空 → 旧 fallback 枚举全库 9 个引脚 |
+| 2 | `ECC83_1_0` | 单元 1 的 style-0 子符号（无引脚） | 同上 |
+| 3 | `ECC83_1_1` | **单元 1** 的 3 个引脚 | 输出单元 1 的 A/G/K |
+
+旧 fallback 用 `sym.lib_symbol.pin`（整个库符号）并按当前实例锚点摆放，于是 unit 1/2 各拿到 9 个“幽灵引脚”，且 `netlist_parser` 以 `(ref, number)` 建索引时后写覆盖前写，最终引脚位置取决于遍历顺序（issue #377 中 nets 25 vs `kicad-cli` 13）。
+
+### KiCad 子符号命名语义
+
+库/嵌入库中的子符号名为 `<NAME>_<unit>_<style>`：
+
+| 字段 | 语义 |
+|---|---|
+| `unit = 0` | 所有单元共享（`_0_0` 为所有单元、所有 body style 共享；`_0_1` 为所有单元 style 1 共享） |
+| `style = 0` | 所有 body style 共享（De Morgan 变体使用 style 2） |
+| `unit = U, style = B` | 仅单元 U、body style B |
+
+因此放置实例 `(unit U) (body_style B)`（缺省 `U=1, B=1`）的引脚集 = 所有 `unit ∈ {0, U}` 且 `style ∈ {0, B}` 的子符号引脚之并集。引脚号在同一库符号内唯一；若选中子符号出现重复编号，按 KiCad 的 jumper 语义去重（首次出现保留）。
+
+### 变通方案（`skip_helpers.py`）
+
+`sym_pin_world_coords` 优先使用 skip 已解析的 per-unit 子符号（`lib_symbol.symbol`），不手工按索引猜：
+
+- `_symbol_unit(sym)`：读 `sym.unit.value`；缺失/不可解析/`< 1` 时按 KiCad 缺省值 1 处理，同时返回 `known=False`。
+- `_symbol_body_style(sym)`：读 `sym.body_style.value`；缺失时取 1（KiCad 对普通符号会省略该 token）。
+- `_lib_unit_pins(lib_sym, unit, style)`：解析每个子符号名的 `_<unit>_<style>` 后缀，按上表筛选；名字无法解析时返回 `None`，不猜索引。
+- 只有 `None`（库条目没有可解析的 per-unit 子符号，例如手工构造对象）才退回旧的 wrapper / 全库引脚路径；此时警告写明降级原因（“cannot determine the unit … per-unit filtering skipped” 或 “cannot scope … to unit N … using all M pins”），单引脚符号（VCC/GND/PWR_FLAG/TestPoint）仍只产出一个引脚且不告警。
+
+### 测试与 golden
+
+- 夹具：`tests/unit/utils/fixtures/multi_unit_three.kicad_sch`（`Fixture:SPLIT3`，`SPLIT3_0_0` 共享图形 + `SPLIT3_1_1`/`_2_1`/`_3_1` 各 3 引脚，三个实例不同锚点，真实导线 + 标签）。
+- golden：`tests/unit/utils/fixtures/multi_unit_three.netlist`，由 **KiCad 10.0.6** 的 `kicad-cli` 生成：
+
+  ```bash
+  kicad-cli sch export netlist --format kicadsexpr \
+      -o multi_unit_three.netlist multi_unit_three.kicad_sch
+  ```
+
+  期望：3 个网 `UA/UB/UC`，成员分别为 U1 的 `1/2/3`、`4/5/6`、`7/8/9`。
+- 真实 demo：`ecc83-pp.kicad_sch` 的 `U1` 三个单元应为 `{6,7,8}`（A/G/K）、`{1,2,3}`（A/G/K）、`{4,5,9}`（F1/F2/F1），加热丝引脚尖端 `(60.96,86.36)`/`(63.5,86.36)`/`(66.04,86.36)`；测试在 `KICAD_APP_PATH` 不存在时跳过。
+
+### 已知限制
+
+- **body style ≠ 1**：按实例 `(body_style B)` 过滤 `_<unit>_{0,B}` 与 `_0_{0,B}`；若文件省略 `body_style` 则视为 1，无法区分 De Morgan 变体（KiCad 仅在非默认时写出该 token）。
+- 实例 unit 超出库定义单元数时，选中集合为空（按库语义该单元无引脚），不会回退成“所有引脚”。
+- 本条只修引脚几何。demo `ecc83-pp.kicad_sch` 修复后 nets 20（修复前 25），仍不等于 `kicad-cli` 的 13；差值来自两个**范围外既有问题**，与多单元引脚无关：(a) 自定义 `lib_id` 的电源符号（如 `ecc83-pp:GND`，reference `#PWR0n`）不参与命名网合并（#376）；(b) `(mirror y)` 的 `CP` 电容 C1 引脚 1/2 世界坐标互换（本次改动前后完全一致，属独立 mirror 语义问题）。
+
+---
+
 ## 参考
 
 - skip 仓库：https://github.com/psychogenic/skip

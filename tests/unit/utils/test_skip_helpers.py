@@ -178,9 +178,9 @@ class TestFallbackPath:
         assert (pin.x, pin.y) == pytest.approx((100.0, 97.46))
         assert pin.angle == 90.0
 
-    def test_multi_pin_fallback_warns_about_lost_unit_filtering(self, caplog):
-        """A multi-pin lib definition reached through the fallback may mix
-        units, so the degradation must remain visible."""
+    def test_multi_pin_fallback_warns_when_unit_is_unknown(self, caplog):
+        """A multi-pin lib definition reached without unit-scoped
+        sub-symbols and without a readable unit must state the degradation."""
         lib_pins = [
             _lib_pin("1", "P", 0.0, 2.54, 270),
             _lib_pin("2", "", 0.0, -2.54, 90),
@@ -200,11 +200,14 @@ class TestFallbackPath:
             for r in caplog.records
             if r.name == "kcaa.utils.skip_helpers" and r.levelno >= logging.WARNING
         ]
-        assert any("per-unit filtering lost" in message for message in warnings)
+        assert any(
+            "cannot determine the unit" in message and "per-unit filtering skipped" in message
+            for message in warnings
+        )
 
     @pytest.mark.parametrize("pin_value", ["absent", False])
     def test_wrapperless_multi_pin_fallback_warns(self, caplog, pin_value):
-        """The multi-unit warning must fire with no wrapper elements."""
+        """The unscoped warning must fire with no wrapper elements."""
         lib_pins = [
             _lib_pin("1", "P", 0.0, 2.54, 270),
             _lib_pin("2", "", 0.0, -2.54, 90),
@@ -220,7 +223,34 @@ class TestFallbackPath:
             for r in caplog.records
             if r.name == "kcaa.utils.skip_helpers" and r.levelno >= logging.WARNING
         ]
-        assert any("per-unit filtering lost" in message for message in warnings)
+        assert any(
+            "cannot determine the unit" in message and "per-unit filtering skipped" in message
+            for message in warnings
+        )
+
+    def test_known_unit_without_sub_symbols_reports_unit(self, caplog):
+        """A readable unit with no per-unit sub-symbols names the unit it
+        could not scope to, instead of claiming the filtering was lost."""
+        lib_pins = [
+            _lib_pin("1", "P", 0.0, 2.54, 270),
+            _lib_pin("2", "", 0.0, -2.54, 90),
+        ]
+        sym = _sym(100.0, 100.0, 0, lib_pins, pins=False)
+        sym.unit = SimpleNamespace(value=2)
+        with caplog.at_level(logging.DEBUG, logger="kcaa.utils.skip_helpers"):
+            coords = sym_pin_world_coords(sym)
+        assert len(coords) == 2
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "kcaa.utils.skip_helpers" and r.levelno >= logging.WARNING
+        ]
+        assert any(
+            "cannot scope the raw lib definition" in message
+            and "to unit 2" in message
+            and "using all 2 pins" in message
+            for message in warnings
+        )
 
     def test_fallback_failure_emits_single_summary_warning(self, caplog):
         """One root cause -> exactly one warning, with ref and first error."""

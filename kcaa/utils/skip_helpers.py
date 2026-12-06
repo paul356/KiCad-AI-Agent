@@ -9,21 +9,30 @@ via ``__getattr__`` to the raw ``ParsedValue``, yielding the pin's children
 silently, leaving callers with no pin data.
 
 :func:`sym_pin_world_coords` provides a single canonical implementation.
-It iterates the per-unit ``SymbolPin`` wrappers when skip provides them and
-falls back to the raw lib-symbol definition for single-pin symbols; in both
-cases the pin position is computed here with the correct CCW rotation,
-because skip's own ``SymbolPin.location`` uses ``AtValue.rotate90degrees``,
-which rotates the wrong way (CW in lib space) and misplaces every pin of
-90°/270°-rotated symbols (see ``docs/skip_library_notes.md`` §6).
+It scopes the raw lib-symbol definition to the placed unit (KiCad
+sub-symbols are named ``<NAME>_<unit>_<style>``; see
+``docs/skip_library_notes.md`` §7), then falls back to the per-unit
+``SymbolPin`` wrappers and finally to the raw lib-symbol definition for
+single-pin symbols.  In every case the pin position is computed here with
+the correct CCW rotation, because skip's own ``SymbolPin.location`` uses
+``AtValue.rotate90degrees``, which rotates the wrong way (CW in lib space)
+and misplaces every pin of 90°/270°-rotated symbols (see
+``docs/skip_library_notes.md`` §6).
 """
 
 from __future__ import annotations
 
 import copy
 import logging
+import re
 from typing import Any, NamedTuple
 
 log = logging.getLogger(__name__)
+
+# KiCad names a library symbol's body-style/unit sub-symbols
+# ``<NAME>_<unit>_<style>``.  Unit 0 means "shared by every unit" and style 0
+# means "shared by every body style" (De Morgan variants use style 2).
+_SUB_SYMBOL_NAME_RE = re.compile(r"^(?P<base>.+)_(?P<unit>\d+)_(?P<style>\d+)$")
 
 
 class PinWorldCoords(NamedTuple):
@@ -154,6 +163,155 @@ def _pin_world_from_lib(
     )
 
 
+def _symbol_unit(sym: Any) -> tuple[int, bool]:
+    """Return ``(unit_number, known)`` for a placed symbol.
+
+    KiCad writes ``(unit N)`` on every placed symbol and defaults to unit 1
+    when the token is absent (older files, hand-written fixtures).  A
+    missing/unreadable/out-of-range value is reported as unit 1 with
+    ``known=False`` so the caller can say that per-unit filtering was not
+    possible instead of silently pretending it knew the unit.
+    """
+    try:
+        raw = sym.unit
+        value = getattr(raw, "value", raw)
+        if value is None:
+            return 1, False
+        unit = int(value)
+    except (AttributeError, TypeError, ValueError):
+        return 1, False
+    if unit < 1:
+        return 1, False
+    return unit, True
+
+
+def _symbol_body_style(sym: Any) -> int:
+    """Return the placed symbol's body style (KiCad's De Morgan variant).
+
+    ``(body_style 1)`` is the normal body and is what KiCad omits for
+    ordinary symbols; style 2 is the alternate (De Morgan) body.  A missing
+    or non-positive value defaults to 1.
+    """
+    try:
+        raw = sym.body_style
+        value = getattr(raw, "value", raw)
+        if value is None:
+            return 1
+        style = int(value)
+    except (AttributeError, TypeError, ValueError):
+        return 1
+    return style if style > 0 else 1
+
+
+def _lib_unit_pins(lib_sym: Any, unit: int, body_style: int) -> list[Any] | None:
+    """Return the lib pins that belong to one unit/body-style, or ``None``.
+
+    skip exposes a library symbol's sub-symbols through
+    ``lib_sym.symbol``; each sub-symbol is a ``ParsedValue`` whose
+    ``.value`` is the KiCad sub-symbol name ``<NAME>_<unit>_<style>`` and
+    whose ``.pin`` is that sub-symbol's pin collection.  KiCad's semantics
+    (verified against ``kicad-cli`` output and the ecc83 demo library):
+
+    * unit 0 = shared by every unit, style 0 = shared by every body style;
+    * a placed symbol of unit ``U`` / style ``B`` owns the pins of the
+      sub-symbols with unit in ``{0, U}`` and style in ``{0, B}``.
+
+    Pin numbers are unique per library symbol; overlap between selected
+    sub-symbols is collapsed first-wins so one unit never reports the same
+    pin twice.
+
+    Returns ``None`` when the symbol does not expose per-unit sub-symbols
+    (e.g. a mock or a library entry without ``<NAME>_<unit>_<style>``
+    children), so the caller can fall back to the unscoped definition.
+    """
+    try:
+        subsymbols = list(lib_sym.symbol)
+    except Exception:
+        return None
+    if not subsymbols:
+        return None
+
+    pins: list[Any] = []
+    seen: set[str] = set()
+    for sub in subsymbols:
+        try:
+            name = str(sub.value)
+        except Exception:
+            return None
+        match = _SUB_SYMBOL_NAME_RE.match(name)
+        if match is None:
+            # Unparseable sub-symbol name: the per-unit split is unknown,
+            # so do not guess by index (skip's own `symbol[unit - 1]` does
+            # exactly that and is wrong whenever a common `_0_n` graphics
+            # sub-symbol precedes the unit sub-symbols).
+            return None
+        if int(match.group("unit")) not in (0, unit):
+            continue
+        if int(match.group("style")) not in (0, body_style):
+            continue
+        try:
+            sub_pins = list(sub.pin)
+        except (AttributeError, TypeError):
+            # A sub-symbol without pins (pure graphics) is normal.
+            continue
+        for lib_pin in sub_pins:
+            number = _parsed_text(lib_pin.number)
+            if number in seen:
+                continue
+            seen.add(number)
+            pins.append(lib_pin)
+    return pins
+
+
+def _resolve_lib_pins(
+    lib_pins: list[Any],
+    sym_at: Any,
+    mirror_val: str | None,
+    placement_rot: int,
+    ref: str,
+) -> list[PinWorldCoords]:
+    """Build :class:`PinWorldCoords` for a list of lib pins.
+
+    Emits one summary warning per symbol when any pin cannot be resolved,
+    rather than one per pin for a single root cause.
+    """
+    results: list[PinWorldCoords] = []
+    failed = 0
+    first_error: Exception | None = None
+    for lib_pin in lib_pins:
+        try:
+            results.append(
+                _pin_world_from_lib(
+                    lib_pin,
+                    sym_at,
+                    mirror_val,
+                    placement_rot,
+                    _parsed_text(lib_pin.number),
+                    _parsed_text(lib_pin.name),
+                    _lib_pin_electrical_type(lib_pin),
+                )
+            )
+        except Exception as exc:
+            failed += 1
+            if first_error is None:
+                first_error = exc
+            log.debug(
+                "sym_pin_world_coords: failed to resolve pin %r of %s: %s",
+                lib_pin,
+                ref,
+                exc,
+            )
+    if failed:
+        log.warning(
+            "sym_pin_world_coords: failed to resolve %d pin(s) of %s "
+            "from the raw lib definition; first error: %s",
+            failed,
+            ref,
+            first_error,
+        )
+    return results
+
+
 def sym_pin_world_coords(sym: Any) -> list[PinWorldCoords]:
     """Return world coordinates and exit angle for every pin of a placed symbol.
 
@@ -161,6 +319,13 @@ def sym_pin_world_coords(sym: Any) -> list[PinWorldCoords]:
     such as VCC, GND, PWR_FLAG and TestPoint footprints) by falling back to
     the raw lib-symbol definition when the ``SymbolPin`` wrapper path yields
     no results.
+
+    Multi-unit symbols are scoped to the placed unit before anything is
+    flattened: the lib symbol's sub-symbols (``<NAME>_<unit>_<style>``)
+    are the authoritative per-unit pin source, because skip's own
+    ``lib_symbol.symbol[unit - 1]`` index is off whenever a shared
+    ``<NAME>_0_<style>`` sub-symbol precedes the unit ones
+    (docs/skip_library_notes.md §7).
 
     Positions are always computed here from lib pin definitions — skip's
     ``SymbolPin.location`` relies on ``AtValue.rotate90degrees``, which is CW
@@ -227,17 +392,50 @@ def sym_pin_world_coords(sym: Any) -> list[PinWorldCoords]:
         )
         return results
 
-    # ---- Normal path: per-unit SymbolPin wrappers -------------------------
-    # Works for multi-pin components.  Each SymbolPin carries its own
-    # per-unit lib definition (``_lib_sym_pin``), which we use to recompute
-    # the position with the correct CCW matrix instead of skip's
+    ref = _symbol_ref(sym)
+    unit_no, unit_known = _symbol_unit(sym)
+    body_style = _symbol_body_style(sym)
+
+    lib_sym = None
+    try:
+        lib_sym = sym.lib_symbol
+    except Exception as exc:
+        # No usable lib symbol means no raw pin source; the wrapper path
+        # below may still resolve pins from the wrapper's own lib pin.
+        log.debug(
+            "sym_pin_world_coords: cannot read lib symbol of %s: %s",
+            ref,
+            exc,
+        )
+
+    # ---- Preferred path: this unit's slice of the lib definition ---------
+    # The raw lib symbol enumerates the pins of *every* unit.  Left
+    # unscoped, a multi-unit symbol reports every unit's pins at each
+    # instance anchor (ghost pins).  Scope them by sub-symbol name
+    # (``<NAME>_<unit>_<style>``) whenever the library entry exposes them.
+    unit_pins = _lib_unit_pins(lib_sym, unit_no, body_style) if lib_sym is not None else None
+    if unit_pins is not None:
+        if not unit_pins:
+            log.debug(
+                "sym_pin_world_coords: unit %d (body style %d) of %s has no pins",
+                unit_no,
+                body_style,
+                ref,
+            )
+        return _resolve_lib_pins(unit_pins, sym_at, mirror_val, placement_rot, ref)
+
+    # ---- Legacy path: per-unit SymbolPin wrappers ------------------------
+    # Reached only when the lib symbol does not expose unit sub-symbols
+    # (e.g. hand-built objects).  Each SymbolPin carries its own per-unit
+    # lib definition (``_lib_sym_pin``), which we use to recompute the
+    # position with the correct CCW matrix instead of skip's
     # ``pin.location`` (wrong for 90°/270°).
     had_wrappers = False
     pin_elements = getattr(sym, "pin", None)
     if pin_elements is None or pin_elements is False:
         log.debug(
             "sym_pin_world_coords: symbol %s has no pin elements",
-            _symbol_ref(sym),
+            ref,
         )
     else:
         try:
@@ -245,7 +443,7 @@ def sym_pin_world_coords(sym: Any) -> list[PinWorldCoords]:
         except TypeError as exc:
             log.debug(
                 "sym_pin_world_coords: pin elements of %s are not iterable: %s",
-                _symbol_ref(sym),
+                ref,
                 exc,
             )
         else:
@@ -268,7 +466,7 @@ def sym_pin_world_coords(sym: Any) -> list[PinWorldCoords]:
                         log.debug(
                             "sym_pin_world_coords: failed to resolve wrapper pin %r of %s: %s",
                             pin,
-                            _symbol_ref(sym),
+                            ref,
                             exc,
                         )
                         continue
@@ -277,119 +475,82 @@ def sym_pin_world_coords(sym: Any) -> list[PinWorldCoords]:
                 # log what was dropped after that point.
                 log.debug(
                     "sym_pin_world_coords: pin iteration of %s stopped early: %s",
-                    _symbol_ref(sym),
+                    ref,
                     exc,
                 )
 
-    fallback_used = False
+    if results:
+        return results
+
+    # ---- Last resort: every pin of the raw lib definition ----------------
+    # Triggered for single-pin symbols (power nets, PWR_FLAG, TestPoint,
+    # MountingHole_Pad) where skip does not produce SymbolPin wrappers, and
+    # when a library entry has no parseable ``<NAME>_<unit>_<style>``
+    # sub-symbols.  Without per-unit sub-symbols the unit cannot be
+    # honoured; the warning below states that degradation explicitly.
     lib_sym_readable = False
     lib_pins_known = False
     lib_pin_count = 0
     failed = 0
-    first_error: Exception | None = None
 
-    if not results:
-        fallback_used = True
-        # ---- Fallback path: raw lib-symbol definition ---------------------
-        # Triggered for single-pin symbols (power nets, PWR_FLAG, TestPoint,
-        # MountingHole_Pad) where skip does not produce SymbolPin wrappers,
-        # and as a last resort when every wrapper failed.
-        lib_sym = None
+    if lib_sym is not None:
+        lib_sym_readable = True
         try:
-            lib_sym = sym.lib_symbol
+            lib_pins = list(lib_sym.pin)
+            lib_pins_known = True
         except Exception as exc:
-            # No usable lib symbol means no raw pin source; the empty
-            # result cannot hide a pin the wrapper path already failed to
-            # resolve (reported below).
             log.debug(
-                "sym_pin_world_coords: cannot read lib symbol of %s: %s",
-                _symbol_ref(sym),
+                "sym_pin_world_coords: cannot enumerate lib pins of %s: %s",
+                ref,
                 exc,
             )
-        if lib_sym is not None:
-            lib_sym_readable = True
-            try:
-                lib_pins = list(lib_sym.pin)
-                lib_pins_known = True
-            except Exception as exc:
-                log.debug(
-                    "sym_pin_world_coords: cannot enumerate lib pins of %s: %s",
-                    _symbol_ref(sym),
-                    exc,
-                )
-                lib_pins = []
-            lib_pin_count = len(lib_pins)
-            for lib_pin in lib_pins:
-                try:
-                    num = _parsed_text(lib_pin.number)
-                    name = _parsed_text(lib_pin.name)
-                    etype = _lib_pin_electrical_type(lib_pin)
-                    results.append(
-                        _pin_world_from_lib(
-                            lib_pin,
-                            sym_at,
-                            mirror_val,
-                            placement_rot,
-                            num,
-                            name,
-                            etype,
-                        )
-                    )
-                except Exception as exc:
-                    failed += 1
-                    if first_error is None:
-                        first_error = exc
-                    log.debug(
-                        "sym_pin_world_coords: failed to resolve pin %r of %s: %s",
-                        lib_pin,
-                        _symbol_ref(sym),
-                        exc,
-                    )
+            lib_pins = []
+        lib_pin_count = len(lib_pins)
+        results = _resolve_lib_pins(lib_pins, sym_at, mirror_val, placement_rot, ref)
+        failed = lib_pin_count - len(results)
 
-        if failed:
-            # One summary per symbol: a broken multi-pin symbol would
-            # otherwise emit one warning per pin for a single root cause.
+    if failed:
+        # _resolve_lib_pins already emitted the one summary warning for
+        # this root cause; adding the unit-scope warning would duplicate it.
+        pass
+    elif lib_pin_count > 1:
+        if unit_known:
             log.warning(
-                "sym_pin_world_coords: failed to resolve %d pin(s) of %s "
-                "from the raw lib definition; first error: %s",
-                failed,
-                _symbol_ref(sym),
-                first_error,
-            )
-
-    if fallback_used and not failed:
-        # One root cause, one warning: the summary above already covers a
-        # fallback that lost pins.  Otherwise a raw lib definition with more
-        # than one pin may belong to a multi-unit symbol whose per-unit
-        # filtering is lost; a single-pin definition is the healthy path.
-        ref = _symbol_ref(sym)
-        if lib_pin_count > 1:
-            log.warning(
-                "sym_pin_world_coords: no pin data from SymbolPin wrappers for %s; "
-                "used the raw lib definition (per-unit filtering lost)",
+                "sym_pin_world_coords: cannot scope the raw lib definition of %s "
+                "to unit %d (no per-unit sub-symbols); using all %d pins",
                 ref,
-            )
-        elif results:
-            log.debug(
-                "sym_pin_world_coords: resolved %d pin(s) of %s from the raw "
-                "lib definition (single-pin symbol)",
-                len(results),
-                ref,
-            )
-        elif not lib_sym_readable or not lib_pins_known or had_wrappers:
-            # Unreadable definition, unknown pin list, or placed pin
-            # elements that yielded nothing: something is really wrong.
-            log.warning(
-                "sym_pin_world_coords: no pin data for %s from SymbolPin "
-                "wrappers or the raw lib definition",
-                ref,
+                unit_no,
+                lib_pin_count,
             )
         else:
-            # Readable lib definition that legitimately declares no pins
-            # (logo, graphic, fiducial, padless mounting hole).
-            log.debug(
-                "sym_pin_world_coords: symbol %s has no pins in its lib definition",
+            log.warning(
+                "sym_pin_world_coords: cannot determine the unit of %s; "
+                "using all %d pins from the raw lib definition "
+                "(per-unit filtering skipped)",
                 ref,
+                lib_pin_count,
             )
+    elif results:
+        log.debug(
+            "sym_pin_world_coords: resolved %d pin(s) of %s from the raw "
+            "lib definition (single-pin symbol)",
+            len(results),
+            ref,
+        )
+    elif not lib_sym_readable or not lib_pins_known or had_wrappers:
+        # Unreadable definition, unknown pin list, or placed pin
+        # elements that yielded nothing: something is really wrong.
+        log.warning(
+            "sym_pin_world_coords: no pin data for %s from SymbolPin "
+            "wrappers or the raw lib definition",
+            ref,
+        )
+    else:
+        # Readable lib definition that legitimately declares no pins
+        # (logo, graphic, fiducial, padless mounting hole).
+        log.debug(
+            "sym_pin_world_coords: symbol %s has no pins in its lib definition",
+            ref,
+        )
 
     return results

@@ -1,0 +1,279 @@
+(export
+	(version "E")
+	(design
+		(source "/home/user1/.hermes/profiles/dev/cache/scratch/tmp.2Vcnp8ztel/multi_unit_three.kicad_sch")
+		(date "2026-12-07T01:10:22")
+		(tool "Eeschema 10.0.6")
+		(sheet
+			(number "1")
+			(name "/")
+			(tstamps "/")
+			(title_block
+				(title)
+				(company)
+				(rev)
+				(date)
+				(source "multi_unit_three.kicad_sch")
+				(comment
+					(number "1")
+					(value "")
+				)
+				(comment
+					(number "2")
+					(value "")
+				)
+				(comment
+					(number "3")
+					(value "")
+				)
+				(comment
+					(number "4")
+					(value "")
+				)
+				(comment
+					(number "5")
+					(value "")
+				)
+				(comment
+					(number "6")
+					(value "")
+				)
+				(comment
+					(number "7")
+					(value "")
+				)
+				(comment
+					(number "8")
+					(value "")
+				)
+				(comment
+					(number "9")
+					(value "")
+				)
+			)
+		)
+	)
+	(components
+		(comp
+			(ref "U1")
+			(value "SPLIT3")
+			(description "Three-unit test symbol")
+			(fields
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description") "Three-unit test symbol")
+			)
+			(libsource
+				(lib "Fixture")
+				(part "SPLIT3")
+				(description "Three-unit test symbol")
+			)
+			(property
+				(name "Sheetname")
+				(value "Root")
+			)
+			(property
+				(name "Sheetfile")
+				(value "multi_unit_three.kicad_sch")
+			)
+			(sheetpath
+				(names "/")
+				(tstamps "/")
+			)
+			(tstamps "bbbbbbbb-0000-0000-0000-000000000003" "bbbbbbbb-0000-0000-0000-000000000002"
+				"bbbbbbbb-0000-0000-0000-000000000001"
+			)
+			(units
+				(unit
+					(name "A")
+					(pins
+						(pin
+							(num "1")
+						)
+						(pin
+							(num "2")
+						)
+						(pin
+							(num "3")
+						)
+					)
+				)
+				(unit
+					(name "B")
+					(pins
+						(pin
+							(num "4")
+						)
+						(pin
+							(num "5")
+						)
+						(pin
+							(num "6")
+						)
+					)
+				)
+				(unit
+					(name "C")
+					(pins
+						(pin
+							(num "9")
+						)
+						(pin
+							(num "8")
+						)
+						(pin
+							(num "7")
+						)
+					)
+				)
+			)
+		)
+	)
+	(groups)
+	(variants)
+	(libparts
+		(libpart
+			(lib "Fixture")
+			(part "SPLIT3")
+			(description "Three-unit test symbol")
+			(fields
+				(field
+					(name "Reference") "U")
+				(field
+					(name "Value") "SPLIT3")
+				(field
+					(name "Footprint")
+				)
+				(field
+					(name "Datasheet")
+				)
+				(field
+					(name "Description") "Three-unit test symbol")
+			)
+			(pins
+				(pin
+					(num "1")
+					(name "A1")
+					(type "passive")
+				)
+				(pin
+					(num "2")
+					(name "A2")
+					(type "passive")
+				)
+				(pin
+					(num "3")
+					(name "A3")
+					(type "passive")
+				)
+				(pin
+					(num "4")
+					(name "B1")
+					(type "passive")
+				)
+				(pin
+					(num "5")
+					(name "B2")
+					(type "passive")
+				)
+				(pin
+					(num "6")
+					(name "B3")
+					(type "passive")
+				)
+				(pin
+					(num "7")
+					(name "C1")
+					(type "passive")
+				)
+				(pin
+					(num "8")
+					(name "C2")
+					(type "passive")
+				)
+				(pin
+					(num "9")
+					(name "C3")
+					(type "passive")
+				)
+			)
+		)
+	)
+	(libraries)
+	(nets
+		(net
+			(code "1")
+			(name "/UA")
+			(class "Default")
+			(node
+				(ref "U1")
+				(pin "1")
+				(pinfunction "A1_1")
+				(pintype "passive")
+			)
+			(node
+				(ref "U1")
+				(pin "2")
+				(pinfunction "A2_2")
+				(pintype "passive")
+			)
+			(node
+				(ref "U1")
+				(pin "3")
+				(pinfunction "A3_3")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "2")
+			(name "/UB")
+			(class "Default")
+			(node
+				(ref "U1")
+				(pin "4")
+				(pinfunction "B1_4")
+				(pintype "passive")
+			)
+			(node
+				(ref "U1")
+				(pin "5")
+				(pinfunction "B2_5")
+				(pintype "passive")
+			)
+			(node
+				(ref "U1")
+				(pin "6")
+				(pinfunction "B3_6")
+				(pintype "passive")
+			)
+		)
+		(net
+			(code "3")
+			(name "/UC")
+			(class "Default")
+			(node
+				(ref "U1")
+				(pin "7")
+				(pinfunction "C1_7")
+				(pintype "passive")
+			)
+			(node
+				(ref "U1")
+				(pin "8")
+				(pinfunction "C2_8")
+				(pintype "passive")
+			)
+			(node
+				(ref "U1")
+				(pin "9")
+				(pinfunction "C3_9")
+				(pintype "passive")
+			)
+		)
+	)
+)
