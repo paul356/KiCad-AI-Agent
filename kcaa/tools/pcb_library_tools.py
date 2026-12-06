@@ -252,10 +252,9 @@ async def _place_one_footprint(
         set_fp_at(fp_node, x, y, rotation)
         upsert_fp_property(fp_node, "Reference", reference)
 
-        # "" (or None) in nets -> net 0; named nets resolve or auto-add to the
-        # board's (net ...) list.  Sorted so auto-added numbers are stable.
+        # Pads carry the net name themselves; no top-level net table is written.
         pad_nets = {
-            pad_no: _resolve_board_net(data, net_name if net_name else None)
+            pad_no: _resolve_board_net(data, net_name) or ""
             for pad_no, net_name in sorted(pad_nets_by_num.items())
         }
         pad_count, pads_net_list = _apply_nets_to_pads(fp_node, pad_nets, "")
@@ -980,12 +979,11 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
         the library prefix, else the bare name.
 
         Netting — required, per-pad: each item's ``nets`` argument maps every
-        pad number (``"1"``, ``"2"``, ...) to that pad's net name.  A net name
-        that does not exist in the board's ``(net ...)`` list is auto-added
-        with the next free net number (max + 1) — friendlier than failing,
-        and matches drawing-demo boards that have no nets.  An empty string
-        (or ``None``) as the net name means net 0 (unconnected); the
-        ``(net 0 "")`` node is appended if the board lacks one.  A pad NOT
+        pad number (``"1"``, ``"2"``, ...) to that pad's net name.  The name
+        is written on the pad as the KiCad 10 name-only ``(net "<name>")``
+        reference; no top-level net table is created or modified.  An empty
+        string (or ``None``) as the net name means unconnected and writes
+        ``(net "")`` on the pad.  A pad NOT
         covered by an item's ``nets`` is a hard error for that item
         (``"missing net for pad(s): ..."``) and nothing is written for it —
         a partial nets dict can never silently land an uncovered pad on net 0
@@ -1887,34 +1885,14 @@ def _find_footprint_mod_path(
     )
 
 
-def _resolve_board_net(data: list[Any], name: str | None) -> str:
+def _resolve_board_net(data: list[Any], name: str | None) -> str | None:
     """Return the name-only net to assign to a new footprint's pads.
 
-    With *name*: reuse the matching top-level declaration's name, or append
-    ``(net "<name>")``.  With ``None``: return ``""`` (unconnected); no
-    top-level declaration is written.
-
-    The lookup reads only the declaration's name; a pre-KiCad-10 numbered
-    node's id is never parsed or reused.  Writes are always the KiCad 10
-    name-only form.
+    KiCad 10 stores the net name directly on each pad; no top-level
+    ``(net ...)`` declaration is written or consulted.  An empty or ``None``
+    name means unconnected.
     """
-    existing: set[str] = set()
-    for item in data:
-        if not (isinstance(item, list) and len(item) >= 2):
-            continue
-        if not (isinstance(item[0], sexpdata.Symbol) and _sym(item[0]) == "net"):
-            continue
-        for value in reversed(item[1:]):
-            if isinstance(value, str):
-                existing.add(_sym(value))
-                break
-
-    if name is None:
-        # KiCad 10 has no unconnected net declaration; pads carry ``(net "")``.
-        return ""
-    if name not in existing:
-        data.append([sexpdata.Symbol("net"), name])
-    return name
+    return name or None
 
 
 def _apply_nets_to_pads(
