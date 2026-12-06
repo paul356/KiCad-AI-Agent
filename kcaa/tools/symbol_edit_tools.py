@@ -38,6 +38,7 @@ from kcaa.utils.symbol_geometry import (
     BBox,
     compute_unit_bboxes,
     lib_bbox_to_world,
+    lib_point_to_world,
     union_bboxes,
 )
 from kcaa.utils.symbol_index_manager import SymbolIndexManager, _project_dir_of
@@ -1121,16 +1122,18 @@ def _do_add_symbol(
 def _placed_world_bbox(
     lib_sym_raw: list,
     placements: list[tuple[int, float, float, int, str | None]],
+    style: int = 1,
 ) -> dict | None:
     """Compute the world-space body bbox covering one or more placed units.
 
     Each placement is ``(unit, x, y, rotation_deg, mirror)`` where mirror is
-    ``"x"``, ``"y"`` or ``None``. Returns a ``{min_x, min_y, max_x, max_y,
-    width, height}`` dict in mm with +Y down, or ``None`` if the lib symbol
-    has no drawable geometry.
+    ``"x"``, ``"y"`` or ``None``. *style* selects the library body style
+    (``1`` = normal, ``2`` = De Morgan). Returns a
+    ``{min_x, min_y, max_x, max_y, width, height}`` dict in mm with +Y down,
+    or ``None`` if the lib symbol has no drawable geometry.
     """
     try:
-        unit_bbs = compute_unit_bboxes(lib_sym_raw)
+        unit_bbs = compute_unit_bboxes(lib_sym_raw, style=style)
     except Exception:
         return None
     if not unit_bbs:
@@ -1569,10 +1572,13 @@ def _get_property_at(prop_children: list) -> tuple[float, float, int]:
     return 0.0, 0.0, 0
 
 
-# Base field offsets at rotation=0, derived from KiCad's native auto-placement
-# output (R1 example: ref at +2.54,-1.27 and value at +2.54,+1.27 from center).
-_BASE_REF_OFFSET: tuple[float, float] = (2.54, -1.27)
-_BASE_VAL_OFFSET: tuple[float, float] = (2.54, 1.27)
+# KiCad keeps Reference/Value horizontal and places them above the symbol
+# body at every placement rotation.  FIELD_GAP is calibrated against KiCad 10's
+# field auto-placer on a real 78-symbol project: Reference sits 2.6 mm above
+# the top edge of the pin-inclusive world bbox, and Value sits 2.4 mm below
+# Reference.  Both constants live here so future calibration stays in one place.
+FIELD_GAP: float = 2.6
+_FIELD_VALUE_PITCH: float = 2.4
 
 # Properties that are conventionally visible on the schematic canvas.
 # Footprint, Datasheet, Description, and all custom properties (MPN,
@@ -1582,10 +1588,31 @@ _STANDARD_VISIBLE_PROPERTIES: frozenset[str] = frozenset({"Reference", "Value"})
 
 
 def _rotate_offset(dx: float, dy: float, angle_deg: int) -> tuple[float, float]:
-    """Rotate a 2-D offset by angle_deg degrees (CCW positive, KiCad convention)."""
+    """Rotate a 2-D offset in the lib/mathematical frame (Y-up, CCW positive).
+
+    This is *not* the schematic world frame: world coordinates are Y-down, so
+    callers rotating a world-space offset must use :func:`_rotate_world_offset`.
+    """
     rad = math.radians(angle_deg)
     c, s = math.cos(rad), math.sin(rad)
     return round(dx * c - dy * s, 4), round(dx * s + dy * c, 4)
+
+
+def _rotate_world_offset(dx: float, dy: float, angle_deg: int) -> tuple[float, float]:
+    """Rotate a world/schematic offset (Y-down) CCW on screen by *angle_deg*."""
+    return _rotate_offset(dx, dy, -angle_deg)
+
+
+def _placement_at_value(old_at: list, new_x: float, new_y: float, new_rot: float) -> list:
+    """Build a placed symbol's ``at`` value, preserving an unchanged angle atom.
+
+    Keeping ``old_at[2]`` verbatim avoids rewriting ``90`` as ``90.0`` (or
+    re-adding an omitted zero angle) when the rotation did not change.
+    """
+    old_rot = float(old_at[2]) if len(old_at) > 2 else 0.0
+    if float(new_rot) == old_rot:
+        return [new_x, new_y, *old_at[2:]]
+    return [new_x, new_y, new_rot]
 
 
 def _build_property(
@@ -1642,6 +1669,210 @@ def _build_property(
     return node
 
 
+def _property_name(prop_node: list) -> str | None:
+    """Return a property node's name atom as text (handles ``private``)."""
+    index = 1
+    if (
+        len(prop_node) > 1
+        and isinstance(prop_node[1], sexpdata.Symbol)
+        and prop_node[1].value() == "private"
+    ):
+        index = 2
+    if index >= len(prop_node):
+        return None
+    atom = prop_node[index]
+    return atom.value() if isinstance(atom, sexpdata.Symbol) else str(atom)
+
+
+def _property_node_by_name(sym_raw: list, name: str) -> list | None:
+    """Return the direct ``(property ...)`` child of *sym_raw* named *name*.
+
+    Placed symbols always store the name as the first atom after the tag;
+    library properties may carry a literal ``private`` marker before it.
+    """
+    for child in sym_raw:
+        if not (
+            isinstance(child, list)
+            and len(child) >= 2
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "property"
+        ):
+            continue
+        if _property_name(child) == name:
+            return child
+    return None
+
+
+def _set_property_at(prop_node: list, x: float, y: float, rotation: int = 0) -> None:
+    """Set a property node's ``(at x y rotation)`` child in place."""
+    for sub in prop_node[2:]:
+        if (
+            isinstance(sub, list)
+            and len(sub) >= 3
+            and isinstance(sub[0], sexpdata.Symbol)
+            and sub[0].value() == "at"
+        ):
+            sub[1] = round(float(x), 4)
+            sub[2] = round(float(y), 4)
+            if len(sub) > 3:
+                sub[3] = rotation
+            else:
+                sub.append(rotation)
+            return
+    # No `(at ...)` node: field grammar puts it before effects, after the
+    # name/value atoms (and the optional `private` marker).
+    prefix = 2
+    if isinstance(prop_node[1], sexpdata.Symbol) and prop_node[1].value() == "private":
+        prefix = 3
+    prop_node.insert(
+        prefix, [sexpdata.Symbol("at"), round(float(x), 4), round(float(y), 4), rotation]
+    )
+
+
+def _clear_property_horizontal_justify(prop_node: list) -> None:
+    """Drop ``left``/``right`` from a property's ``(justify ...)`` flags.
+
+    KiCad's auto-placed Reference/Value are horizontally centred, which the
+    file expresses by omitting the horizontal flag.  Vertical flags (and
+    ``mirror``) are preserved.
+    """
+    for sub in prop_node:
+        if not (
+            isinstance(sub, list)
+            and len(sub) >= 2
+            and isinstance(sub[0], sexpdata.Symbol)
+            and sub[0].value() == "effects"
+        ):
+            continue
+        for index, effect in enumerate(sub):
+            if not (
+                isinstance(effect, list)
+                and len(effect) >= 1
+                and isinstance(effect[0], sexpdata.Symbol)
+                and effect[0].value() == "justify"
+            ):
+                continue
+            kept = [
+                token
+                for token in effect[1:]
+                if not (isinstance(token, sexpdata.Symbol) and token.value() in ("left", "right"))
+            ]
+            if kept:
+                effect[:] = [effect[0], *kept]
+            else:
+                del sub[index]
+            return
+
+
+def _place_symbol_fields(
+    sym_node: list,
+    lib_sym_raw: list,
+    rotation: int,
+    anchor: tuple[float, float],
+    unit: int = 1,
+    mirror: str | None = None,
+    body_style: int = 1,
+) -> None:
+    """Reposition Reference/Value above the rotated body, KiCad style.
+
+    The fields stay horizontal (angle ``0``) at every rotation.  Reference is
+    centred on the body's world-space X centre and sits ``FIELD_GAP`` above
+    the body's top edge; Value is ``_FIELD_VALUE_PITCH`` below Reference.
+    Both lose any horizontal ``justify`` flag so KiCad renders them centred.
+
+    *lib_sym_raw* is the library ``(symbol ...)`` node for *sym_node*'s
+    ``lib_id``; *anchor* is the member's world position, *unit* selects the
+    body to measure (multi-unit symbols place one body per unit), and
+    *body_style* selects the normal (1) or De Morgan (2) body.
+    """
+    anchor_x, anchor_y = float(anchor[0]), float(anchor[1])
+    bbox = _placed_world_bbox(
+        lib_sym_raw,
+        [(int(unit), anchor_x, anchor_y, int(round(rotation)), mirror)],
+        style=body_style,
+    )
+    if bbox is not None:
+        center_x = (float(bbox["min_x"]) + float(bbox["max_x"])) / 2.0
+        body_top = float(bbox["min_y"])
+    else:
+        # No drawable geometry: fall back to the anchor so the labels still
+        # sit above rather than at the old stale offset.
+        center_x = anchor_x
+        body_top = anchor_y
+    ref_y = body_top - FIELD_GAP
+    val_y = ref_y + _FIELD_VALUE_PITCH
+    for name, field_y in (("Reference", ref_y), ("Value", val_y)):
+        node = _property_node_by_name(sym_node, name)
+        if node is None:
+            continue
+        _set_property_at(node, center_x, field_y, 0)
+        _clear_property_horizontal_justify(node)
+
+
+def _reposition_symbol_fields(
+    raw_tree: list,
+    *,
+    old_x: float,
+    old_y: float,
+    old_rot: float,
+    new_x: float,
+    new_y: float,
+    new_rot: float,
+    lib_sym_raw: list,
+    unit: int,
+    body_style: int,
+    mirror: str | None = None,
+    reflow_fields: bool = True,
+) -> None:
+    """Move a placed symbol's fields to its new anchor and rotation.
+
+    Non-Reference/Value fields keep their offset from the anchor: they are
+    translated by ``(new - old)`` and, when the rotation changes, rotated in
+    the world frame by ``(new_rot - old_rot)``.  Reference/Value are re-placed
+    from the new body bbox when *reflow_fields* is true (the default);
+    otherwise they are translated like the other fields (pure moves keep the
+    old translate-only behaviour).
+    """
+    rotation_delta = (float(new_rot) - float(old_rot)) % 360.0
+    for child in raw_tree:
+        if not (
+            isinstance(child, list)
+            and len(child) >= 2
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "property"
+        ):
+            continue
+        prop_name = _property_name(child)
+        if reflow_fields and prop_name in ("Reference", "Value"):
+            continue
+        for sub in child[2:]:
+            if (
+                isinstance(sub, list)
+                and len(sub) >= 3
+                and isinstance(sub[0], sexpdata.Symbol)
+                and sub[0].value() == "at"
+            ):
+                rel_x = float(sub[1]) - float(old_x)
+                rel_y = float(sub[2]) - float(old_y)
+                if rotation_delta:
+                    rx, ry = _rotate_world_offset(rel_x, rel_y, rotation_delta)
+                else:
+                    rx, ry = rel_x, rel_y
+                sub[1] = round(float(new_x) + rx, 4)
+                sub[2] = round(float(new_y) + ry, 4)
+                break
+    if reflow_fields:
+        _place_symbol_fields(
+            raw_tree,
+            lib_sym_raw,
+            int(round(float(new_rot))),
+            (float(new_x), float(new_y)),
+            unit,
+            mirror,
+            body_style,
+        )
+
+
 def _build_placed_symbol(
     lib_id_str: str,
     x: float,
@@ -1654,6 +1885,7 @@ def _build_placed_symbol(
     project_name: str,
     lib_sym_raw: list,
     fields_autoplaced: bool = True,
+    body_style: int = 1,
 ) -> list:
     """
     Build the raw sexpdata list for one placed (symbol ...) entry.
@@ -1669,18 +1901,13 @@ def _build_placed_symbol(
     sch_uuid     : schematic top-level UUID (without leading "/")
     project_name : project name from .kicad_pro stem
     lib_sym_raw  : raw lib symbol list from extract_lib_symbol_raw()
+    body_style   : library body style (1 = normal, 2 = De Morgan)
     """
     sym_uuid = str(uuid.uuid4())
 
     # Collect library properties and build the Reference / Value entries first,
     # then the remaining properties.
     lib_props = _collect_lib_properties(lib_sym_raw)
-
-    # Compute Reference / Value positions using rotation-based base offsets.
-    # These match KiCad's native auto-placement style: fields appear beside the
-    # symbol body rather than overlapping it, regardless of placement rotation.
-    ref_dx, ref_dy = _rotate_offset(*_BASE_REF_OFFSET, rotation)
-    val_dx, val_dy = _rotate_offset(*_BASE_VAL_OFFSET, rotation)
 
     # Collect extra properties (Footprint, Datasheet, Description …),
     # rotating their library-relative offsets by the placement rotation.
@@ -1697,13 +1924,13 @@ def _build_placed_symbol(
         ):
             continue
         prop_x, prop_y, prop_rot = _get_property_at(parsed.tail)
-        pdx, pdy = _rotate_offset(prop_x, prop_y, rotation)
+        world_x, world_y = lib_point_to_world(prop_x, prop_y, x, y, rotation)
         extra_props.append(
             _build_property(
                 pname,
                 parsed.value,
-                x + pdx,
-                y + pdy,
+                world_x,
+                world_y,
                 prop_rot,
                 hide=parsed.is_private or (pname not in _STANDARD_VISIBLE_PROPERTIES),
                 do_not_autoplace=not fields_autoplaced,
@@ -1720,6 +1947,7 @@ def _build_placed_symbol(
         [sexpdata.Symbol("lib_id"), lib_id_str],
         [sexpdata.Symbol("at"), x, y, rotation],
         [sexpdata.Symbol("unit"), unit],
+        *([[sexpdata.Symbol("body_style"), body_style]] if body_style != 1 else []),
         [sexpdata.Symbol("exclude_from_sim"), sexpdata.Symbol("no")],
         [sexpdata.Symbol("in_bom"), sexpdata.Symbol("yes")],
         [sexpdata.Symbol("on_board"), sexpdata.Symbol("yes")],
@@ -1733,10 +1961,9 @@ def _build_placed_symbol(
         _build_property(
             "Reference",
             reference,
-            x + ref_dx,
-            y + ref_dy,
+            x,
+            y,
             0,
-            justify="left",
             do_not_autoplace=not fields_autoplaced,
             hide=reference.startswith("#"),
             private=False,
@@ -1744,10 +1971,9 @@ def _build_placed_symbol(
         _build_property(
             "Value",
             value,
-            x + val_dx,
-            y + val_dy,
+            x,
+            y,
             0,
-            justify="left",
             do_not_autoplace=not fields_autoplaced,
             private=False,
         ),
@@ -1781,6 +2007,11 @@ def _build_placed_symbol(
             ],
         ]
     )
+
+    # Position Reference/Value from the rotated body bbox rather than a
+    # constant offset; KiCad keeps the text horizontal and centred above the
+    # body at every placement rotation.
+    _place_symbol_fields(entry, lib_sym_raw, rotation, (x, y), unit, body_style=body_style)
 
     return entry
 
@@ -5577,17 +5808,19 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
 
             for sym in units:
                 at = sym.at.value
-                old_x = at[0]
-                old_y = at[1]
+                old_x = float(at[0])
+                old_y = float(at[1])
                 new_x = old_x + delta_x
                 new_y = old_y + delta_y
                 old_rot = at[2] if len(at) > 2 else 0
                 new_rot = (old_rot + rotation) % 360 if rotation is not None else old_rot
-                dx = new_x - old_x
-                dy = new_y - old_y
-                sym.at.value = [new_x, new_y, new_rot]
-                # Shift every property's (at x y rot) by the same delta so
-                # Reference/Value and other field labels move with the symbol.
+                rotation_delta = float(rotation) if rotation is not None else 0.0
+                sym.at.value = _placement_at_value(at, new_x, new_y, new_rot)
+                # Translate every property, and when the symbol rotates,
+                # rotate the non-Reference/Value offsets around the anchor so
+                # those fields stay attached to their side of the body.
+                # Reference/Value are repositioned from the rotated body bbox
+                # below, matching KiCad's horizontal, centred-above placement.
                 # Also ensure fields_autoplaced is set so KiCad's GUI knows
                 # to reflow fields if the user manually opens the file.
                 try:
@@ -5598,23 +5831,10 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                             isinstance(child, list)
                             and len(child) >= 2
                             and isinstance(child[0], sexpdata.Symbol)
+                            and child[0].value() == "fields_autoplaced"
                         ):
-                            tag = child[0].value()
-                            if tag == "fields_autoplaced":
-                                child[1] = sexpdata.Symbol("yes")
-                                fa_found = True
-                            elif tag == "property":
-                                # Shift the (at px py rot) sub-node
-                                for sub in child[2:]:
-                                    if (
-                                        isinstance(sub, list)
-                                        and len(sub) >= 3
-                                        and isinstance(sub[0], sexpdata.Symbol)
-                                        and sub[0].value() == "at"
-                                    ):
-                                        sub[1] = round(float(sub[1]) + dx, 4)
-                                        sub[2] = round(float(sub[2]) + dy, 4)
-                                        break
+                            child[1] = sexpdata.Symbol("yes")
+                            fa_found = True
                     if not fa_found:
                         fa_node = [sexpdata.Symbol("fields_autoplaced"), sexpdata.Symbol("yes")]
                         uuid_idx = next(
@@ -5629,6 +5849,30 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                             len(raw_tree),
                         )
                         raw_tree.insert(uuid_idx, fa_node)
+
+                    unit_no, body_style = _raw_placement_unit_style(raw_tree)
+                    try:
+                        mv = sym.mirror.value
+                        mirror_val = mv.value() if hasattr(mv, "value") else mv
+                    except AttributeError:
+                        mirror_val = None
+                    lib_raw = (
+                        _cached_lib_symbol_raw(sch, sym.lib_id.value) if rotation_delta else None
+                    )
+                    _reposition_symbol_fields(
+                        raw_tree,
+                        old_x=old_x,
+                        old_y=old_y,
+                        old_rot=old_rot,
+                        new_x=new_x,
+                        new_y=new_y,
+                        new_rot=new_rot,
+                        lib_sym_raw=lib_raw if lib_raw is not None else [],
+                        unit=unit_no,
+                        body_style=body_style,
+                        mirror=mirror_val,
+                        reflow_fields=bool(rotation_delta),
+                    )
                 except Exception:
                     log.debug(
                         "Failed to insert field_autoplace node, symbol position still applied"
@@ -5668,7 +5912,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                         except AttributeError:
                             mirror_val = None
                         placements.append((unit_no, float(at[0]), float(at[1]), rot, mirror_val))
-                    body_bbox = _placed_world_bbox(lib_raw, placements)
+                    body_style = _raw_placement_unit_style(units[0]._pv._tree)[1]
+                    body_bbox = _placed_world_bbox(lib_raw, placements, style=body_style)
             except Exception:
                 body_bbox = None
             position_adjusted = overlap_adjusted or grid_snapped

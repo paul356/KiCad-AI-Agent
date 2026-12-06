@@ -468,14 +468,29 @@ class TestFlipFootprint:
         )
 
     def test_rotate_then_flip_updates_text_and_pad_angles(self, tools, board_copy):
-        """C1 rotated 90 -> 45 (text 315, pad 315), then flipped.
+        """C1 at 90 -> 45 advances mixed text/pad angles, then flips them.
 
-        Flip rules: text (180 - 315) % 180 = 45, pad (180 - 315) % 360 = 225.
+        Text starts at 30 and pads at 100: both receive the -45 footprint
+        delta (30 -> 345, 100 -> 55).  Flip then gives text
+        (180 - 345) % 180 = 15 and pads (180 - 55) % 360 = 125.  The
+        different moduli are only distinguishable with distinct input angles.
         """
         from kcaa.utils.pcb_footprint_utils import set_fp_at
 
         data = load_pcb(board_copy)
-        set_fp_at(find_footprint(data, "C1"), 20.0, 30.0, 45.0)
+        fp = find_footprint(data, "C1")
+        for child in fp:
+            if not (isinstance(child, list) and child):
+                continue
+            tag = str(child[0])
+            at = _child(child, "at")
+            if at is None:
+                continue
+            if tag == "pad":
+                at[3:] = [100]
+            elif tag == "property" and str(child[1]) == "Reference":
+                at[3:] = [30]
+        set_fp_at(fp, 20.0, 30.0, 45.0)
         save_pcb(board_copy, data)
 
         result = _run(tools["flip_footprint"](pcb_path=board_copy, reference="C1", ctx=None))
@@ -483,8 +498,8 @@ class TestFlipFootprint:
 
         fp = find_footprint(load_pcb(board_copy), "C1")
         ref_at = _child(_property(fp, "Reference"), "at")
-        assert (float(ref_at[1]), float(ref_at[2]), float(ref_at[3])) == (50.0, -10.0, 45.0)
-        assert _pad_ats(fp) == [(-0.5, 0.0, 225.0), (0.5, 0.0, 225.0)]
+        assert (float(ref_at[1]), float(ref_at[2]), float(ref_at[3])) == (50.0, -10.0, 15.0)
+        assert _pad_ats(fp) == [(-0.5, 0.0, 125.0), (0.5, 0.0, 125.0)]
 
     def test_existing_justify_kept_and_mirror_appended(self, tools, board_copy):
         data = load_pcb(board_copy)
@@ -1290,3 +1305,74 @@ class TestSideAwareCollisions:
             {"ref": "A", "push_dx": 0.0, "push_dy": pytest.approx(1.27)},
             {"ref": "B", "push_dx": 0.0, "push_dy": pytest.approx(-1.27)},
         ]
+
+
+class TestFootprintTextAngleTracksRotation:
+    """KiCad 10 stores footprint text angles that advance by the same delta.
+
+    The position of a field is footprint-local, but its ``at`` angle is
+    absolute; rotating the footprint therefore rotates its text by +delta,
+    exactly like a pad.  Regression for #380's PCB half.
+    """
+
+    @staticmethod
+    def _reference_angle(path: str, reference: str) -> tuple[float, float]:
+        fp = find_footprint(load_pcb(path), reference)
+        ref_at = _child(_property(fp, "Reference"), "at")
+        return get_fp_at(fp)[2], float(ref_at[3])
+
+    def test_set_fp_at_45_serializes_text_angle_equal_to_footprint(self, board_copy):
+        from kcaa.utils.pcb_footprint_utils import set_fp_at
+
+        data = load_pcb(board_copy)
+        set_fp_at(find_footprint(data, "R1"), 10.0, 20.0, 45.0)
+        save_pcb(board_copy, data)
+
+        fp_rot, ref_rot = self._reference_angle(board_copy, "R1")
+        assert fp_rot == 45.0
+        assert ref_rot == 45.0
+        assert _pad_ats(find_footprint(load_pcb(board_copy), "R1")) == [
+            (-0.5, 0.0, 45.0),
+            (0.5, 0.0, 45.0),
+        ]
+
+    def test_set_fp_at_90_serializes_text_angle_equal_to_footprint(self, board_copy):
+        from kcaa.utils.pcb_footprint_utils import set_fp_at
+
+        data = load_pcb(board_copy)
+        set_fp_at(find_footprint(data, "R1"), 10.0, 20.0, 90.0)
+        save_pcb(board_copy, data)
+
+        fp_rot, ref_rot = self._reference_angle(board_copy, "R1")
+        assert fp_rot == 90.0
+        assert ref_rot == 90.0
+
+    def test_mixed_text_and_pad_angles_advance_independently(self, board_copy):
+        """Text and pads each add +delta to their own starting angle."""
+        from kcaa.utils.pcb_footprint_utils import set_fp_at
+
+        data = load_pcb(board_copy)
+        fp = find_footprint(data, "R1")
+        _child(_property(fp, "Reference"), "at")[3:] = [30]
+        for child in fp:
+            if isinstance(child, list) and child and str(child[0]) == "pad":
+                _child(child, "at")[3:] = [100]
+        set_fp_at(fp, 10.0, 20.0, 45.0)
+        save_pcb(board_copy, data)
+
+        fp = find_footprint(load_pcb(board_copy), "R1")
+        ref_at = _child(_property(fp, "Reference"), "at")
+        assert float(ref_at[3]) == 75.0
+        assert _pad_ats(fp) == [(-0.5, 0.0, 145.0), (0.5, 0.0, 145.0)]
+
+    def test_successive_rotations_accumulate_text_angle(self, board_copy):
+        from kcaa.utils.pcb_footprint_utils import set_fp_at
+
+        for rotation in (45.0, 90.0, 135.0):
+            data = load_pcb(board_copy)
+            set_fp_at(find_footprint(data, "R1"), 10.0, 20.0, rotation)
+            save_pcb(board_copy, data)
+
+        fp_rot, ref_rot = self._reference_angle(board_copy, "R1")
+        assert fp_rot == 135.0
+        assert ref_rot == 135.0
