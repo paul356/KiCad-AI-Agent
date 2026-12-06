@@ -45,7 +45,7 @@ tools: [list_zones, add_zone, delete_zone, refill_zones]
 - `add_zone` validates that the layer exists in the PCB file's layer declarations.
   Pass a layer name from `get_board_info` → `layer_names` or `list_zones` output.
 - For copper-pour zones, `net_name` is resolved against both the top-level net table
-  and footprint pad net references (handles KiCad 9/10 boards that omit the net table).
+  and footprint pad net references (handles KiCad 10 boards that omit the net table).
 - `refill_zones` must be called when KiCad is running with the PCB open. If no board
   is open, it returns `success: false` with an error.
 - `delete_zone` looks up the zone by UUID. If the UUID is not found, it returns
