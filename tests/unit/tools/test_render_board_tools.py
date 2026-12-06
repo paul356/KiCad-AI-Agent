@@ -989,6 +989,10 @@ class TestTextVariableExpansion:
             "\t\t(at 10 20)\n"
             '\t\t(property "Reference" "R7")\n'
             '\t\t(property "Value" "10k")\n'
+            '\t\t(fp_text reference "LEGACY_REF" (at 0 -3) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text value "LEGACY_VAL" (at 0 3) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
             '\t\t(fp_text user "${REFERENCE}" (at 0 -1) (layer "F.SilkS")'
             " (effects (font (size 1 1))))\n"
             '\t\t(fp_text user "${VALUE}" (at 0 1) (layer "F.SilkS")'
@@ -1002,6 +1006,43 @@ class TestTextVariableExpansion:
         board = parse_board(str(board_path))
         labels = {t["label"] for t in board.texts if t["text_kind"] == "user"}
         assert labels == {"R7", "10k", "CUSTOM"}
+        all_labels = {t["label"] for t in board.texts}
+        assert "LEGACY_REF" not in all_labels
+        assert "LEGACY_VAL" not in all_labels
+
+    def test_fp_text_user_expands_to_defaults_without_properties(self, tmp_path):
+        """Without property nodes the variables use their defaults; legacy
+        ``fp_text reference``/``value`` text is not used as a fallback."""
+        board_path = tmp_path / "legacy_only.kicad_pcb"
+        board_path.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(31 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R7"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 10 20)\n"
+            '\t\t(fp_text reference "LEGACY_REF" (at 0 -3) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text value "LEGACY_VAL" (at 0 3) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "${REFERENCE}" (at 0 -1) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "${VALUE}" (at 0 1) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        board = parse_board(str(board_path))
+        user_labels = {t["label"] for t in board.texts if t["text_kind"] == "user"}
+        assert user_labels == {"?", ""}
+        all_labels = {t["label"] for t in board.texts}
+        assert "LEGACY_REF" not in all_labels
+        assert "LEGACY_VAL" not in all_labels
 
 
 class TestToolRegistration:
