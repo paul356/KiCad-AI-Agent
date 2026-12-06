@@ -37,9 +37,6 @@ _WALL_BOARD = """(kicad_pcb
 \t\t(31 "B.Cu" signal)
 \t\t(44 "Edge.Cuts" user)
 \t)
-\t(net 0 "")
-\t(net 1 "VCC")
-\t(net 2 "GND")
 \t(footprint "R"
 \t\t(layer "F.Cu")
 \t\t(at 30.0 30.0 0.0)
@@ -48,7 +45,7 @@ _WALL_BOARD = """(kicad_pcb
 \t\t\t(at -0.5 0.0)
 \t\t\t(size 0.5 0.5)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 1 "VCC")
+\t\t\t(net "VCC")
 \t\t)
 \t)
 \t(footprint "C"
@@ -59,7 +56,7 @@ _WALL_BOARD = """(kicad_pcb
 \t\t\t(at 0.0 0.0)
 \t\t\t(size 0.5 0.5)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 1 "VCC")
+\t\t\t(net "VCC")
 \t\t)
 \t)
 \t(footprint "U"
@@ -70,7 +67,7 @@ _WALL_BOARD = """(kicad_pcb
 \t\t\t(at 0.0 0.0)
 \t\t\t(size 2.0 40.0)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 2 "GND")
+\t\t\t(net "GND")
 \t\t)
 \t)
 \t(gr_rect
@@ -214,25 +211,23 @@ def _synthetic_board(path, footprints: int, tracks: int) -> None:
         '(kicad_pcb\n\t(version 20260206)\n\t(generator "synthetic")\n',
         '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(31 "B.Cu" signal)\n'
         '\t\t(44 "Edge.Cuts" user)\n\t)\n',
-        '\t(net 0 "")\n\t(net 1 "VCC")\n\t(net 2 "GND")\n',
     ]
     for i in range(footprints):
         x = 10.0 + (i % 20) * 9.0
         y = 10.0 + (i // 20) * 9.0
-        net = 1 if i < 2 else 2
-        name = "VCC" if net == 1 else "GND"
+        name = "VCC" if i < 2 else "GND"
         parts.append(
             f'\t(footprint "R"\n\t\t(layer "F.Cu")\n\t\t(at {x} {y} 0.0)\n'
             f'\t\t(property "Reference" "R{i:03d}")\n'
             f'\t\t(pad "1" smd rect\n\t\t\t(at 0 0)\n\t\t\t(size 0.5 0.5)\n'
-            f'\t\t\t(layers "F.Cu" "F.Mask")\n\t\t\t(net {net} "{name}")\n\t\t)\n\t)\n'
+            f'\t\t\t(layers "F.Cu" "F.Mask")\n\t\t\t(net "{name}")\n\t\t)\n\t)\n'
         )
     for i in range(tracks):
         y = 100.0 + (i % 20) * 1.0
         x = 5.0 + (i * 37 % 150)
         parts.append(
             f"\t(segment (start {x} {y}) (end {x + 1.0} {y}) (width 0.25) "
-            f'(layer "F.Cu") (net 2 "GND"))\n'
+            f'(layer "F.Cu") (net "GND"))\n'
         )
     parts.append(
         "\t(gr_rect\n\t\t(start 0.0 0.0)\n\t\t(end 200.0 130.0)\n"
@@ -286,3 +281,18 @@ def test_world_model_checkpoints_scale_with_obstacle_count(tmp_path) -> None:
 
     assert large_token.checks >= len(large_model.obstacles) // 64
     assert large_token.checks > small_token.checks
+
+
+def test_cancel_pns_returns_within_budget(wall_board) -> None:
+    """Small non-A* route: cancel-to-return stays under 150 ms."""
+    token = CancelToken()
+    timer = threading.Timer(0.005, token.cancel)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(RouteCancelled):
+            auto_route_pair(_req(wall_board, "pns"), cancel=token)
+    finally:
+        timer.cancel()
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.150, f"PNS cancel-to-return took {elapsed * 1000:.0f} ms"

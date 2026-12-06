@@ -52,10 +52,12 @@ from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
 
-# Board I/O (load + fingerprint) must not queue behind second-long routing
-# jobs in the asyncio default executor.  Four slots cover a sub-second board
-# load plus millisecond fingerprints from concurrent sessions without
-# serialising several write paths behind one long parse.
+# Board I/O (load + fingerprint) must not queue behind long routing jobs in
+# the asyncio default executor.  Four slots allow four concurrent board I/O
+# operations; further requests queue.  A typical load is sub-second, but a
+# node-dense board can take seconds, so four 1 s loads make a fifth
+# fingerprint wait ~1 s (same-board retry ~2.2 s); this is the deliberate
+# cap, not an unbounded pool.
 _BOARD_IO_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="board-io")
 
 # Module-level indirection so tests can intercept routing offloads without
@@ -279,10 +281,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             try:
                 # CPU-bound routing (and failure-evidence rendering) runs on
                 # a worker thread so a long route cannot stall the event
-                # loop.  The write path below stays on the loop: it only
-                # takes milliseconds and keeping it there preserves the
-                # existing single-threaded serialization of every
-                # board-writing tool.
+                # loop.  The write path below reads the board and hashes it
+                # in the board-io pool, but save_pcb still runs on the loop
+                # and blocks it (tens of ms on small boards; seconds on a
+                # node-dense board) — the pre-existing single-threaded
+                # write serialization for every board-writing tool.
                 route_future = asyncio.ensure_future(
                     _to_thread(_route_with_lock, req, cancel, owner)
                 )
@@ -1649,11 +1652,14 @@ class _RouteLockOwner:
 def _load_with_identity_sync(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
     """Load the board and fingerprint the file in the same worker call.
 
-    Order is load-then-hash on purpose: the hash must describe the bytes
-    that were parsed.  If the file changes after the load, the hash sees
-    the new bytes, mismatches the snapshot, and the route is rejected; a
-    hash-then-load order would instead accept stale geometry for a newer
-    file.  When the file does not change, both reads see identical bytes.
+    Order is load-then-hash on purpose: the hash should describe the bytes
+    that were parsed.  If the file changes after the load, the hash normally
+    sees the new bytes, mismatches the snapshot, and the route is rejected;
+    a hash-then-load order would instead accept stale geometry for a newer
+    file.  Caveat: an atomic ``os.replace`` that lands after this hash's
+    ``open()`` but before its read completes can leave the hash reading the
+    old inode, so the digest still matches the pre-edit snapshot.  That is
+    the same known final-read window documented in ``docs/pcb-routing.md``.
     """
     data = load_pcb(pcb_path)
     return data, _board_identity(pcb_path)
@@ -1666,7 +1672,7 @@ async def _load_with_identity(pcb_path: str) -> tuple[list, tuple[int, str] | No
 
 
 async def _identify_board(pcb_path: str) -> tuple[int, str] | None:
-    """Compute the board fingerprint in the dedicated identity pool."""
+    """Compute the board fingerprint in the dedicated board-I/O pool."""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_BOARD_IO_EXECUTOR, _board_identity, pcb_path)
 

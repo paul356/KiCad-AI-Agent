@@ -172,8 +172,9 @@ segments/arcs/vias, apply shoves, and save with the usual `.bak`.
 `load_pcb` and the load-time fingerprint run together in the dedicated
 **board-I/O pool** (`board-io`, `max_workers=4`; `_load_with_identity`:
 load first, then hash the file).  This pool is separate from the routing
-default executor: a finished route must not queue its sub-second board
-load behind other sessions' long routes.  The per-board lock is held
+default executor: a finished route must not queue its typical
+(sub-second to a few seconds) board load behind other sessions' long
+routes.  The per-board lock is held
 across the whole write path.
 
 The pre-load fingerprint awaits are **early-exit checks only**: another
@@ -191,13 +192,16 @@ node counts are top-level S-expression nodes):
 
 | board | nodes | `load_pcb` | `save_pcb` | final hash |
 |---|---:|---|---|---|
-| test fixture (5 KB) | 13 | 1.8-7.4 ms | 28-69 ms | 0.05-0.10 ms |
-| real board (474 KB / 463 KiB) | 421 | 171-266 ms | 234-266 ms (ZFS) | 1.06-1.25 ms |
-| synthetic (6.1 MB) | 70,013 | 3.33-3.48 s | 4.08-4.40 s | 14.7-15.3 ms |
+| test fixture (5 KB, in-repo) | 13 | 1.8-7.4 ms | 10.5-150.7 ms | 0.05-0.10 ms |
+| real board (474 KB / 463 KiB, external) | 421 | 171-266 ms | 234-266 ms (ZFS) | 1.06-1.25 ms |
+| synthetic (6.1 MB, generated) | 70,013 | 3.33-3.48 s | 4.08-4.40 s | 14.7-15.3 ms |
 
-`save_pcb` is filesystem-sensitive: the 474 KB board measured 234-266 ms
-on ZFS and 322-342 ms on ext4; treat these as observed ranges, not fixed
-promises.  `load_pcb` runs in the board-I/O pool; `save_pcb` still runs on
+The fixture row is reproducible from this repo.  The 474 KB row is an
+external real board and the 6.1 MB row is a generated 70k-segment board;
+they are not in the test fixtures.  `save_pcb` is filesystem- and
+fsync-jitter-sensitive: the fixture ranged 10.5-150.7 ms, and the 474 KB
+board measured 234-266 ms on ZFS vs 322-342 ms on ext4.  Treat these as
+observed ranges, not fixed promises.  `load_pcb` runs in the board-I/O pool; `save_pcb` still runs on
 the event loop (pre-existing behaviour), and the final hash shares that
 synchronous segment, so the loop stall at the write is the final-hash time
 plus the save time — e.g. roughly 4.1-4.4 s for the 6.1 MB synthetic
@@ -254,8 +258,13 @@ Checkpoint budget by path (same 4-core machine, under load):
 * Board-sized 0.1 mm `shortcut_path` / `snap_to_45_path_safe`: first
   checkpoint 0 ms, adjacent max **19.4-20.4 ms** (measured with a
   780 mm-long obstacle on the board-sized fixture; still <50 ms).
-* The 150 ms budget regression test covers an adjacent-pad route across
-  a board-sized bbox; it does **not** cover A*.
+* These are measured values and regression guards, not universal SLOs:
+  `test_route_cancel_budget.py` enforces `max_gap < 150 ms` only for an
+  adjacent-pad route across a board-sized bbox, and
+  `test_cancel_pns_returns_within_budget` enforces cancel-to-return
+  `< 150 ms` for a small PNS route.  A* is not covered by either budget;
+  large A* keeps the ~0.2 s resize stalls / up to ~0.65-0.70 s delay
+  described below.
 * A* search larger than ~1 M expanded states: a CPython dict/set resize
   inside one expansion stalls a single iteration for **~0.2 s
   (measured 188-197 ms)**; with several resizes the worst observed

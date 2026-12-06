@@ -762,3 +762,51 @@ def test_final_check_catches_write_after_assembly(monkeypatch, tools, board_copy
     assert result.get("error") == "board changed during routing; nothing written"
     assert marker in open(board_copy, "rb").read()
     assert set(glob.glob(board_copy + "*.bak")) == backups_before
+
+
+def test_no_await_between_final_check_and_save(monkeypatch, tools, board_copy):
+    """The final check and save_pcb must stay in one synchronous segment.
+
+    A writer coroutine is made runnable from inside the final check (the
+    event is set on the loop thread).  With no await it runs only after
+    save_pcb, so its marker survives; inserting an await before save lets
+    it write first and the save overwrites it.
+    """
+    import kcaa.tools.pcb_routing_tools as routing_tools
+
+    real_identity = routing_tools._board_identity
+    marker = b"\n; post-final-check marker\n"
+    state: dict = {}
+
+    def hooked_identity(path):
+        digest = real_identity(path)
+        if threading.get_ident() == state["loop_ident"]:
+            state["final_ready"].set()
+        return digest
+
+    monkeypatch.setattr(routing_tools, "_board_identity", hooked_identity)
+
+    def fake(req, *, cancel=None):
+        return RouteResult()
+
+    _patch(monkeypatch, fake)
+
+    async def scenario():
+        state["loop_ident"] = threading.get_ident()
+        state["final_ready"] = asyncio.Event()
+
+        async def writer():
+            await state["final_ready"].wait()
+            with open(board_copy, "ab") as fh:
+                fh.write(marker)
+
+        writer_task = asyncio.create_task(writer())
+        raw = await asyncio.wait_for(_call(tools, board_copy, dry_run=False), 3.0)
+        await asyncio.wait_for(writer_task, 1.0)
+        return raw
+
+    result = _payload(asyncio.run(scenario()))
+    assert "error" not in result
+    assert marker in open(board_copy, "rb").read(), (
+        "writer ran between the final check and save_pcb"
+    )
