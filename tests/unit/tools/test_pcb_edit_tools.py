@@ -1,7 +1,9 @@
 """Unit tests for kcaa/tools/pcb_edit_tools.py."""
 
 import asyncio
+import math
 import os
+from pathlib import Path
 import shutil
 
 import pytest
@@ -30,9 +32,22 @@ def _get_tools() -> dict:
     return mock.tools
 
 
+def _get_query_tools() -> dict:
+    from kcaa.tools.pcb_query_tools import register_pcb_query_tools
+
+    mock = _MockMCP()
+    register_pcb_query_tools(mock)
+    return mock.tools
+
+
 @pytest.fixture(scope="module")
 def tools():
     return _get_tools()
+
+
+@pytest.fixture(scope="module")
+def query_tools():
+    return _get_query_tools()
 
 
 @pytest.fixture
@@ -41,6 +56,18 @@ def board_copy(tmp_path):
     dest = tmp_path / "test_board.kicad_pcb"
     shutil.copy(BOARD_FIXTURE, dest)
     return str(dest)
+
+
+@pytest.fixture
+def rotated_board_copy(board_copy):
+    """Board copy with the R1 footprint rotated 30 degrees."""
+    path = Path(board_copy)
+    text = path.read_text(encoding="utf-8")
+    anchor = '(uuid "25e4feac-4d06-4d8a-a744-fb1de2e77c9b")\n\t\t(at 10 20)'
+    replacement = '(uuid "25e4feac-4d06-4d8a-a744-fb1de2e77c9b")\n\t\t(at 10 20 30)'
+    assert anchor in text
+    path.write_text(text.replace(anchor, replacement), encoding="utf-8")
+    return board_copy
 
 
 def _run(coro):
@@ -431,3 +458,462 @@ class TestSetFootprintProperty:
         )
         assert node is not None
         assert _fp_property_is_hidden(node) is True
+
+
+# ---------------------------------------------------------------------------
+# set_footprint_text
+# ---------------------------------------------------------------------------
+
+
+def _reference_field_text(board_path: str) -> str:
+    """Return the saved disk text of R1's Reference property node."""
+    text = Path(board_path).read_text(encoding="utf-8")
+    start = text.index('(property "Reference" "R1"')
+    end = text.index('(property "Value"', start)
+    return text[start:end]
+
+
+def _read_text_item(query_tools, board_path: str, reference: str, field: str) -> dict:
+    result = _run(
+        query_tools["get_footprint_text"](pcb_path=board_path, references=[reference], ctx=None)
+    )
+    return next(item for item in result["items"] if item["field"] == field)
+
+
+class TestSetFootprintText:
+    def test_writes_geometry_and_style(self, tools, query_tools, board_copy):
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[
+                    {
+                        "reference": "R1",
+                        "field": "Reference",
+                        "size_mm": 0.6,
+                        "thickness_mm": 0.08,
+                        "relative_x": 0.0,
+                        "relative_y": -1.2,
+                        "rotation_deg": 90.0,
+                        "justify": ["left"],
+                    }
+                ],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert result["applied_count"] == 1
+        assert result["failure_count"] == 0
+        assert "previous" in result["results"][0]
+        assert "changed" not in result["results"][0]
+        assert result["results"][0]["previous"]["size_mm"] == pytest.approx(1.27)
+
+        node_text = _reference_field_text(board_copy)
+        assert "(at 0 -1.2 90)" in node_text
+        assert "(font (size 0.6 0.6) (thickness 0.08))" in node_text
+        assert "(justify left)" in node_text
+        assert "02704fc9-d532-4733-8318-063d4f6fcdc7" in node_text
+
+        item = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        assert item["size_mm"] == pytest.approx(0.6)
+        assert item["size_width_mm"] == pytest.approx(0.6)
+        assert item["thickness_mm"] == pytest.approx(0.08)
+        assert item["relative_x"] == pytest.approx(0.0)
+        assert item["relative_y"] == pytest.approx(-1.2)
+        assert item["x"] == pytest.approx(10.0)
+        assert item["y"] == pytest.approx(18.8)
+        assert item["rotation_deg"] == pytest.approx(90.0)
+        assert item["justify"] == ["left"]
+        assert item["mirrored"] is False
+
+    def test_zero_thickness_and_empty_justify_remove_tokens(self, tools, query_tools, board_copy):
+        _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[
+                    {
+                        "reference": "R1",
+                        "thickness_mm": 0.08,
+                        "justify": ["left"],
+                    }
+                ],
+                ctx=None,
+            )
+        )
+        node_text = _reference_field_text(board_copy)
+        assert "(thickness 0.08)" in node_text
+        assert "(justify left)" in node_text
+
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "thickness_mm": 0, "justify": []}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        node_text = _reference_field_text(board_copy)
+        assert "(thickness" not in node_text
+        assert "(justify" not in node_text
+        item = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        assert item["thickness_mm"] == pytest.approx(0.0)
+        assert item["justify"] == []
+
+    def test_visibility_toggle_hide_marker(self, tools, query_tools, board_copy):
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "visible": False}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        node_text = _reference_field_text(board_copy)
+        assert "(hide yes)" in node_text
+        assert node_text.index("(layer ") < node_text.index("(hide yes)")
+        assert node_text.index("(hide yes)") < node_text.index("(uuid ")
+        assert _read_text_item(query_tools, board_copy, "R1", "Reference")["visible"] is False
+
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "visible": True}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        node_text = _reference_field_text(board_copy)
+        assert "(hide yes)" not in node_text
+        assert _read_text_item(query_tools, board_copy, "R1", "Reference")["visible"] is True
+
+    def test_visibility_is_idempotent(self, tools, board_copy):
+        # Normalize the saved layout first so byte comparisons reflect the
+        # visibility operation, not the initial pretty-printed fixture.
+        _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "thickness_mm": 0}],
+                ctx=None,
+            )
+        )
+        before_visible = _reference_field_text(board_copy)
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "visible": True}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert _reference_field_text(board_copy) == before_visible
+
+        _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "visible": False}],
+                ctx=None,
+            )
+        )
+        hidden_node = _reference_field_text(board_copy)
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "visible": False}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert _reference_field_text(board_copy) == hidden_node
+
+    def test_absolute_position_on_rotated_footprint(self, tools, query_tools, rotated_board_copy):
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=rotated_board_copy,
+                items=[{"reference": "R1", "x": 12.0, "y": 18.0}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+
+        item = _read_text_item(query_tools, rotated_board_copy, "R1", "Reference")
+        theta = math.radians(30.0)
+        offset_x = 12.0 - 10.0
+        offset_y = 18.0 - 20.0
+        expected_dx = offset_x * math.cos(theta) - offset_y * math.sin(theta)
+        expected_dy = offset_x * math.sin(theta) + offset_y * math.cos(theta)
+        assert item["relative_x"] == pytest.approx(expected_dx)
+        assert item["relative_y"] == pytest.approx(expected_dy)
+        assert item["x"] == pytest.approx(12.0)
+        assert item["y"] == pytest.approx(18.0)
+
+    def test_only_target_field_changes(self, tools, query_tools, board_copy):
+        before = _run(query_tools["get_footprint_text"](pcb_path=board_copy, ctx=None))["items"]
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "field": "Reference", "size_mm": 0.5}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        after = _run(query_tools["get_footprint_text"](pcb_path=board_copy, ctx=None))["items"]
+
+        before_by_key = {(item["reference"], item["field"]): item for item in before}
+        after_by_key = {(item["reference"], item["field"]): item for item in after}
+        assert set(before_by_key) == set(after_by_key)
+        for key, item in before_by_key.items():
+            if key == ("R1", "Reference"):
+                assert after_by_key[key]["size_mm"] == pytest.approx(0.5)
+            else:
+                assert after_by_key[key] == item
+
+    def test_partial_apply_keeps_writing_valid_items(self, tools, query_tools, board_copy):
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[
+                    {"reference": "R1", "field": "Reference", "size_mm": 0.5},
+                    {"reference": "U99", "size_mm": 0.5},
+                    {"reference": "R1", "field": "NoSuchField", "size_mm": 0.5},
+                ],
+                ctx=None,
+            )
+        )
+        assert result["success"] is False
+        assert result["applied_count"] == 1
+        assert result["failure_count"] == 2
+        assert "error" in result["results"][1]
+        assert result["results"][1]["reference"] == "U99"
+        assert result["results"][1]["field"] == "Reference"
+        assert "get_footprint_text" in result["results"][2]["error"]
+        assert result["results"][2]["reference"] == "R1"
+        assert result["results"][2]["field"] == "NoSuchField"
+        assert result["backup_path"] is not None
+        assert os.path.isfile(result["backup_path"])
+        item = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        assert item["size_mm"] == pytest.approx(0.5)
+
+    def test_all_failures_do_not_write(self, tools, board_copy):
+        before = Path(board_copy).read_bytes()
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "U99", "size_mm": 0.5}],
+                ctx=None,
+            )
+        )
+        assert result["applied_count"] == 0
+        assert result["backup_path"] is None
+        assert Path(board_copy).read_bytes() == before
+        assert not os.path.exists(board_copy + ".bak")
+
+    @pytest.mark.parametrize(
+        "items,match",
+        [
+            ([{"reference": "R1", "size_mm": 0.5, "bogus": 1}], "bogus"),
+            ([{"reference": "R1", "x": 1.0, "relative_y": 0.0}], "must not mix"),
+            ([{"reference": "R1", "field": "Reference"}], "at least one"),
+            (
+                [{"reference": "R1", "justify": ["left", "right"]}],
+                "both 'left' and 'right'",
+            ),
+            ([{"reference": "R1", "justify": ["diagonal"]}], "invalid justify flags"),
+            ([{"reference": "R1", "size_mm": 0}], "size_mm must be > 0"),
+            (
+                [
+                    {"reference": "R1", "size_mm": 0.5},
+                    {"reference": "R1", "field": "reference", "size_mm": 0.6},
+                ],
+                "duplicate",
+            ),
+            (
+                [{"reference": "R1", "justify": ["top", "bottom"]}],
+                "both 'top' and 'bottom'",
+            ),
+            ([{"reference": "R1", "thickness_mm": -0.1}], "thickness_mm must be >= 0"),
+            ([{"reference": "R1", "visible": "no"}], "visible must be a boolean"),
+            (
+                [{"reference": "R1", "size_mm": float("nan")}],
+                "size_mm must be a finite number",
+            ),
+            ([{"reference": "R1", "x": float("inf")}], "x must be a finite number"),
+        ],
+    )
+    def test_rejects_invalid_batch_without_writing(self, tools, board_copy, items, match):
+        before = Path(board_copy).read_bytes()
+        result = _run(tools["set_footprint_text"](pcb_path=board_copy, items=items, ctx=None))
+        assert "error" in result, result
+        assert match in result["error"]
+        if "bogus" in items[0]:
+            assert "Valid:" in result["error"]
+        assert Path(board_copy).read_bytes() == before
+
+    def test_justify_left_and_mirror(self, tools, query_tools, board_copy):
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "justify": ["left", "mirror"]}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert "(justify left mirror)" in _reference_field_text(board_copy)
+        item = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        assert item["justify"] == ["left", "mirror"]
+        assert item["mirrored"] is True
+
+    def test_size_width_only_preserves_height(self, tools, query_tools, board_copy):
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "size_width_mm": 1.45}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert "(size 1.27 1.45)" in _reference_field_text(board_copy)
+        item = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        assert item["size_mm"] == pytest.approx(1.27)
+        assert item["size_width_mm"] == pytest.approx(1.45)
+
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "size_mm": 0.6, "size_width_mm": 1.45}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert "(size 0.6 1.45)" in _reference_field_text(board_copy)
+        item = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        assert item["size_mm"] == pytest.approx(0.6)
+        assert item["size_width_mm"] == pytest.approx(1.45)
+
+    def test_rotation_on_rotated_footprint_keeps_position(
+        self, tools, query_tools, rotated_board_copy
+    ):
+        before = _read_text_item(query_tools, rotated_board_copy, "R1", "Reference")
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=rotated_board_copy,
+                items=[{"reference": "R1", "rotation_deg": 90}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert "(at 0 0 90)" in _reference_field_text(rotated_board_copy)
+        after = _read_text_item(query_tools, rotated_board_copy, "R1", "Reference")
+        assert after["rotation_deg"] == pytest.approx(90.0)
+        assert after["x"] == pytest.approx(before["x"])
+        assert after["y"] == pytest.approx(before["y"])
+        assert after["relative_x"] == pytest.approx(before["relative_x"])
+        assert after["relative_y"] == pytest.approx(before["relative_y"])
+
+    def test_writes_legacy_fp_text_nodes(self, tools, query_tools, tmp_path):
+        board = tmp_path / "legacy.kicad_pcb"
+        board.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(2 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R1"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 10 20)\n"
+            '\t\t(fp_text reference "R1"\n'
+            "\t\t\t(at 0 -1.2)\n"
+            '\t\t\t(layer "F.SilkS")\n'
+            "\t\t\t(effects (font (size 1.27 1.27)))\n"
+            "\t\t)\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=str(board),
+                items=[
+                    {
+                        "reference": "R1",
+                        "field": "Reference",
+                        "size_mm": 0.8,
+                        "thickness_mm": 0.1,
+                        "visible": False,
+                    }
+                ],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        text = board.read_text(encoding="utf-8")
+        assert "fp_text reference" in text
+        assert "(size 0.8 0.8)" in text
+        assert "(thickness 0.1)" in text
+        assert "(hide yes)" in text
+        item = _read_text_item(query_tools, str(board), "R1", "Reference")
+        assert item["size_mm"] == pytest.approx(0.8)
+        assert item["size_width_mm"] == pytest.approx(0.8)
+        assert item["thickness_mm"] == pytest.approx(0.1)
+        assert item["visible"] is False
+
+    def test_preserves_unknown_tokens(self, tools, board_copy):
+        path = Path(board_copy)
+        text = path.read_text(encoding="utf-8")
+        anchor = '(property "Reference" "R1"\n\t\t\t(at 0 0 0)\n\t\t\t(layer "F.SilkS")'
+        assert anchor in text
+        path.write_text(text.replace(anchor, anchor + "\n\t\t\t(locked yes)", 1), encoding="utf-8")
+
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "size_mm": 0.5}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        node_text = _reference_field_text(board_copy)
+        assert "(locked yes)" in node_text
+        assert "02704fc9-d532-4733-8318-063d4f6fcdc7" in node_text
+
+    def test_x_only_keeps_y(self, tools, query_tools, board_copy):
+        before = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "x": 12.0}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        after = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        assert after["x"] == pytest.approx(12.0)
+        assert after["y"] == pytest.approx(before["y"])
+
+    def test_field_name_is_case_insensitive(self, tools, query_tools, board_copy):
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "field": "reference", "size_mm": 0.5}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert result["results"][0]["field"] == "Reference"
+        assert _read_text_item(query_tools, board_copy, "R1", "Reference")["size_mm"] == (
+            pytest.approx(0.5)
+        )
+
+    def test_justify_duplicates_are_deduped(self, tools, query_tools, board_copy):
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "justify": ["left", "left"]}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        node_text = _reference_field_text(board_copy)
+        assert "(justify left)" in node_text
+        assert "(justify left left)" not in node_text
+        assert _read_text_item(query_tools, board_copy, "R1", "Reference")["justify"] == ["left"]

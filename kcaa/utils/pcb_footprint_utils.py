@@ -13,6 +13,7 @@ and serializing/writing them without overwriting existing files.
 from collections.abc import Iterator
 import copy
 import logging
+import math
 import os
 from typing import Any
 
@@ -74,19 +75,31 @@ def find_footprint(data: list[Any], reference: str) -> list[Any]:
             continue
         if _sym(item[0]) != "footprint":
             continue
-        ref = _get_fp_reference(item)
+        ref = get_fp_reference(item)
         if ref == reference:
             return item
     raise KeyError(f"Footprint '{reference}' not found in PCB")
 
 
-def _get_fp_reference(fp_node: list[Any]) -> str | None:
-    """Extract the Reference property value from a footprint node."""
+def get_fp_reference(fp_node: list[Any]) -> str | None:
+    """Extract the Reference value from a footprint node.
+
+    Current boards store it as a ``property`` node; boards written by older
+    KiCad versions use ``(fp_text reference "R1" ...)``.
+    """
     for sub in fp_node:
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "property":
             name = _sym(sub[1])
             if name == "Reference":
                 return _sym(sub[2])
+    for sub in fp_node:
+        if (
+            isinstance(sub, list)
+            and len(sub) >= 3
+            and _sym(sub[0]) == "fp_text"
+            and _sym(sub[1]) == "reference"
+        ):
+            return _sym(sub[2])
     return None
 
 
@@ -313,6 +326,140 @@ def _propagate_rotation_delta(fp_node: list[Any], delta: float) -> None:
                 elif new_rot != 0.0:
                     sub.append(new_rot)
                 break
+
+
+# ---------------------------------------------------------------------------
+# Text field geometry — board properties and legacy fp_text nodes
+# ---------------------------------------------------------------------------
+
+_DEFAULT_TEXT_SIZE_MM = 1.27
+
+
+def _child(node: Any, key: str) -> list[Any] | None:
+    """Return the first direct child of *node* whose head is *key*."""
+    if not isinstance(node, list):
+        return None
+    for sub in node:
+        if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == key:
+            return sub
+    return None
+
+
+def _fp_text_field_name(node: list[Any]) -> str:
+    """Return the user-facing field name for a ``property``/``fp_text`` node."""
+    if _sym(node[0]) == "property":
+        return _sym(node[1])
+    kind = _sym(node[1]) if len(node) > 1 else ""
+    if kind == "reference":
+        return "Reference"
+    if kind == "value":
+        return "Value"
+    # ``fp_text user "NAME"`` carries the field name as its text value.
+    return _sym(node[2]) if len(node) > 2 else kind
+
+
+def iter_fp_text_fields(fp_node: list[Any]) -> Iterator[tuple[str, list[Any]]]:
+    """Yield ``(field_name, node)`` for every text field of a footprint.
+
+    Supports current ``property`` nodes and legacy ``fp_text`` nodes
+    (``reference`` / ``value`` / ``user``).
+    """
+    for sub in fp_node:
+        if not (isinstance(sub, list) and len(sub) >= 3):
+            continue
+        key = _sym(sub[0])
+        if key == "property":
+            yield _sym(sub[1]), sub
+        elif key == "fp_text":
+            yield _fp_text_field_name(sub), sub
+
+
+def find_fp_text_field(fp_node: list[Any], field: str) -> tuple[str, list[Any]] | None:
+    """Return ``(canonical_field_name, node)`` matching *field* case-insensitively."""
+    target = field.casefold()
+    for name, node in iter_fp_text_fields(fp_node):
+        if name.casefold() == target:
+            return name, node
+    return None
+
+
+def fp_local_to_world(
+    fp_x: float, fp_y: float, fp_rotation: float, dx: float, dy: float
+) -> tuple[float, float]:
+    """Transform a footprint-local offset to board coordinates (mm, +Y down)."""
+    theta = math.radians(fp_rotation)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    return fp_x + dx * cos_t + dy * sin_t, fp_y - dx * sin_t + dy * cos_t
+
+
+def fp_world_to_local(
+    fp_x: float, fp_y: float, fp_rotation: float, x: float, y: float
+) -> tuple[float, float]:
+    """Transform board coordinates to a footprint-local offset (mm, +Y down)."""
+    theta = math.radians(fp_rotation)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    offset_x = x - fp_x
+    offset_y = y - fp_y
+    return offset_x * cos_t - offset_y * sin_t, offset_x * sin_t + offset_y * cos_t
+
+
+def get_fp_text_geometry(fp_node: list[Any], node: list[Any]) -> dict[str, Any]:
+    """Return the geometry/style of one footprint text field.
+
+    ``x``/``y`` are board coordinates derived from the node's local ``at``
+    offset and the footprint's placement/rotation.  ``rotation_deg`` and the
+    ``justify`` flags are returned exactly as stored in the file.
+    """
+    fp_x, fp_y, fp_rotation = get_fp_at(fp_node)
+
+    dx = dy = 0.0
+    rotation = 0.0
+    at_node = _child(node, "at")
+    if at_node is not None:
+        if len(at_node) > 1:
+            dx = float(at_node[1])
+        if len(at_node) > 2:
+            dy = float(at_node[2])
+        if len(at_node) > 3:
+            rotation = float(at_node[3])
+
+    effects = _child(node, "effects")
+    font = _child(effects, "font")
+    size_node = _child(font, "size")
+    if size_node is not None and len(size_node) > 1:
+        size_h = float(size_node[1])
+        size_w = float(size_node[2]) if len(size_node) > 2 else size_h
+    else:
+        size_h = size_w = _DEFAULT_TEXT_SIZE_MM
+
+    thickness_node = _child(font, "thickness")
+    thickness = float(thickness_node[1]) if thickness_node is not None else 0.0
+
+    justify: list[str] = []
+    justify_node = _child(effects, "justify")
+    if justify_node is not None:
+        justify = [_sym(value) for value in justify_node[1:]]
+
+    layer_node = _child(node, "layer")
+    layer = _sym(layer_node[1]) if layer_node is not None and len(layer_node) > 1 else ""
+
+    x, y = fp_local_to_world(fp_x, fp_y, fp_rotation, dx, dy)
+    return {
+        "size_mm": size_h,
+        "size_width_mm": size_w,
+        "thickness_mm": thickness,
+        "x": x,
+        "y": y,
+        "relative_x": dx,
+        "relative_y": dy,
+        "rotation_deg": rotation,
+        "justify": justify,
+        "mirrored": "mirror" in justify,
+        "layer": layer,
+        "visible": not _fp_property_is_hidden(node),
+    }
 
 
 def flip_fp_layers(fp_node: list[Any]) -> None:

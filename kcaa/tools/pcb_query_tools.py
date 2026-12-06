@@ -29,6 +29,10 @@ from kcaa.utils.pcb_footprint_utils import (
     get_fp_at,
     get_fp_layer,
     get_fp_property,
+    get_fp_reference,
+    get_fp_text_geometry,
+    iter_footprint_nodes,
+    iter_fp_text_fields,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.project_resolution import find_project_file
@@ -464,6 +468,84 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             "count": len(results),
             "failure_count": failure_count,
         }
+
+    @mcp.tool()
+    async def get_footprint_text(
+        pcb_path: str,
+        references: list[str] | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read text-field geometry for footprint fields on a PCB.
+
+        Covers the Reference/Value/Datasheet/Description properties and any
+        user-defined fields, including legacy ``fp_text`` nodes.  Each item
+        reports both the file-local offset and the corresponding absolute
+        board position, so callers can detect silk text that overlaps pads
+        and then fix it with ``set_footprint_text``.
+
+        PCB coordinates: mm, +X right, **+Y down**.  ``x``/``y`` are
+        absolute board coordinates, ``relative_x``/``relative_y`` are
+        footprint-local offsets, ``layer`` is the raw file token
+        (``F.SilkS``, ``B.SilkS``, ``F.Fab``, ...), and ``rotation_deg`` is
+        the absolute board angle stored in the file (the footprint rotation
+        is not added).
+
+        Known limitation: text placement on back-side (B.Cu) footprints is
+        not mirrored; it is converted with the same front-side/rotation
+        formula used for front-side footprints.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            references: Footprint reference designators, e.g. ``["R1"]``.
+                ``None`` (default) returns every footprint on the board.
+                Unknown references are listed in ``not_found`` without
+                aborting the rest of the query.
+            ctx: MCP context (unused).
+
+        Returns:
+            dict with:
+                items: list of per-field dicts with ``reference``, ``field``,
+                    ``text``, ``size_mm``, ``size_width_mm``,
+                    ``thickness_mm``, ``x``, ``y``, ``relative_x``,
+                    ``relative_y``, ``rotation_deg``, ``justify`` (list of
+                    flags, empty when centered), ``mirrored``, ``layer``
+                    (file token such as ``F.SilkS``), and ``visible``.
+                count: number of returned field items.
+                not_found: unknown reference designators (only present when
+                    at least one requested reference was not found).
+        """
+        data = load_pcb(pcb_path)
+
+        def collect(ref: str, fp_node: list[Any]) -> None:
+            for field, node in iter_fp_text_fields(fp_node):
+                items.append(
+                    {
+                        "reference": ref,
+                        "field": field,
+                        "text": _sym(node[2]),
+                        **get_fp_text_geometry(fp_node, node),
+                    }
+                )
+
+        items: list[dict[str, Any]] = []
+        not_found: list[str] = []
+
+        if references is None:
+            for fp_node in iter_footprint_nodes(data):
+                collect(get_fp_reference(fp_node) or "", fp_node)
+        else:
+            for ref in references:
+                try:
+                    fp_node = find_footprint(data, ref)
+                except KeyError:
+                    not_found.append(ref)
+                    continue
+                collect(get_fp_reference(fp_node) or ref, fp_node)
+
+        result: dict[str, Any] = {"items": items, "count": len(items)}
+        if not_found:
+            result["not_found"] = not_found
+        return result
 
     @mcp.tool()
     async def get_board_bounding_box(
