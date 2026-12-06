@@ -1146,6 +1146,19 @@ def _flip_footprint_to_front(node: list[Any]) -> None:
     _flip_layers_recursive(node)
 
 
+def _has_fp_text_of_type(node: list[Any], text_type: str) -> bool:
+    """True when *node* already contains an ``fp_text`` of *text_type*."""
+    for sub in node:
+        if (
+            isinstance(sub, list)
+            and len(sub) > 1
+            and _sym(sub[0]) == "fp_text"
+            and _sym(sub[1]) == text_type
+        ):
+            return True
+    return False
+
+
 def _property_to_fp_text(child: list[Any], prop_name: str, new_value: str) -> list[Any]:
     """Convert a board ``property`` node to library ``fp_text`` form.
 
@@ -1207,11 +1220,17 @@ def normalize_footprint_for_library(
         elif key == "property":
             prop_name = _sym(child[1]) if len(child) > 1 and isinstance(child[1], str) else ""
             if prop_name in _INSTANCE_PROPERTIES:
-                # Convert to the library's fp_text form, keeping the board
-                # position/effects; value is normalized to REF** / name below.
-                text_value = "REF**" if prop_name == "Reference" else name
-                node[i] = _property_to_fp_text(child, prop_name, text_value)
-                child_at_nodes.append(node[i])
+                text_type = "reference" if prop_name == "Reference" else "value"
+                if _has_fp_text_of_type(node, text_type):
+                    # The board already carries the text as fp_text; drop the
+                    # duplicate property copy.
+                    del node[i]
+                else:
+                    # Convert to the library's fp_text form, keeping the board
+                    # position/effects; value is normalized to REF** / name below.
+                    text_value = "REF**" if prop_name == "Reference" else name
+                    node[i] = _property_to_fp_text(child, prop_name, text_value)
+                    child_at_nodes.append(node[i])
             elif prop_name == "Footprint":
                 # Re-point at the new library (KiCad "Save Copy As" behavior).
                 child[2] = f"{new_library}:{name}"

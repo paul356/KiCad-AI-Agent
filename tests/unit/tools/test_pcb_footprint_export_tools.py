@@ -239,6 +239,30 @@ class TestNormalizeForLibrary:
         assert "Reference" not in refs
         assert "Value" not in refs
 
+    def test_mixed_fp_text_and_property_exports_single_text_per_field(self):
+        """A board footprint carrying both forms keeps one ``fp_text`` per
+        field and drops the duplicate instance properties."""
+        import sexpdata as _sx
+
+        tree = _sx.loads(
+            '(kicad_pcb (footprint "CustomLib:Mixed"'
+            '  (layer "F.Cu")'
+            '  (fp_text reference "R1" (at 0 1.5) (layer "F.SilkS"))'
+            '  (fp_text value "10k" (at 0 -1.5) (layer "F.Fab"))'
+            '  (property "Reference" "R1" (at 0 1.5) (layer "F.SilkS"))'
+            '  (property "Value" "10k" (at 0 -1.5) (layer "F.Fab"))'
+            "))"
+        )
+        node = next(n for n in tree if isinstance(n, list) and n and str(n[0]) == "footprint")
+        out = normalize_footprint_for_library(node, 20260206, "MyLib")
+        texts = [c for c in out if isinstance(c, list) and len(c) > 1 and str(c[0]) == "fp_text"]
+        assert sorted(str(c[1]) for c in texts) == ["reference", "value"]
+        prop_names = [
+            str(c[1]) for c in out if isinstance(c, list) and c and str(c[0]) == "property"
+        ]
+        assert "Reference" not in prop_names
+        assert "Value" not in prop_names
+
     def test_rotation_inverted_for_pads(self):
         node = self._node()[0]  # fp at rotation 45°
         out = normalize_footprint_for_library(node, 20260206, "MyLib")
@@ -2188,6 +2212,7 @@ class TestBareSymbolAtoms:
             "(kicad_pcb"
             " (footprint R1"
             '  (layer "F.Cu")'
+            '  (fp_text reference "R1" (at 0 1.5) (layer "F.SilkS"))'
             '  (property Reference "R1" (at 0 1.5) (layer "F.SilkS"))'
             " )"
             ")"
@@ -2197,7 +2222,7 @@ class TestBareSymbolAtoms:
         out = normalize_footprint_for_library(fp, 20260206, "MyLib")
 
         props = [c for c in out if isinstance(c, list) and c and str(c[0]) == "property"]
-        assert props == [], "the Reference property must become fp_text"
+        assert props == [], "duplicate instance property must be dropped"
         ref_texts = [
             c
             for c in out
@@ -2206,7 +2231,7 @@ class TestBareSymbolAtoms:
             and str(c[0]) == "fp_text"
             and str(c[1]) == "reference"
         ]
-        assert len(ref_texts) == 1, "the converted fp_text must not be duplicated"
+        assert len(ref_texts) == 1, "the existing fp_text must be kept, not duplicated"
         lib, name = split_footprint_header(out)
         assert (lib, name) == (None, "R1")
         assert type(name) is str
