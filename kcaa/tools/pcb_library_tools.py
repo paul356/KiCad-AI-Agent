@@ -254,7 +254,7 @@ async def _place_one_footprint(
 
         # Pads carry the net name themselves; no top-level net table is written.
         pad_nets = {
-            pad_no: _resolve_board_net(data, net_name) or ""
+            pad_no: _resolve_board_net(net_name) or ""
             for pad_no, net_name in sorted(pad_nets_by_num.items())
         }
         pad_count, pads_net_list = _apply_nets_to_pads(fp_node, pad_nets, "")
@@ -1885,12 +1885,11 @@ def _find_footprint_mod_path(
     )
 
 
-def _resolve_board_net(data: list[Any], name: str | None) -> str | None:
-    """Return the name-only net to assign to a new footprint's pads.
+def _resolve_board_net(name: str | None) -> str | None:
+    """Return the normalized pad net name, or ``None`` when unconnected.
 
-    KiCad 10 stores the net name directly on each pad; no top-level
-    ``(net ...)`` declaration is written or consulted.  An empty or ``None``
-    name means unconnected.
+    KiCad 10 stores the net name directly on each pad; nothing on the board
+    is consulted or modified.
     """
     return name or None
 

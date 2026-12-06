@@ -478,22 +478,14 @@ class TestNets:
         assert not isinstance(net_node[1], int)
         _assert_name_only_net_refs(board_with_table)
 
-    def test_resolve_board_net_returns_name_without_writing(self):
-        """The resolver returns the name only and never mutates the board."""
-        import sexpdata
-
+    def test_resolve_board_net_returns_name(self):
+        """The resolver normalizes the name and treats empty/None as unconnected."""
         from kcaa.tools.pcb_library_tools import _resolve_board_net
 
-        board = [[sexpdata.Symbol("net"), 3, "GND"]]
-        assert _resolve_board_net(board, "GND") == "GND"
-        assert _resolve_board_net(board, "NEW") == "NEW"
-        assert _resolve_board_net(board, "") is None
-        assert _resolve_board_net(board, None) is None
-        assert board == [[sexpdata.Symbol("net"), 3, "GND"]]
-
-        empty: list = []
-        assert _resolve_board_net(empty, "7") == "7"
-        assert empty == []
+        assert _resolve_board_net("GND") == "GND"
+        assert _resolve_board_net("NEW") == "NEW"
+        assert _resolve_board_net("") is None
+        assert _resolve_board_net(None) is None
 
     def test_numeric_net_value_rejected_no_write(self, tools, board_with_table):
         """P2-2: a JSON slip with a numeric ``net`` value must fail the item
