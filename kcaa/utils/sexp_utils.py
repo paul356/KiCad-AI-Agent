@@ -2,7 +2,7 @@
 
 from typing import Any
 
-__all__ = ["sym_str"]
+__all__ = ["normalize_number", "sym_str"]
 
 
 def sym_str(value: Any) -> str:
@@ -24,3 +24,18 @@ def sym_str(value: Any) -> str:
     Write-back paths must keep the original atom and must not use this helper.
     """
     return str(value)
+
+
+def normalize_number(value: int | float) -> int | float:
+    """Return *value* as an ``int`` when it is integral.
+
+    KiCad writes whole millimetre/degree values without a trailing ``.0``.
+    Integral ints are returned unchanged and never round-trip through
+    ``float``, so values above 2**53 are not truncated.  Integral floats
+    become ints; non-integral values are returned as-is.
+    """
+    if isinstance(value, int):
+        return value
+    if value.is_integer():
+        return int(value)
+    return value

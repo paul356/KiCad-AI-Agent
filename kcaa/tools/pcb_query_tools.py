@@ -490,9 +490,17 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         the absolute board angle stored in the file (the footprint rotation
         is not added).
 
-        Known limitation: text placement on back-side (B.Cu) footprints is
-        not mirrored; it is converted with the same front-side/rotation
-        formula used for front-side footprints.
+        Back-side (B.Cu) fields use the same rotation + translation transform
+        as front-side fields: a flip mirrors the field's local Y offset, and
+        that local offset is exactly the input to this transform, so no extra
+        board-frame mirror is needed.
+
+        Text angles: the query returns the raw stored angle.
+        ``set_footprint_text`` writes that absolute angle in ``[0, 360)``,
+        while a flip normalizes text angles into ``[0, 180)``.  Both draw
+        identically because text orientation is periodic modulo 180; compare
+        raw angles modulo 180, since a flip may change the stored value by
+        180 degrees.
 
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.

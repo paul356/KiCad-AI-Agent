@@ -37,6 +37,7 @@ from kcaa.utils.pcb_footprint_utils import (
     set_fp_property,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+from kcaa.utils.sexp_utils import normalize_number
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
@@ -80,12 +81,6 @@ _TEXT_NUMERIC_KEYS = frozenset(
 _TEXT_JUSTIFY_FLAGS = frozenset({"left", "right", "top", "bottom", "mirror"})
 
 
-def _sexp_num(value: float) -> int | float:
-    """Serialize an integral float as an int, matching KiCad's file style."""
-    number = float(value)
-    return int(number) if number.is_integer() else number
-
-
 def _child(node: list[Any], key: str) -> list[Any] | None:
     """Return the first direct child of *node* whose head is *key*."""
     for sub in node:
@@ -116,7 +111,7 @@ def _ensure_font(node: list[Any]) -> list[Any]:
 def _apply_text_size(node: list[Any], height: float, width: float) -> None:
     font = _ensure_font(node)
     size = _child(font, "size")
-    values = [sexpdata.Symbol("size"), _sexp_num(height), _sexp_num(width)]
+    values = [sexpdata.Symbol("size"), normalize_number(height), normalize_number(width)]
     if size is None:
         font.append(values)
     else:
@@ -135,7 +130,7 @@ def _apply_text_thickness(node: list[Any], thickness: float) -> None:
         return
     font = _ensure_font(node)
     thickness_node = _child(font, "thickness")
-    values = [sexpdata.Symbol("thickness"), _sexp_num(thickness)]
+    values = [sexpdata.Symbol("thickness"), normalize_number(thickness)]
     if thickness_node is None:
         font.append(values)
     else:
@@ -200,12 +195,15 @@ def _apply_text_justify(node: list[Any], flags: list[str]) -> None:
 def _apply_text_at(node: list[Any], dx: float, dy: float) -> None:
     at = _child(node, "at")
     if at is None:
-        node.insert(min(3, len(node)), [sexpdata.Symbol("at"), _sexp_num(dx), _sexp_num(dy), 0])
+        node.insert(
+            min(3, len(node)),
+            [sexpdata.Symbol("at"), normalize_number(dx), normalize_number(dy), 0],
+        )
         return
     while len(at) < 3:
         at.append(0)
-    at[1] = _sexp_num(dx)
-    at[2] = _sexp_num(dy)
+    at[1] = normalize_number(dx)
+    at[2] = normalize_number(dy)
 
 
 def _apply_text_rotation(node: list[Any], rotation: float) -> None:
@@ -213,15 +211,15 @@ def _apply_text_rotation(node: list[Any], rotation: float) -> None:
     if at is None:
         node.insert(
             min(3, len(node)),
-            [sexpdata.Symbol("at"), 0, 0, _sexp_num(rotation)],
+            [sexpdata.Symbol("at"), 0, 0, normalize_number(rotation)],
         )
         return
     if len(at) > 3:
-        at[3] = _sexp_num(rotation)
+        at[3] = normalize_number(rotation)
     else:
         while len(at) < 3:
             at.append(0)
-        at.append(_sexp_num(rotation))
+        at.append(normalize_number(rotation))
 
 
 def register_pcb_edit_tools(mcp: FastMCP) -> None:
@@ -637,8 +635,14 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
         board angle written as the file's ``at`` angle (the footprint's own
         rotation is not added), normalized to ``[0, 360)``.
 
-        Known limitation: back-side (B.Cu) placement is not mirrored;
-        absolute ``x``/``y`` use the same un-mirrored inverse transform.
+        Back-side (B.Cu) fields use the same rotation + translation transform
+        as front-side fields: a flip mirrors the field's local Y offset, and
+        that local offset is exactly the frame consumed here, so absolute
+        ``x``/``y`` need no extra board-frame mirror.
+
+        Text angles are written in ``[0, 360)``.  A flip normalizes text
+        angles into ``[0, 180)``; both draw identically because orientation is
+        periodic modulo 180, so compare stored angles modulo 180.
 
         A .kicad_pcb.bak backup is created before writing.
 

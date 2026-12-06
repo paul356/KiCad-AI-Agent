@@ -917,3 +917,84 @@ class TestSetFootprintText:
         assert "(justify left)" in node_text
         assert "(justify left left)" not in node_text
         assert _read_text_item(query_tools, board_copy, "R1", "Reference")["justify"] == ["left"]
+
+    def test_back_side_world_position_and_write_round_trip(self, tools, query_tools, tmp_path):
+        # Measured with KiCad 10.0.6 pcbnew for footprint (30, 40) at 30°,
+        # B.Cu, field local offset (5, 10):
+        #   GetPosition() -> (39.330127, 46.160254)
+        #   SetPosition((12, 18)) -> GetFPRelativePosition()
+        #                        -> (-4.588457, -28.052559)
+        board = tmp_path / "back_side.kicad_pcb"
+        board.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(2 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R1"\n'
+            '\t\t(layer "B.Cu")\n'
+            "\t\t(at 30 40 30)\n"
+            '\t\t(property "Reference" "R1"\n'
+            "\t\t\t(at 5 10 0)\n"
+            '\t\t\t(layer "B.SilkS")\n'
+            "\t\t\t(effects (font (size 1.27 1.27)))\n"
+            "\t\t)\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        item = _read_text_item(query_tools, str(board), "R1", "Reference")
+        assert item["x"] == pytest.approx(39.330127, abs=1e-6)
+        assert item["y"] == pytest.approx(46.160254, abs=1e-6)
+        assert item["relative_x"] == pytest.approx(5.0)
+        assert item["relative_y"] == pytest.approx(10.0)
+
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=str(board),
+                items=[{"reference": "R1", "x": 12.0, "y": 18.0}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        item = _read_text_item(query_tools, str(board), "R1", "Reference")
+        assert item["relative_x"] == pytest.approx(-4.588457, abs=1e-6)
+        assert item["relative_y"] == pytest.approx(-28.052559, abs=1e-6)
+        assert item["x"] == pytest.approx(12.0)
+        assert item["y"] == pytest.approx(18.0)
+
+    def test_flip_then_set_angle_compares_mod_180(self, tools, query_tools, board_copy):
+        from kcaa.utils.pcb_footprint_utils import find_footprint, flip_fp_geometry
+        from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+
+        _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "rotation_deg": 270}],
+                ctx=None,
+            )
+        )
+        data = load_pcb(board_copy)
+        flip_fp_geometry(find_footprint(data, "R1"))
+        save_pcb(board_copy, data)
+
+        flipped = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        # A flip rewrites the stored angle into [0, 180): 270 becomes 90.
+        # Raw values differ by 180, but the drawn orientation is identical.
+        assert flipped["rotation_deg"] == pytest.approx(90.0)
+        assert flipped["rotation_deg"] % 180 == pytest.approx(270.0 % 180)
+
+        result = _run(
+            tools["set_footprint_text"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "rotation_deg": 270}],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        written = _read_text_item(query_tools, board_copy, "R1", "Reference")
+        assert written["rotation_deg"] == pytest.approx(270.0)
+        # Raw values need not match across a flip; only mod-180 orientation does.
+        assert written["rotation_deg"] % 180 == pytest.approx(270.0 % 180)
