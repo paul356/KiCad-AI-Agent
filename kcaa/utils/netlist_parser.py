@@ -768,26 +768,21 @@ class SchematicParser:
 
         # Step 2c: KiCad connects point items whose anchor lands ANYWHERE on
         # a wire segment — a label placed mid-wire (or a pin tip touching a
-        # wire body) joins that wire's net with no junction; junction dots
-        # exist only for wire-to-wire crossings. Union such anchors into the
-        # wire net (its ends already share a root).
+        # wire body) joins that wire's net with no junction. Union such
+        # anchors into the wire net (its ends already share a root).
         wire_segments = [
             (pt(w["start"]["x"], w["start"]["y"]), pt(w["end"]["x"], w["end"]["y"]))
             for w in self.wires
         ]
 
-        def _mid_segment_hit(p, seg, eps=1e-6):
+        def _on_segment(p, seg, eps=1e-6):
+            """True when *p* is collinear with and inside *seg* (closed ends)."""
             (ax, ay), (bx, by) = seg
             px, py = p
             if abs((bx - ax) * (py - ay) - (by - ay) * (px - ax)) > eps:
                 return False  # not collinear
             if (px - ax) * (px - bx) > eps or (py - ay) * (py - by) > eps:
                 return False  # outside the segment bbox
-            # Exclude the segment's own ends (already connected by coordinate).
-            if abs(px - ax) < eps and abs(py - ay) < eps:
-                return False
-            if abs(px - bx) < eps and abs(py - by) < eps:
-                return False
             return True
 
         # Every point item that must attach to whatever wire it sits on:
@@ -806,9 +801,34 @@ class SchematicParser:
         for p in anchor_points:
             find(p)  # register
             for seg in wire_segments:
-                if _mid_segment_hit(p, seg):
+                # An anchor at a wire end already shares that end's
+                # union-find key (Step 1), so only interior hits need unioning.
+                if p == seg[0] or p == seg[1]:
+                    continue
+                if _on_segment(p, seg):
                     union(p, seg[0])
                     break
+
+        # Step 2d: A junction dot unions EVERY wire passing through its
+        # point (through the segment body or at an endpoint) into one net.
+        # In KiCad the dot is what declares a wire-to-wire connection: two
+        # wires that merely cross or touch mid-segment without a dot stay
+        # separate nets. Coincident wire endpoints are already one net from
+        # Step 1 and are unchanged here. Zero hits: the dot is skipped
+        # entirely and creates no key. One hit: only the junction coordinate
+        # is registered (as a point_to_net entry) — no net changes.
+        # Buses are deliberately not part of this step: netlist
+        # connectivity never reads self.buses, so a dot on a bus — or on a
+        # wire touching a bus — unions wires only.
+        for junc in self.junctions:
+            jp = pt(junc["x"], junc["y"])
+            hits = [seg for seg in wire_segments if _on_segment(jp, seg)]
+            if not hits:
+                continue
+            root = hits[0][0]
+            union(jp, root)  # expose the junction coordinate in point_to_net
+            for seg in hits[1:]:
+                union(seg[0], root)
 
         # Step 3: Assign net names from labels
         point_net: dict[tuple, str] = {}

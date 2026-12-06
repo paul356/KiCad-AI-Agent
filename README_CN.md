@@ -378,6 +378,8 @@ kcaa
 | `add_board_outline_arc` | 向板框添加圆弧 |
 | `set_board_outline_rect` | 设置矩形板框（支持圆角） |
 | `set_footprint_property` | 设置封装的属性字段 |
+| `get_footprint_text` | 读取封装文本字段的字号、笔画宽、位置、角度、对齐、层和可见性 |
+| `set_footprint_text` | 设置封装文本字段的字号、笔画宽、位置、角度、对齐或可见性 |
 | `add_footprints_to_pcb` | 从封装库批量导入封装并按焊盘逐一指定网络后放到板上 |
 | `remove_footprints_from_pcb` | 按位号从板上删除封装（支持批量） |
 | `update_pcb_from_schematic` | 通过 KiCad IPC 触发"从原理图更新 PCB" |
