@@ -13,6 +13,7 @@ report machine-usable pad coordinates alongside the image.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import fnmatch
 import io
@@ -2055,7 +2056,10 @@ def register_render_board_tools(mcp: FastMCP) -> None:
             set by the plugin; a text-only model receives the report
             without the image).
         """
-        lines, png, report = render_board(
+        # Rendering is synchronous matplotlib work: keep it off the event
+        # loop (and let the process-wide render lock wait in the worker).
+        lines, png, report = await asyncio.to_thread(
+            render_board,
             pcb_path,
             connect_pads=connect_pads,
             exclude_nets=exclude_nets,
