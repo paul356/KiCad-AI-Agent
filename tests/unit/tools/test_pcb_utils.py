@@ -788,10 +788,15 @@ def test_normalize_number_numpy_scalars_follow_isinstance():
     ``isinstance(np.float64(3.0), float)`` is True.  A plain ``isinstance``
     check therefore rejects int64/float32 while letting float64 through, so
     callers holding numpy scalars must convert with ``int()``/``float()`` at
-    the boundary rather than rely on ``normalize_number``.
+    the boundary rather than rely on ``normalize_number``.  Because float64
+    passes that check, integral values such as 3.0 normalise to ``int``,
+    while a fractional 2.5 stays a ``numpy.float64`` unchanged.
     """
     with pytest.raises(TypeError):
         normalize_number(np.float32(3.0))
-    result = normalize_number(np.float64(3.0))
-    assert result == 3
-    assert isinstance(result, int)
+    integral = normalize_number(np.float64(3.0))
+    assert integral == 3
+    assert isinstance(integral, int)
+    fractional = normalize_number(np.float64(2.5))
+    assert isinstance(fractional, np.float64)
+    assert not isinstance(fractional, int)

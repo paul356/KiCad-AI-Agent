@@ -131,10 +131,18 @@ mirrors the part's elements vertically (the Y direction) while moving it
 F.Cu ↔ B.Cu, so the geometry coordinates change: a B.Cu pad's local `ly`
 is the negation of the same part's F.Cu `ly` (verified — same-name rot-0
 parts on both sides of `two_ax_PCB.kicad_pcb` match exactly under ly
-negation).  The flip only leaves the `(at … rot)` rotation field alone
-(no +180 is stored).  The file therefore already contains the mirrored
-geometry; kcaa reads it once and applies no further mirror or angle step
-when computing world coordinates.
+negation).  A flip rewrites the footprint's `(at … rot)` rotation as
+`rot' = (180 - rot) mod 360`, serialized by KiCad in `(-180, 180]`:
+pcbnew 10.0.6 on the C1 fixture stores `(at 20 30 180)` for rot 0,
+`(at 20 30 150)` for 30, `(at 20 30 90)` for 90, and `(at 20 30 -90)` for
+270; the same flip mirrors the Reference field's local offset
+`(50, 10)` → `(50, -10)` and writes `(justify mirror)` into its
+`effects`.  The file therefore already contains the mirrored geometry;
+kcaa reads it once and, using the stored `rot`, applies no further mirror
+or angle step when computing world coordinates.  The pcbnew-measured
+world anchors agree, without kcaa self-confirmation: the C1 flip from
+rot 90 leaves local `(50, -10)` at world `(10, -20)`, and a rot-0 flip
+becomes rot 180 and moves it to `(-30, 40)`.
 
 ## 5. Direction-string mapping tables
 
@@ -178,7 +186,7 @@ the Y-up library frame before placement.
 6. Pin exit angle = stub angle reversed: lib pin `(at … angle)` is
    tip→body, the wire-exit direction is body→tip, i.e.
    `exit = (stub_angle + 180) % 360` in the same CCW notation.
-7. Values that tool code writes into a `.kicad_pcb` / `.kicad_sch` should go
+7. Values that new tool code writes into a `.kicad_pcb` / `.kicad_sch` should go
    through `normalize_number` (`kcaa/utils/sexp_utils.py`), which accepts
    only `int` or `float`; `bool`, `Decimal`, strings, `None`, and every
    other type raise `TypeError`.  Do not widen it: a silent conversion
