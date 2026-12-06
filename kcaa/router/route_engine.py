@@ -146,9 +146,12 @@ def route_engine(
     ``MAX_SHOVE_DEPTH`` as the chain cap.
 
     ``extra_fixed`` extends the fixed-solid set that *shoved* tracks must
-    keep clear of, without making the route walk around it (used by
-    multi-leg routes: the copper of earlier legs is same-net to the
-    route — legal to touch — but foreign to every shoved track).
+    keep clear of, without making the route walk around it.  Two users:
+    multi-leg routes hand over earlier-leg copper (same-net to the route —
+    legal to touch — but foreign to every shoved track), and the router
+    hands over the route's own net copper (pads incl. endpoint pads,
+    tracks, vias), which a shoved foreign track must clear even though the
+    route line may touch it.
 
     ``net`` is the route's net, used by the final DRC audit to exempt
     same-net copper (the route's own pads / earlier legs): same-net
@@ -2226,12 +2229,15 @@ def _family_hull(shape, margin: float) -> Polygon:
     return hull
 
 
-def _obstacle_label(o: Obstacle) -> str:
-    """Audit label for an obstacle; pads carry ``ref.pad`` identity."""
-    if o.kind == "pad":
-        ident = ".".join(part for part in (o.ref, o.name) if part)
-        if ident:
-            return f"pad {ident} (net {o.net})"
+def _obstacle_desc(o: Obstacle) -> str:
+    """Human-readable obstacle identity for DRC failure messages.
+
+    Pads carry their footprint reference and pad name (``pad R5.1``) so a
+    failed audit names the exact copper that was hit, not just its kind.
+    """
+    ident = ".".join(part for part in (o.ref, o.name) if part)
+    if ident:
+        return f"{o.kind} {ident} (net {o.net})"
     return f"{o.kind} (net {o.net})"
 
 
@@ -2280,12 +2286,12 @@ def _audit_final_copper(
         for _orig, disp in moved_pairs
     ]
     world: list[tuple[Polygon, str | None, str, Obstacle | None]] = [
-        (o.shape, o.net, _obstacle_label(o), o)
+        (o.shape, o.net, _obstacle_desc(o), o)
         for o in obstacles
         if (o.shape is not None and not o.shape.is_empty and id(o) not in orig_obstacle_ids)
     ]
     world.extend(
-        (o.shape, o.net, _obstacle_label(o), o)
+        (o.shape, o.net, _obstacle_desc(o), o)
         for o in extra_fixed
         if o.shape is not None and not o.shape.is_empty
     )

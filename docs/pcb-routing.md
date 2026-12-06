@@ -38,6 +38,13 @@ to the board on the same layer as the source pad.  Obstacles include:
 * Existing tracks of *other* nets.
 * Keepout zones on the active layer.
 
+A track *displaced* by the shove stage is foreign to the route's own
+net: it must keep full DRC clearance from every piece of route-net
+copper (pads — including the route's endpoint pads — tracks, and vias),
+so a shove can never land it on the route it is clearing a path for.
+Such a displacement is re-audited before the route is returned; if no
+clean displacement exists the route detours or fails loudly.
+
 Only copper on the requested routing layer blocks a single-layer route;
 copper on other layers is a parallel plane and is ignored.  The board
 bounds check exempts the two endpoint pads' rectangles: a pad whose

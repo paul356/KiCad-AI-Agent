@@ -63,9 +63,9 @@ class Obstacle:
     net: str | None
     kind: ObstacleKind
     ref: str | None = None  # footprint reference for diagnostics
+    name: str | None = None  # pad name for diagnostics (kind == "pad")
     track_centerline: tuple[tuple[float, float], tuple[float, float]] | None = None
     track_width: float | None = None
-    name: str | None = None  # pad number ("" when absent; + ref = audit identity)
 
 
 @dataclass
@@ -205,6 +205,23 @@ def _get_layer_str(node: list[Any]) -> str | None:
     return None
 
 
+def _footprint_ref(node: list[Any]) -> str | None:
+    """Return a footprint's reference designator, or ``None``.
+
+    Accepts the ``(property "Reference" "R5" ...)`` form used by KiCad 8+
+    and the legacy ``(fp_text reference "R5" ...)`` form.
+    """
+    for sub in node:
+        if not _is_list(sub):
+            continue
+        tag = _sym(sub[0])
+        if tag == "property" and len(sub) >= 3 and _sym(sub[1]) == "Reference":
+            return _sym(sub[2])
+        if tag == "fp_text" and len(sub) >= 3 and _sym(sub[1]) == "reference":
+            return _sym(sub[2])
+    return None
+
+
 def _get_net(node: list[Any]) -> str | None:
     """Return the net name from a ``(net ...)`` subnode.
 
@@ -245,24 +262,6 @@ def _node_at3(node: list[Any]) -> tuple[float, float, float]:
     except (TypeError, ValueError):
         return 0.0, 0.0, 0.0
     return x, y, rot
-
-
-def _footprint_ref(fp_node: list[Any]) -> str | None:
-    """Return the footprint reference designator (``U1``, ``C12``).
-
-    KiCad 7+ stores it as ``(property "Reference" "U1")``; older files
-    use ``(fp_text reference "U1" ...)``.  Either is accepted so pad
-    obstacles carry a stable audit identity.
-    """
-    for sub in fp_node:
-        if not _is_list(sub):
-            continue
-        tag = _sym(sub[0])
-        if tag == "property" and len(sub) >= 3 and _sym(sub[1]) == "Reference":
-            return _sym(sub[2])
-        if tag == "fp_text" and len(sub) >= 3 and _sym(sub[1]) == "reference":
-            return _sym(sub[2])
-    return None
 
 
 def _pad_name(pad_node: list[Any]) -> str:
