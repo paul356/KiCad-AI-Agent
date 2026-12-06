@@ -238,6 +238,7 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "get_board_info": ToolPolicy(kind="query"),
     "list_footprints": ToolPolicy(kind="query"),
     "get_footprint": ToolPolicy(kind="query"),
+    "get_footprint_text": ToolPolicy(kind="query"),
     "list_nets": ToolPolicy(kind="query"),
     "get_ratsnest": ToolPolicy(kind="query"),
     "score_placement": ToolPolicy(kind="query"),
@@ -257,6 +258,12 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         mark_dirty=True,
     ),
     "set_footprint_property": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "set_footprint_text": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
         auto_snapshot=True,

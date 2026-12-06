@@ -3,6 +3,7 @@ Unit tests for kcaa/tools/pcb_query_tools.py
 """
 
 import asyncio
+import math
 import os
 import re
 import shutil
@@ -874,3 +875,185 @@ class TestBareSymbolAtoms:
         name = _get_net_name_pq([sexpdata.Symbol("net"), sexpdata.Symbol("GND")])
         assert name == "GND"
         assert type(name) is str
+
+
+# ---------------------------------------------------------------------------
+# get_footprint_text
+# ---------------------------------------------------------------------------
+
+_TEXT_ITEM_KEYS = {
+    "reference",
+    "field",
+    "text",
+    "size_mm",
+    "size_width_mm",
+    "thickness_mm",
+    "x",
+    "y",
+    "relative_x",
+    "relative_y",
+    "rotation_deg",
+    "justify",
+    "mirrored",
+    "layer",
+    "visible",
+}
+
+
+def _write_text_board(path, footprint_at, children):
+    """Write a minimal board with one footprint and the given child nodes."""
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(2 "B.Cu" signal)\n'
+        "\t)\n"
+        '\t(footprint "Test:R1"\n'
+        '\t\t(layer "F.Cu")\n'
+        f"\t\t(at {footprint_at})\n"
+        f"{children}"
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@pytest.fixture
+def board_copy(tmp_path):
+    dest = tmp_path / "test_board.kicad_pcb"
+    shutil.copy(BOARD_FIXTURE, dest)
+    return str(dest)
+
+
+class TestGetFootprintText:
+    def test_returns_all_fields_with_expected_keys(self, tools):
+        result = _run(tools["get_footprint_text"](pcb_path=BOARD_FIXTURE, ctx=None))
+        assert result["count"] == 12  # 3 footprints x 4 properties
+        assert len(result["items"]) == 12
+        assert "not_found" not in result
+        for item in result["items"]:
+            assert set(item) == _TEXT_ITEM_KEYS
+            assert isinstance(item["reference"], str)
+            assert isinstance(item["field"], str)
+            assert isinstance(item["text"], str)
+            for key in (
+                "size_mm",
+                "size_width_mm",
+                "thickness_mm",
+                "x",
+                "y",
+                "relative_x",
+                "relative_y",
+                "rotation_deg",
+            ):
+                assert isinstance(item[key], float), key
+            assert isinstance(item["justify"], list)
+            assert isinstance(item["mirrored"], bool)
+            assert isinstance(item["layer"], str)
+            assert isinstance(item["visible"], bool)
+
+    def test_reads_r1_reference_and_description_geometry(self, tools):
+        result = _run(
+            tools["get_footprint_text"](pcb_path=BOARD_FIXTURE, references=["R1"], ctx=None)
+        )
+        by_field = {item["field"]: item for item in result["items"]}
+        ref = by_field["Reference"]
+        assert ref["text"] == "R1"
+        assert ref["size_mm"] == pytest.approx(1.27)
+        assert ref["size_width_mm"] == pytest.approx(1.27)
+        assert ref["thickness_mm"] == pytest.approx(0.0)
+        assert ref["relative_x"] == pytest.approx(0.0)
+        assert ref["relative_y"] == pytest.approx(0.0)
+        assert ref["x"] == pytest.approx(10.0)
+        assert ref["y"] == pytest.approx(20.0)
+        assert ref["rotation_deg"] == pytest.approx(0.0)
+        assert ref["justify"] == []
+        assert ref["mirrored"] is False
+        assert ref["layer"] == "F.SilkS"
+        assert ref["visible"] is True
+
+        description = by_field["Description"]
+        assert description["visible"] is False
+        assert description["layer"] == "F.Fab"
+
+    def test_filters_references_and_reports_not_found(self, tools):
+        only = _run(
+            tools["get_footprint_text"](pcb_path=BOARD_FIXTURE, references=["R1"], ctx=None)
+        )
+        assert only["count"] == 4
+        assert {item["reference"] for item in only["items"]} == {"R1"}
+        assert "not_found" not in only
+
+        mixed = _run(
+            tools["get_footprint_text"](pcb_path=BOARD_FIXTURE, references=["R1", "NOPE"], ctx=None)
+        )
+        assert mixed["count"] == 4
+        assert {item["reference"] for item in mixed["items"]} == {"R1"}
+        assert mixed["not_found"] == ["NOPE"]
+
+    def test_transforms_relative_offset_on_rotated_footprint(self, tools, tmp_path):
+        board = _write_text_board(
+            tmp_path / "rotated.kicad_pcb",
+            "10 20 30",
+            '\t\t(property "Reference" "R1"\n'
+            "\t\t\t(at 0 -1.2 0)\n"
+            '\t\t\t(layer "F.SilkS")\n'
+            "\t\t\t(effects (font (size 1.27 1.27)))\n"
+            "\t\t)\n",
+        )
+        result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
+        item = result["items"][0]
+        theta = math.radians(30.0)
+        expected_x = 10.0 + (-1.2) * math.sin(theta)
+        expected_y = 20.0 + (-1.2) * math.cos(theta)
+        assert item["relative_x"] == pytest.approx(0.0)
+        assert item["relative_y"] == pytest.approx(-1.2)
+        assert item["x"] == pytest.approx(expected_x)
+        assert item["y"] == pytest.approx(expected_y)
+
+    def test_missing_size_falls_back_to_default(self, tools, tmp_path):
+        board = _write_text_board(
+            tmp_path / "no_size.kicad_pcb",
+            "10 20",
+            '\t\t(property "Reference" "R1"\n'
+            "\t\t\t(at 0 0)\n"
+            '\t\t\t(layer "F.SilkS")\n'
+            "\t\t\t(effects (font (thickness 0.1)))\n"
+            "\t\t)\n",
+        )
+        result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
+        item = result["items"][0]
+        assert item["size_mm"] == pytest.approx(1.27)
+        assert item["size_width_mm"] == pytest.approx(1.27)
+        assert item["thickness_mm"] == pytest.approx(0.1)
+
+    def test_reads_legacy_fp_text_nodes(self, tools, tmp_path):
+        board = _write_text_board(
+            tmp_path / "legacy.kicad_pcb",
+            "10 20",
+            '\t\t(fp_text reference "R1"\n'
+            "\t\t\t(at 0 -1.2)\n"
+            '\t\t\t(layer "F.SilkS")\n'
+            "\t\t\t(effects (font (size 1 1)))\n"
+            "\t\t)\n"
+            '\t\t(fp_text value "10k"\n'
+            "\t\t\t(at 0 1.2)\n"
+            '\t\t\t(layer "F.Fab")\n'
+            "\t\t\t(effects (font (size 1 1)))\n"
+            "\t\t)\n"
+            '\t\t(fp_text user "NAME"\n'
+            "\t\t\t(at 0 0)\n"
+            '\t\t\t(layer "F.Fab")\n'
+            "\t\t\t(effects (font (size 1 1)))\n"
+            "\t\t)\n",
+        )
+        result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
+        by_field = {item["field"]: item for item in result["items"]}
+        assert set(by_field) == {"Reference", "Value", "NAME"}
+        assert by_field["Reference"]["text"] == "R1"
+        assert by_field["Reference"]["visible"] is True
+        assert by_field["Value"]["text"] == "10k"
+        assert by_field["NAME"]["text"] == "NAME"

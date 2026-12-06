@@ -13,9 +13,11 @@ All mutation tools create a ``.kicad_pcb.bak`` backup before writing.
 """
 
 import logging
+import math
 from typing import Any
 
 from fastmcp import Context, FastMCP
+import sexpdata
 
 from kcaa.utils.pcb_board_utils import (
     add_gr_arc,
@@ -25,11 +27,18 @@ from kcaa.utils.pcb_board_utils import (
     remove_edge_cuts_items,
 )
 from kcaa.utils.pcb_footprint_utils import (
+    _fp_property_is_hidden,
     find_footprint,
+    find_fp_text_field,
+    fp_world_to_local,
+    get_fp_at,
     get_fp_property,
+    get_fp_text_geometry,
     set_fp_property,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+from kcaa.utils.sexp_utils import normalize_number
+from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +48,178 @@ log = logging.getLogger(__name__)
 # common tool namespace, not eeschema, so it works regardless of which
 # editor window currently has focus.
 _ACTION_UPDATE_PCB = "common.Control.updatePcbFromSchematic"
+
+_TEXT_ITEM_KEYS = frozenset(
+    {
+        "reference",
+        "field",
+        "size_mm",
+        "size_width_mm",
+        "thickness_mm",
+        "relative_x",
+        "relative_y",
+        "x",
+        "y",
+        "rotation_deg",
+        "visible",
+        "justify",
+    }
+)
+_TEXT_GEOMETRY_KEYS = _TEXT_ITEM_KEYS - {"reference", "field"}
+_TEXT_NUMERIC_KEYS = frozenset(
+    {
+        "size_mm",
+        "size_width_mm",
+        "thickness_mm",
+        "relative_x",
+        "relative_y",
+        "x",
+        "y",
+        "rotation_deg",
+    }
+)
+_TEXT_JUSTIFY_FLAGS = frozenset({"left", "right", "top", "bottom", "mirror"})
+
+
+def _child(node: list[Any], key: str) -> list[Any] | None:
+    """Return the first direct child of *node* whose head is *key*."""
+    for sub in node:
+        if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == key:
+            return sub
+    return None
+
+
+def _ensure_effects(node: list[Any]) -> list[Any]:
+    """Return the node's ``effects`` block, creating an empty one if absent."""
+    effects = _child(node, "effects")
+    if effects is None:
+        effects = [sexpdata.Symbol("effects")]
+        node.append(effects)
+    return effects
+
+
+def _ensure_font(node: list[Any]) -> list[Any]:
+    """Return the ``font`` block inside ``effects``, creating it if absent."""
+    effects = _ensure_effects(node)
+    font = _child(effects, "font")
+    if font is None:
+        font = [sexpdata.Symbol("font")]
+        effects.insert(0, font)
+    return font
+
+
+def _apply_text_size(node: list[Any], height: float, width: float) -> None:
+    font = _ensure_font(node)
+    size = _child(font, "size")
+    values = [sexpdata.Symbol("size"), normalize_number(height), normalize_number(width)]
+    if size is None:
+        font.append(values)
+    else:
+        size[:] = values
+
+
+def _apply_text_thickness(node: list[Any], thickness: float) -> None:
+    if thickness == 0:
+        font = _child(_child(node, "effects"), "font")
+        if font is not None:
+            font[:] = [
+                sub
+                for sub in font
+                if not (isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == "thickness")
+            ]
+        return
+    font = _ensure_font(node)
+    thickness_node = _child(font, "thickness")
+    values = [sexpdata.Symbol("thickness"), normalize_number(thickness)]
+    if thickness_node is None:
+        font.append(values)
+    else:
+        thickness_node[:] = values
+
+
+def _is_hide_token(node: Any) -> bool:
+    if isinstance(node, sexpdata.Symbol):
+        return str(node) == "hide"
+    return isinstance(node, list) and len(node) > 0 and _sym(node[0]) == "hide"
+
+
+def _apply_text_visible(node: list[Any], visible: bool) -> None:
+    hidden = _fp_property_is_hidden(node)
+    if hidden == (not visible):
+        return
+    effects = _child(node, "effects")
+    parents = [node] if effects is None else [node, effects]
+    for parent in parents:
+        parent[:] = [sub for sub in parent if not _is_hide_token(sub)]
+    if visible:
+        return
+    hide = [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]
+    layer_index: int | None = None
+    at_index: int | None = None
+    for index, sub in enumerate(node):
+        if not (isinstance(sub, list) and len(sub) > 0):
+            continue
+        key = _sym(sub[0])
+        if key == "layer" and layer_index is None:
+            layer_index = index
+        elif key == "at" and at_index is None:
+            at_index = index
+    if layer_index is not None:
+        insert_at = layer_index + 1
+    elif at_index is not None:
+        insert_at = at_index + 1
+    else:
+        insert_at = min(3, len(node))
+    node.insert(insert_at, hide)
+
+
+def _apply_text_justify(node: list[Any], flags: list[str]) -> None:
+    effects = _child(node, "effects")
+    if not flags:
+        if effects is not None:
+            effects[:] = [
+                sub
+                for sub in effects
+                if not (isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == "justify")
+            ]
+        return
+    effects = _ensure_effects(node)
+    values = [sexpdata.Symbol("justify")] + [sexpdata.Symbol(flag) for flag in flags]
+    justify = _child(effects, "justify")
+    if justify is None:
+        effects.append(values)
+    else:
+        justify[:] = values
+
+
+def _apply_text_at(node: list[Any], dx: float, dy: float) -> None:
+    at = _child(node, "at")
+    if at is None:
+        node.insert(
+            min(3, len(node)),
+            [sexpdata.Symbol("at"), normalize_number(dx), normalize_number(dy), 0],
+        )
+        return
+    while len(at) < 3:
+        at.append(0)
+    at[1] = normalize_number(dx)
+    at[2] = normalize_number(dy)
+
+
+def _apply_text_rotation(node: list[Any], rotation: float) -> None:
+    at = _child(node, "at")
+    if at is None:
+        node.insert(
+            min(3, len(node)),
+            [sexpdata.Symbol("at"), 0, 0, normalize_number(rotation)],
+        )
+        return
+    if len(at) > 3:
+        at[3] = normalize_number(rotation)
+    else:
+        while len(at) < 3:
+            at.append(0)
+        at.append(normalize_number(rotation))
 
 
 def register_pcb_edit_tools(mcp: FastMCP) -> None:
@@ -409,6 +590,252 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
                 results.append({"error": f"{ref}: {exc}", "reference": ref})
 
         applied_count = sum(1 for r in results if r.get("success"))
+
+        backup_path: str | None = None
+        if applied_count > 0:
+            try:
+                backup_path = save_pcb(pcb_path, data)
+            except OSError as exc:
+                return {"error": f"Failed to write PCB file: {exc}"}
+
+        return {
+            "success": applied_count == len(results) and len(results) > 0,
+            "results": results,
+            "count": len(results),
+            "applied_count": applied_count,
+            "failure_count": len(results) - applied_count,
+            "backup_path": backup_path,
+            "pcb_path": pcb_path,
+        }
+
+    @mcp.tool()
+    async def set_footprint_text(
+        pcb_path: str,
+        items: list[dict[str, Any]],
+        ctx: Context | None,
+    ) -> dict[str, Any]:
+        """Set geometry and style of footprint text fields on the PCB.
+
+        Use this to fix dense or overlapping silkscreen text: move a field,
+        change its size/weight, rotate it, align it, or hide/show it.  The
+        field text value itself is untouched; use ``set_footprint_property``
+        for that.
+
+        Each item is applied to one ``(reference, field)`` pair and may set
+        any subset of geometry/style keys (at least one is required).  All
+        items are processed in one parse + one save (single ``.bak``).
+        Partial-apply: a missing footprint or field keeps its own error in
+        ``results`` while the remaining items are still applied and saved.
+        Invalid batches are rejected up front without touching the file.
+
+        Coordinates are mm, +X right, **+Y down**, rotation CCW-positive on
+        screen.  ``relative_x``/``relative_y`` are footprint-local offsets;
+        ``x``/``y`` are absolute board coordinates and are converted back to
+        the local offset before writing.  ``rotation_deg`` is the absolute
+        board angle written as the file's ``at`` angle (the footprint's own
+        rotation is not added), normalized to ``[0, 360)``.
+
+        Back-side (B.Cu) fields use the same rotation + translation transform
+        as front-side fields: a flip mirrors the field's local Y offset, and
+        that local offset is exactly the frame consumed here, so absolute
+        ``x``/``y`` need no extra board-frame mirror.
+
+        Text angles are written in ``[0, 360)``.  A flip normalizes text
+        angles into ``[0, 180)``; both draw identically because orientation is
+        periodic modulo 180, so compare stored angles modulo 180.
+
+        A .kicad_pcb.bak backup is created before writing.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            items: List of per-field specs.  Keys: ``reference`` (required),
+                ``field`` (default ``"Reference"``; case-insensitive),
+                ``size_mm`` (sets both height and width),
+                ``size_width_mm`` (overrides width only; the current height
+                is preserved when given alone), ``thickness_mm``,
+                ``relative_x``, ``relative_y``, ``x``, ``y``,
+                ``rotation_deg`` (absolute board angle), ``visible``,
+                ``justify`` (list of
+                ``left``/``right``/``top``/``bottom``/``mirror``; ``[]``
+                clears alignment to centered).
+            ctx: MCP context (unused).
+
+        Returns:
+            dict with: results (per-item {success, reference, field, previous}
+            or {error, reference, field}), success (all applied), count,
+            applied_count, failure_count, backup_path, pcb_path.
+        """
+        if not isinstance(items, list) or not items:
+            return {"error": "items must not be empty"}
+        for item in items:
+            if not isinstance(item, dict):
+                return {"error": "each item must be a dict"}
+            unknown = set(item) - _TEXT_ITEM_KEYS
+            if unknown:
+                return {
+                    "error": (
+                        f"Unknown item fields: {sorted(unknown)}. Valid: {sorted(_TEXT_ITEM_KEYS)}"
+                    )
+                }
+            ref = item.get("reference")
+            if not isinstance(ref, str) or not ref:
+                return {"error": "items must not contain empty or missing references"}
+            field = item.get("field", "Reference")
+            if not isinstance(field, str) or not field:
+                return {"error": "field must be a non-empty string"}
+            for key in _TEXT_NUMERIC_KEYS:
+                if key not in item:
+                    continue
+                value = item[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return {"error": f"{key} must be a number"}
+                if not math.isfinite(value):
+                    return {"error": f"{key} must be a finite number"}
+            if "visible" in item and not isinstance(item["visible"], bool):
+                return {"error": "visible must be a boolean"}
+            if "justify" in item and (
+                not isinstance(item["justify"], list)
+                or any(not isinstance(flag, str) for flag in item["justify"])
+            ):
+                return {"error": "justify must be a list of flag strings"}
+            if not (_TEXT_GEOMETRY_KEYS & set(item)):
+                return {
+                    "error": (
+                        f"item for '{ref}' ('{field}') must set at least one "
+                        "geometry or style field"
+                    )
+                }
+            has_absolute = "x" in item or "y" in item
+            has_relative = "relative_x" in item or "relative_y" in item
+            if has_absolute and has_relative:
+                return {
+                    "error": (
+                        f"item for '{ref}' must not mix absolute (x/y) and "
+                        "relative (relative_x/relative_y) coordinates"
+                    )
+                }
+            if "justify" in item:
+                flags = [flag.lower() for flag in item["justify"]]
+                invalid = set(flags) - _TEXT_JUSTIFY_FLAGS
+                if invalid:
+                    return {
+                        "error": (
+                            f"invalid justify flags: {sorted(invalid)}. "
+                            f"Valid: {sorted(_TEXT_JUSTIFY_FLAGS)}"
+                        )
+                    }
+                if "left" in flags and "right" in flags:
+                    return {"error": "justify must not contain both 'left' and 'right'"}
+                if "top" in flags and "bottom" in flags:
+                    return {"error": "justify must not contain both 'top' and 'bottom'"}
+            if "size_mm" in item and item["size_mm"] <= 0:
+                return {"error": "size_mm must be > 0"}
+            if "size_width_mm" in item and item["size_width_mm"] <= 0:
+                return {"error": "size_width_mm must be > 0"}
+            if "thickness_mm" in item and item["thickness_mm"] < 0:
+                return {"error": "thickness_mm must be >= 0"}
+
+        pairs = [(item["reference"], item.get("field", "Reference").casefold()) for item in items]
+        if len(set(pairs)) != len(pairs):
+            return {"error": "items must not contain duplicate (reference, field) pairs"}
+
+        data = load_pcb(pcb_path)
+
+        def apply_one(item: dict[str, Any]) -> dict[str, Any]:
+            ref = item["reference"]
+            field = item.get("field", "Reference")
+            try:
+                fp = find_footprint(data, ref)
+            except KeyError as exc:
+                return {"error": str(exc), "reference": ref, "field": field}
+
+            found = find_fp_text_field(fp, field)
+            if found is None:
+                return {
+                    "error": (
+                        f"Text field '{field}' not found on footprint '{ref}'. "
+                        "Use get_footprint_text to see available fields."
+                    ),
+                    "reference": ref,
+                    "field": field,
+                }
+            canonical_field, node = found
+            before = get_fp_text_geometry(fp, node)
+            previous: dict[str, Any] = {}
+
+            has_absolute = "x" in item or "y" in item
+            has_relative = "relative_x" in item or "relative_y" in item
+            if has_absolute:
+                fp_x, fp_y, fp_rotation = get_fp_at(fp)
+                abs_x = float(item.get("x", before["x"]))
+                abs_y = float(item.get("y", before["y"]))
+                dx, dy = fp_world_to_local(fp_x, fp_y, fp_rotation, abs_x, abs_y)
+                if "x" in item:
+                    previous["x"] = before["x"]
+                if "y" in item:
+                    previous["y"] = before["y"]
+            else:
+                dx = float(item["relative_x"]) if "relative_x" in item else before["relative_x"]
+                dy = float(item["relative_y"]) if "relative_y" in item else before["relative_y"]
+                if "relative_x" in item:
+                    previous["relative_x"] = before["relative_x"]
+                if "relative_y" in item:
+                    previous["relative_y"] = before["relative_y"]
+            if has_absolute or has_relative:
+                _apply_text_at(node, dx, dy)
+            if "rotation_deg" in item:
+                previous["rotation_deg"] = before["rotation_deg"]
+                _apply_text_rotation(node, float(item["rotation_deg"]) % 360.0)
+
+            if "size_mm" in item or "size_width_mm" in item:
+                height = float(item["size_mm"]) if "size_mm" in item else before["size_mm"]
+                width = (
+                    float(item["size_width_mm"])
+                    if "size_width_mm" in item
+                    else (height if "size_mm" in item else before["size_width_mm"])
+                )
+                if "size_mm" in item:
+                    previous["size_mm"] = before["size_mm"]
+                    previous["size_width_mm"] = before["size_width_mm"]
+                elif "size_width_mm" in item:
+                    previous["size_width_mm"] = before["size_width_mm"]
+                _apply_text_size(node, height, width)
+
+            if "thickness_mm" in item:
+                previous["thickness_mm"] = before["thickness_mm"]
+                _apply_text_thickness(node, float(item["thickness_mm"]))
+            if "visible" in item:
+                previous["visible"] = before["visible"]
+                _apply_text_visible(node, item["visible"])
+            if "justify" in item:
+                previous["justify"] = list(before["justify"])
+                _apply_text_justify(
+                    node, list(dict.fromkeys(flag.lower() for flag in item["justify"]))
+                )
+
+            return {
+                "success": True,
+                "reference": ref,
+                "field": canonical_field,
+                "previous": previous,
+            }
+
+        results: list[dict[str, Any]] = []
+        for item in items:
+            ref = item["reference"]
+            try:
+                results.append(apply_one(item))
+            except Exception as exc:
+                log.warning("set_footprint_text: reference %r failed: %s", ref, exc)
+                results.append(
+                    {
+                        "error": f"{ref}: {exc}",
+                        "reference": ref,
+                        "field": item.get("field", "Reference"),
+                    }
+                )
+
+        applied_count = sum(1 for result in results if result.get("success"))
 
         backup_path: str | None = None
         if applied_count > 0:

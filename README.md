@@ -384,6 +384,8 @@ kcaa
 | `add_board_outline_arc` | Add an arc to the board outline |
 | `set_board_outline_rect` | Set a rectangular board outline (with optional rounded corners) |
 | `set_footprint_property` | Set a property field on a footprint |
+| `get_footprint_text` | Read a footprint text field's size, thickness, position, rotation, alignment, layer, and visibility |
+| `set_footprint_text` | Set a footprint text field's size, thickness, position, rotation, alignment, or visibility |
 | `add_footprints_to_pcb` | Import footprints from footprint libraries onto the board at given positions, assigning every pad's net |
 | `remove_footprints_from_pcb` | Remove footprints from the board by reference designator (batch) |
 | `update_pcb_from_schematic` | Trigger *Update PCB from Schematic* via KiCad IPC |

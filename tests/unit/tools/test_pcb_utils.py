@@ -6,6 +6,7 @@ These modules are pure helpers (no FastMCP dependency) so they can be
 imported and tested without the mcp.tool() decoration pattern.
 """
 
+from decimal import Decimal
 import os
 import shutil
 
@@ -26,6 +27,7 @@ from kcaa.utils.pcb_footprint_utils import (
     upsert_fp_property,
 )
 from kcaa.utils.pcb_sexp_utils import _serialize, load_pcb, save_pcb
+from kcaa.utils.sexp_utils import normalize_number
 
 FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_board.kicad_pcb")
@@ -659,3 +661,17 @@ class TestLayerFlipMap:
     def test_all_entries_are_symmetric(self):
         for src, dst in LAYER_FLIP_MAP.items():
             assert LAYER_FLIP_MAP.get(dst) == src, f"{src} -> {dst} has no reverse mapping"
+
+
+def test_normalize_number_preserves_large_ints():
+    """Values above 2**53 must not be routed through float and truncated."""
+    value = 2**53 + 1
+    result = normalize_number(value)
+    assert result == value
+    assert isinstance(result, int)
+
+
+def test_normalize_number_rejects_non_contract_types():
+    for value in (True, Decimal("1.0"), "1.0", None):
+        with pytest.raises(TypeError):
+            normalize_number(value)

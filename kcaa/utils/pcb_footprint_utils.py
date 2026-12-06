@@ -13,6 +13,7 @@ and serializing/writing them without overwriting existing files.
 from collections.abc import Iterator
 import copy
 import logging
+import math
 import os
 import re
 from typing import Any
@@ -20,6 +21,7 @@ from typing import Any
 import sexpdata
 
 from kcaa.utils.atomic_io import atomic_write_text
+from kcaa.utils.sexp_utils import normalize_number
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
@@ -84,19 +86,31 @@ def find_footprint(data: list[Any], reference: str) -> list[Any]:
             continue
         if _sym(item[0]) != "footprint":
             continue
-        ref = _get_fp_reference(item)
+        ref = get_fp_reference(item)
         if ref == reference:
             return item
     raise KeyError(f"Footprint '{reference}' not found in PCB")
 
 
-def _get_fp_reference(fp_node: list[Any]) -> str | None:
-    """Extract the Reference property value from a footprint node."""
+def get_fp_reference(fp_node: list[Any]) -> str | None:
+    """Extract the Reference value from a footprint node.
+
+    Current boards store it as a ``property`` node; boards written by older
+    KiCad versions use ``(fp_text reference "R1" ...)``.
+    """
     for sub in fp_node:
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "property":
             name = _sym(sub[1])
             if name == "Reference":
                 return _sym(sub[2])
+    for sub in fp_node:
+        if (
+            isinstance(sub, list)
+            and len(sub) >= 3
+            and _sym(sub[0]) == "fp_text"
+            and _sym(sub[1]) == "reference"
+        ):
+            return _sym(sub[2])
     return None
 
 
@@ -309,12 +323,148 @@ def _propagate_rotation_delta(fp_node: list[Any], delta: float) -> None:
         for sub in child:
             if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
                 old_rot = float(sub[3]) if len(sub) > 3 else 0.0
-                new_rot = _normalize_number((old_rot + delta) % 360)
+                new_rot = normalize_number((old_rot + delta) % 360)
                 if len(sub) > 3:
                     sub[3] = new_rot
                 elif new_rot != 0.0:
                     sub.append(new_rot)
                 break
+
+
+# ---------------------------------------------------------------------------
+# Text field geometry — board properties and legacy fp_text nodes
+# ---------------------------------------------------------------------------
+
+_DEFAULT_TEXT_SIZE_MM = 1.27
+
+
+def _child(node: Any, key: str) -> list[Any] | None:
+    """Return the first direct child of *node* whose head is *key*."""
+    if not isinstance(node, list):
+        return None
+    for sub in node:
+        if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == key:
+            return sub
+    return None
+
+
+def _fp_text_field_name(node: list[Any]) -> str:
+    """Return the user-facing field name for a ``property``/``fp_text`` node."""
+    if _sym(node[0]) == "property":
+        return _sym(node[1])
+    kind = _sym(node[1]) if len(node) > 1 else ""
+    if kind == "reference":
+        return "Reference"
+    if kind == "value":
+        return "Value"
+    # ``fp_text user "NAME"`` carries the field name as its text value.
+    return _sym(node[2]) if len(node) > 2 else kind
+
+
+def iter_fp_text_fields(fp_node: list[Any]) -> Iterator[tuple[str, list[Any]]]:
+    """Yield ``(field_name, node)`` for every text field of a footprint.
+
+    Supports current ``property`` nodes and legacy ``fp_text`` nodes
+    (``reference`` / ``value`` / ``user``).  ``fp_text_box`` is intentionally
+    excluded: it has no ``(at ...)`` node and is handled by the flip path;
+    text boxes are out of scope for this change.
+    """
+    for sub in fp_node:
+        if not (isinstance(sub, list) and len(sub) >= 3):
+            continue
+        key = _sym(sub[0])
+        if key == "property":
+            yield _sym(sub[1]), sub
+        elif key == "fp_text":
+            yield _fp_text_field_name(sub), sub
+
+
+def find_fp_text_field(fp_node: list[Any], field: str) -> tuple[str, list[Any]] | None:
+    """Return ``(canonical_field_name, node)`` matching *field* case-insensitively."""
+    target = field.casefold()
+    for name, node in iter_fp_text_fields(fp_node):
+        if name.casefold() == target:
+            return name, node
+    return None
+
+
+def fp_local_to_world(
+    fp_x: float, fp_y: float, fp_rotation: float, dx: float, dy: float
+) -> tuple[float, float]:
+    """Transform a footprint-local offset to board coordinates (mm, +Y down)."""
+    theta = math.radians(fp_rotation)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    return fp_x + dx * cos_t + dy * sin_t, fp_y - dx * sin_t + dy * cos_t
+
+
+def fp_world_to_local(
+    fp_x: float, fp_y: float, fp_rotation: float, x: float, y: float
+) -> tuple[float, float]:
+    """Transform board coordinates to a footprint-local offset (mm, +Y down)."""
+    theta = math.radians(fp_rotation)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    offset_x = x - fp_x
+    offset_y = y - fp_y
+    return offset_x * cos_t - offset_y * sin_t, offset_x * sin_t + offset_y * cos_t
+
+
+def get_fp_text_geometry(fp_node: list[Any], node: list[Any]) -> dict[str, Any]:
+    """Return the geometry/style of one footprint text field.
+
+    ``x``/``y`` are board coordinates derived from the node's local ``at``
+    offset and the footprint's placement/rotation.  ``rotation_deg`` and the
+    ``justify`` flags are returned exactly as stored in the file.
+    """
+    fp_x, fp_y, fp_rotation = get_fp_at(fp_node)
+
+    dx = dy = 0.0
+    rotation = 0.0
+    at_node = _child(node, "at")
+    if at_node is not None:
+        if len(at_node) > 1:
+            dx = float(at_node[1])
+        if len(at_node) > 2:
+            dy = float(at_node[2])
+        if len(at_node) > 3:
+            rotation = float(at_node[3])
+
+    effects = _child(node, "effects")
+    font = _child(effects, "font")
+    size_node = _child(font, "size")
+    if size_node is not None and len(size_node) > 1:
+        size_h = float(size_node[1])
+        size_w = float(size_node[2]) if len(size_node) > 2 else size_h
+    else:
+        size_h = size_w = _DEFAULT_TEXT_SIZE_MM
+
+    thickness_node = _child(font, "thickness")
+    thickness = float(thickness_node[1]) if thickness_node is not None else 0.0
+
+    justify: list[str] = []
+    justify_node = _child(effects, "justify")
+    if justify_node is not None:
+        justify = [_sym(value) for value in justify_node[1:]]
+
+    layer_node = _child(node, "layer")
+    layer = _sym(layer_node[1]) if layer_node is not None and len(layer_node) > 1 else ""
+
+    x, y = fp_local_to_world(fp_x, fp_y, fp_rotation, dx, dy)
+    return {
+        "size_mm": size_h,
+        "size_width_mm": size_w,
+        "thickness_mm": thickness,
+        "x": x,
+        "y": y,
+        "relative_x": dx,
+        "relative_y": dy,
+        "rotation_deg": rotation,
+        "justify": justify,
+        "mirrored": "mirror" in justify,
+        "layer": layer,
+        "visible": not _fp_property_is_hidden(node),
+    }
 
 
 def flip_fp_layers(
@@ -554,20 +704,9 @@ def _readjust_rotation(child: list[Any], fp_rotation: float) -> None:
         _set_child_at_rotation(child, (stored if stored is not None else 0.0) - fp_rotation)
 
 
-def _normalize_number(value: float) -> int | float:
-    """Return *value* as an ``int`` when integral.
-
-    KiCad writes whole millimetre/degree values without a trailing ``.0``.
-    Normalising matches that formatting and avoids emitting ``-0.0``; it does
-    not make a flip/unflip byte-identical, because text angles are stored
-    modulo 180 (270 -> 90 -> 90) and only the orientation is restored.
-    """
-    return int(value) if value == int(value) else value
-
-
 def _negate_y_coord(value: Any) -> int | float:
     """Return the negated Y coordinate, normalised (no ``-0.0``, no ``.0``)."""
-    return _normalize_number(-float(value))
+    return normalize_number(-float(value))
 
 
 def _mirror_primitives(node: list[Any]) -> None:
@@ -661,9 +800,9 @@ def _flip_fp_rotation(fp_node: list[Any]) -> None:
             if new_rot == 0.0:
                 del sub[3:]
             elif len(sub) > 3:
-                sub[3] = _normalize_number(new_rot)
+                sub[3] = normalize_number(new_rot)
             else:
-                sub.append(_normalize_number(new_rot))
+                sub.append(normalize_number(new_rot))
             return
 
 
@@ -682,9 +821,9 @@ def _flip_pad_rotation(child: list[Any]) -> None:
             if angle == 0.0:
                 del sub[3:]
             elif len(sub) > 3:
-                sub[3] = _normalize_number(angle)
+                sub[3] = normalize_number(angle)
             else:
-                sub.append(_normalize_number(angle))
+                sub.append(normalize_number(angle))
             return
 
 
@@ -702,7 +841,7 @@ def _flip_text_rotation(child: list[Any]) -> None:
     for sub in child:
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
             if len(sub) > 3:
-                sub[3] = _normalize_number(float(sub[3]))
+                sub[3] = normalize_number(float(sub[3]))
             return
 
 
@@ -774,10 +913,10 @@ def _mirror_text_box(child: list[Any]) -> None:
     angle = (180.0 - stored) % 360.0
     for sub in child:
         if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "angle":
-            sub[1] = _normalize_number(angle)
+            sub[1] = normalize_number(angle)
             break
     else:
-        child.append([sexpdata.Symbol("angle"), _normalize_number(angle)])
+        child.append([sexpdata.Symbol("angle"), normalize_number(angle)])
 
 
 def _flip_text_box(child: list[Any]) -> None:
