@@ -484,6 +484,77 @@ class TestRenderBoardBaseline:
         assert report["pad_labels"] > 0
 
 
+class TestExcludeNets:
+    """#392: selected nets are dropped from the ratsnest, pads stay drawn.
+
+    Fixture nets: GND (R1.2, J1.1 — already routed by the fixture track),
+    VCC (R1.1, C1.1 — unrouted) and NET_A (C1.2, J1.2 — unrouted).
+    """
+
+    GND_PADS = ["R1.2", "J1.1"]
+    VCC_PADS = ["R1.1", "C1.1"]
+
+    def _render(self, exclude_nets, **kwargs):
+        kwargs.setdefault("connect_pads", [*self.GND_PADS, *self.VCC_PADS])
+        return render_board(BOARD_FIXTURE, exclude_nets=exclude_nets, **kwargs)
+
+    def test_exact_name_drops_net(self):
+        lines, _, report = self._render(["GND"])
+        assert report["excluded_nets"] == ["GND"]
+        assert report["exclude_nets_unmatched"] == []
+        # GND would otherwise be reported as routed; it is dropped whole.
+        assert report["routed_nets"] == []
+        assert report["pending_nets"] == ["VCC"]
+        assert "excluded 1 net(s) (GND)" in "\n".join(lines)
+
+    @pytest.mark.parametrize(
+        ("pattern", "hit"),
+        [("G*", "GND"), ("G?D", "GND"), ("*CC", "VCC"), ("*C?", "VCC")],
+    )
+    def test_glob_patterns_drop_net(self, pattern, hit):
+        _, _, report = self._render([pattern])
+        assert report["excluded_nets"] == [hit]
+        assert report["exclude_nets_unmatched"] == []
+        assert hit not in report["pending_nets"]
+        assert hit not in report["routed_nets"]
+
+    def test_matching_is_case_sensitive(self):
+        _, _, report = self._render(["gnd"])
+        assert report["excluded_nets"] == []
+        assert report["exclude_nets_unmatched"] == ["gnd"]
+        assert report["routed_nets"] == ["GND"]  # GND untouched
+
+    def test_unmatched_patterns_keep_input_order(self):
+        _, _, report = self._render(["/NOPE", "GND", "/NOPE"])
+        assert report["exclude_nets_unmatched"] == ["/NOPE"]
+        assert report["excluded_nets"] == ["GND"]
+
+    def test_none_leaves_report_and_lines_unchanged(self):
+        kwargs = {"connect_pads": [*self.GND_PADS, *self.VCC_PADS], "include_pad_coords": True}
+        baseline_lines, _, baseline = render_board(BOARD_FIXTURE, **kwargs)
+        lines, _, explicit = render_board(BOARD_FIXTURE, exclude_nets=None, **kwargs)
+        assert explicit == baseline
+        assert lines == baseline_lines
+        assert "excluded_nets" not in explicit
+        assert "exclude_nets_unmatched" not in explicit
+        assert not any(line.startswith("exclude_nets:") for line in lines)
+
+    def test_excluded_net_pads_stay_visible(self):
+        baseline = self._render(None, include_pad_coords=True)[2]
+        filtered = self._render(["GND"], include_pad_coords=True)[2]
+        gnd_pads = [p for p in filtered["pads_coords"] if p["net"] == "GND"]
+        assert len(gnd_pads) == 2
+        assert gnd_pads == [p for p in baseline["pads_coords"] if p["net"] == "GND"]
+        assert filtered["pads_coords"] == baseline["pads_coords"]
+        assert filtered["pad_labels"] == baseline["pad_labels"]
+        assert filtered["pads"] == baseline["pads"]
+
+    def test_without_connect_pads_reports_empty_excluded(self):
+        _, _, report = render_board(BOARD_FIXTURE, exclude_nets=["GND", "/NOPE"])
+        assert report["excluded_nets"] == []
+        assert report["exclude_nets_unmatched"] == ["/NOPE"]
+
+
 class TestPadLabelCollision:
     def test_dense_pads_skip_overlapping_labels(self, tmp_path):
         lines, _, report = render_board(_dense_board_path(tmp_path))
@@ -901,6 +972,7 @@ class TestToolRegistration:
             "label_format",
             "show_footprint_refs",
             "min_width_px",
+            "exclude_nets",
         ):
             assert param in sig.parameters
         assert sig.parameters["show_pad_labels"].default is True
@@ -908,6 +980,7 @@ class TestToolRegistration:
         assert sig.parameters["label_format"].default == "number"
         assert sig.parameters["show_footprint_refs"].default is True
         assert sig.parameters["min_width_px"].default is None
+        assert sig.parameters["exclude_nets"].default is None
 
     def test_tool_returns_report_and_image(self, tmp_path):
         tools = _get_tools()
@@ -921,6 +994,19 @@ class TestToolRegistration:
         assert "report=" in report_text
         assert "pads_coords" in report_text
         assert img.data[:8] == b"\x89PNG\r\n\x1a\n"
+
+    def test_tool_forwards_exclude_nets(self):
+        tools = _get_tools()
+        report_text, _ = _run(
+            tools["export_pcb_layer_image"](
+                pcb_path=BOARD_FIXTURE,
+                connect_pads=["R1.2", "J1.1"],
+                exclude_nets=["GND", "/NOPE"],
+                ctx=None,
+            )
+        )
+        assert "'excluded_nets': ['GND']" in report_text
+        assert "'exclude_nets_unmatched': ['/NOPE']" in report_text
 
     def test_tool_downscales_image_but_keeps_text_report(self, tmp_path):
         tools = _get_tools()

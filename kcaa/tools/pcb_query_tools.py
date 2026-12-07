@@ -8,6 +8,7 @@ boxes, net list, and ratsnest (unconnected pads).
 
 from collections import defaultdict
 import contextlib
+import fnmatch
 import logging
 import math
 import re
@@ -110,6 +111,40 @@ def _net_sort_key(net: dict[str, Any]) -> tuple[int, Any, str]:
     net_id = net.get("net_id")
     name = str(net.get("name", ""))
     return (0, net_id, name) if isinstance(net_id, int) else (1, name.lower(), name)
+
+
+def _resolve_excluded_nets(patterns: list[str], board_nets: set[str]) -> tuple[set[str], list[str]]:
+    """Resolve net-exclusion ``patterns`` against the net names on the board.
+
+    Matching is case-sensitive.  A pattern with no shell glob metacharacter
+    (``*``, ``?`` or ``[``) matches only the net name exactly equal to it; a
+    pattern containing any of those characters is matched solely with
+    ``fnmatch.fnmatchcase(name, pattern)`` — no literal-equality fallback,
+    the glob is the whole rule for that pattern.
+
+    Patterns are resolved against every net name actually present on the
+    board, not just the nets a caller requested, so a typo is reported
+    instead of silently doing nothing.
+
+    Returns ``(matched, unmatched)``: every board net name selected by at
+    least one pattern (each name once), and the patterns that hit no board
+    net (input order, duplicates removed).
+
+    ``render_board_tools`` carries a verbatim copy of this helper — the two
+    tool modules stay independent and must not import one another; keep the
+    copies in sync.
+    """
+    matched: set[str] = set()
+    unmatched: list[str] = []
+    for pattern in patterns:
+        if any(ch in pattern for ch in "*?["):
+            hits = {name for name in board_nets if fnmatch.fnmatchcase(name, pattern)}
+        else:
+            hits = {pattern} if pattern in board_nets else set()
+        matched.update(hits)
+        if not hits and pattern not in unmatched:
+            unmatched.append(pattern)
+    return matched, unmatched
 
 
 def register_pcb_query_tools(mcp: FastMCP) -> None:
@@ -704,6 +739,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         pcb_path: str,
         ctx: Context | None,
         get_connected_pads: bool = False,
+        exclude_nets: list[str] | None = None,
     ) -> dict[str, Any]:
         """Get unconnected pads (ratsnest) for a KiCad PCB board.
 
@@ -731,6 +767,17 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 — pads that already have a track or via endpoint at their
                 centre (or are covered by a same-net zone).  Default
                 ``False`` for efficiency.
+            exclude_nets: Optional list of net names (or ``fnmatch`` globs,
+                e.g. ``"GND*"``) to skip entirely.  An excluded net yields
+                no ``unconnected`` or ``connected_pads`` record, and
+                ``unconnected_count`` / ``connected_count`` /
+                ``fully_routed`` all describe the filtered set.  Matching is
+                case-sensitive: a pattern with no ``*``, ``?`` or ``[`` must
+                equal the net name exactly, and one containing any of them
+                is matched only with ``fnmatch.fnmatchcase``.  Patterns are
+                resolved against every net that owns pads on the board, so
+                a typo is reported in ``exclude_nets_unmatched``.  Default
+                ``None`` leaves the output unchanged.
 
         Returns:
             dict with:
@@ -744,6 +791,11 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 connected_count: number of connected pads (only when
                     *get_connected_pads* is ``True``).
                 fully_routed: True if no unconnected pads were found
+                excluded_nets: sorted names of the nets this call dropped
+                    (only when *exclude_nets* is given).
+                exclude_nets_unmatched: patterns that matched no net on the
+                    board, in input order without duplicates (only when
+                    *exclude_nets* is given).
 
             Nets with a single pad have no connection target, so they
             appear in neither ``unconnected`` nor ``connected_pads``.
@@ -786,6 +838,20 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                     abs_x = fp_x + rel_x * cos_t + rel_y * sin_t
                     abs_y = fp_y - rel_x * sin_t + rel_y * cos_t
                     pads_by_net[net_key].append((ref, str(pad_num), abs_x, abs_y))
+
+        # Drop whole excluded nets before any connectivity analysis: they
+        # produce no ``unconnected``/``connected_pads`` record and the
+        # counts below describe the filtered set.  Patterns resolve against
+        # every net that owns pads (pads_by_net keys), so typos are still
+        # reported for a net that would otherwise be irrelevant here.
+        excluded_nets_dropped: list[str] = []
+        exclude_nets_unmatched: list[str] = []
+        if exclude_nets is not None:
+            excluded, exclude_nets_unmatched = _resolve_excluded_nets(
+                exclude_nets, set(pads_by_net)
+            )
+            excluded_nets_dropped = sorted(net for net in pads_by_net if net in excluded)
+            pads_by_net = {net: pads for net, pads in pads_by_net.items() if net not in excluded}
 
         # Build track endpoint set keyed by (net_key, rounded_x, rounded_y)
         # so track endpoints from one net cannot falsely mark another net connected.
@@ -936,19 +1002,27 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                     }
                 )
 
+        result: dict[str, Any]
         if get_connected_pads:
-            return {
+            result = {
                 "unconnected": unconnected,
                 "connected_pads": connected_pads,
                 "unconnected_count": len(unconnected),
                 "connected_count": len(connected_pads),
                 "fully_routed": len(unconnected) == 0,
             }
-        return {
-            "unconnected": unconnected,
-            "unconnected_count": len(unconnected),
-            "fully_routed": len(unconnected) == 0,
-        }
+        else:
+            result = {
+                "unconnected": unconnected,
+                "unconnected_count": len(unconnected),
+                "fully_routed": len(unconnected) == 0,
+            }
+        if exclude_nets is not None:
+            # Opt-in keys only: callers that never pass `exclude_nets` get
+            # the exact same dict as before.
+            result["excluded_nets"] = excluded_nets_dropped
+            result["exclude_nets_unmatched"] = exclude_nets_unmatched
+        return result
 
     @mcp.tool()
     async def score_placement(

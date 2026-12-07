@@ -552,6 +552,91 @@ class TestGetRatsnest:
         assert isinstance(result["connected_pads"], list)
 
 
+class TestGetRatsnestExcludeNets:
+    """#392: excluded nets vanish from every ratsnest record and count.
+
+    Fixture nets: GND, VCC and NET_A, two pads each and all unrouted.
+    """
+
+    def test_exact_name_skips_net(self, tools):
+        result = _run(tools["get_ratsnest"](pcb_path=BOARD_FIXTURE, ctx=None, exclude_nets=["GND"]))
+        assert result["excluded_nets"] == ["GND"]
+        assert result["exclude_nets_unmatched"] == []
+        assert not any(r["net"] == "GND" for r in result["unconnected"])
+        assert result["unconnected_count"] == len(result["unconnected"]) == 4
+        assert result["fully_routed"] is False
+
+    @pytest.mark.parametrize(
+        ("pattern", "hit"),
+        [("G*", "GND"), ("G?D", "GND"), ("*CC", "VCC"), ("*C?", "VCC")],
+    )
+    def test_glob_patterns_skip_net(self, tools, pattern, hit):
+        result = _run(
+            tools["get_ratsnest"](pcb_path=BOARD_FIXTURE, ctx=None, exclude_nets=[pattern])
+        )
+        assert result["excluded_nets"] == [hit]
+        assert result["exclude_nets_unmatched"] == []
+        assert {r["net"] for r in result["unconnected"]}.isdisjoint({hit})
+
+    def test_matching_is_case_sensitive(self, tools):
+        result = _run(tools["get_ratsnest"](pcb_path=BOARD_FIXTURE, ctx=None, exclude_nets=["gnd"]))
+        assert result["excluded_nets"] == []
+        assert result["exclude_nets_unmatched"] == ["gnd"]
+        assert {r["net"] for r in result["unconnected"]} == {"GND", "VCC", "NET_A"}
+
+    def test_unmatched_patterns_keep_input_order_and_dedupe(self, tools):
+        result = _run(
+            tools["get_ratsnest"](
+                pcb_path=BOARD_FIXTURE, ctx=None, exclude_nets=["/NOPE", "GND", "/NOPE"]
+            )
+        )
+        assert result["exclude_nets_unmatched"] == ["/NOPE"]
+        assert result["excluded_nets"] == ["GND"]
+
+    def test_none_leaves_output_unchanged(self, tools):
+        baseline = _run(
+            tools["get_ratsnest"](pcb_path=BOARD_FIXTURE, ctx=None, get_connected_pads=True)
+        )
+        explicit = _run(
+            tools["get_ratsnest"](
+                pcb_path=BOARD_FIXTURE, ctx=None, get_connected_pads=True, exclude_nets=None
+            )
+        )
+        assert explicit == baseline
+        assert "excluded_nets" not in explicit
+        assert "exclude_nets_unmatched" not in explicit
+
+    def test_fully_routed_describes_filtered_set(self, tools, board_two_pads_unrouted):
+        baseline = _run(tools["get_ratsnest"](pcb_path=board_two_pads_unrouted, ctx=None))
+        assert baseline["fully_routed"] is False
+        result = _run(
+            tools["get_ratsnest"](pcb_path=board_two_pads_unrouted, ctx=None, exclude_nets=["N1"])
+        )
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+        assert result["excluded_nets"] == ["N1"]
+
+    def test_excluded_net_absent_from_connected_pads(self, tools, board_two_pads_routed):
+        baseline = _run(
+            tools["get_ratsnest"](pcb_path=board_two_pads_routed, ctx=None, get_connected_pads=True)
+        )
+        assert baseline["connected_count"] == 2
+        result = _run(
+            tools["get_ratsnest"](
+                pcb_path=board_two_pads_routed,
+                ctx=None,
+                get_connected_pads=True,
+                exclude_nets=["N1"],
+            )
+        )
+        assert result["connected_pads"] == []
+        assert result["connected_count"] == len(result["connected_pads"]) == 0
+        assert result["unconnected"] == []
+        assert result["fully_routed"] is True
+        assert result["excluded_nets"] == ["N1"]
+
+
 class TestListTracks:
     def test_returns_valid_structure(self, tools):
         """Base board has 1 existing segment."""
