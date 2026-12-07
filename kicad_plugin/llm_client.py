@@ -195,6 +195,63 @@ def _normalize_tool_calls(tool_calls: Any) -> Any:
     return normalized
 
 
+def _flatten_stream_content(value: Any) -> str:
+    """Return one streamed ``delta.content`` as plain text (#386).
+
+    OpenAI-compatible servers usually stream ``delta.content`` as a string,
+    but Mistral's reasoning models (mistral-large-4 / Magistral) send an
+    array of typed content blocks instead::
+
+        [{"type": "thinking",
+          "thinking": [{"type": "text", "text": "The user just"}],
+          "closed": True},
+         {"type": "text", "text": "OK"}]
+
+    Only ``type == "text"`` blocks contribute.  Reasoning (``thinking``),
+    image and tool blocks are ignored rather than JSON-pasted into the
+    reply, which matches the non-streaming OpenAI path: ``_openai_request``
+    returns ``message.content`` as the provider sent it and never promotes
+    block reasoning into ``reasoning_content``.
+
+    - ``str`` -> returned unchanged
+    - ``list`` -> the text of its ``type == "text"`` blocks, in order
+    - ``dict`` -> the same block rules for that single block
+    - anything else -> ``""``
+
+    A text block's ``text`` may itself be a list of
+    ``{"type": "text", "text": ...}`` blocks; those are joined too.
+
+    ``_SUBPROCESS_SSE_SCRIPT`` inlines the same logic as ``flatten_content``
+    (the relay cannot import this module; keep the two in sync).
+
+    Never raises.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        blocks = value
+    elif isinstance(value, dict):
+        blocks = [value]
+    else:
+        return ""
+    parts: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+        elif isinstance(text, list):
+            for inner in text:
+                if (
+                    isinstance(inner, dict)
+                    and inner.get("type") == "text"
+                    and isinstance(inner.get("text"), str)
+                ):
+                    parts.append(inner["text"])
+    return "".join(parts)
+
+
 def _wire_message(msg: dict[str, Any]) -> dict[str, Any]:
     """Copy only the fields defined by the chat-message wire contract.
 
@@ -1020,6 +1077,37 @@ def emit(kind, payload):
     sys.stdout.flush()
 
 
+def flatten_content(value):
+    # Inlined copy of _flatten_stream_content (the relay cannot import the
+    # plugin module; keep the two in sync): a string passes through, a typed
+    # content-block list/dict contributes only its text blocks, and
+    # thinking/image/tool blocks are ignored (#386).
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        blocks = value
+    elif isinstance(value, dict):
+        blocks = [value]
+    else:
+        return ""
+    parts = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+        elif isinstance(text, list):
+            for inner in text:
+                if (
+                    isinstance(inner, dict)
+                    and inner.get("type") == "text"
+                    and isinstance(inner.get("text"), str)
+                ):
+                    parts.append(inner["text"])
+    return "".join(parts)
+
+
 try:
     url = sys.argv[1]
     headers = json.loads(sys.argv[2])
@@ -1134,13 +1222,14 @@ try:
                 if fr is not None:
                     finish_reason = fr
                 delta = choice.get("delta", {})
-                content = delta.get("content")
-                if isinstance(content, str):
-                    if content:
-                        text_parts.append(content)
-                        emit("SSE-DATA", {"content": content})
+                content = flatten_content(delta.get("content"))
+                if content:
+                    text_parts.append(content)
+                    emit("SSE-DATA", {"content": content})
                 reasoning_part = delta.get("reasoning_content")
-                if reasoning_part:
+                # Some shims send reasoning as blocks too; only strings can
+                # join into the accumulated text (#386).
+                if isinstance(reasoning_part, str) and reasoning_part:
                     reasoning.append(reasoning_part)
                 for tc_delta in delta.get("tool_calls") or []:
                     # Inlined copy of _tool_call_slot (the relay cannot import
@@ -4330,7 +4419,10 @@ class LLMClient:
                             finish_reason = fr
 
                         delta = choice.get("delta", {})
-                        content = delta.get("content")
+                        # Reasoning shims (Mistral / Magistral) stream
+                        # content as typed blocks instead of a string; only
+                        # text blocks reach the transcript (#386).
+                        content = _flatten_stream_content(delta.get("content"))
                         if content:
                             text_parts.append(content)
                             try:
@@ -4339,7 +4431,9 @@ class LLMClient:
                                 log.error("Text delta callback error in streaming: %s", e)
 
                         reasoning = delta.get("reasoning_content")
-                        if reasoning:
+                        # Some shims send reasoning as blocks too; only
+                        # strings can join into the accumulated text (#386).
+                        if isinstance(reasoning, str) and reasoning:
                             _current_reasoning.append(reasoning)
 
                         for tc_delta in delta.get("tool_calls") or []:
@@ -4917,6 +5011,13 @@ class LLMClient:
             return {"error": f"{label} response contained no choices"}
         choice = _choices[0]
         message = choice.get("message", {})
+        # Some providers return content as typed blocks even without
+        # streaming; keep history text-only so downstream slicing works
+        # (#386).  None/str keep their existing pass-through behavior.
+        if isinstance(message, dict):
+            content = message.get("content")
+            if content is not None and not isinstance(content, str):
+                message["content"] = _flatten_stream_content(content)
         # Ollama's OpenAI-compatible endpoint (/v1/chat/completions) returns
         # tool-call arguments as JSON objects; normalize the copy we hand back
         # so downstream json.loads(arguments) works.

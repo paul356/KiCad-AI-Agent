@@ -2802,6 +2802,53 @@ class TestOpenAICompatibleRequests:
 
         assert post.call_args.args[0] == "https://gateway.example/v1/chat/completions"
 
+    def test_call_openai_flattens_block_typed_content(self):
+        """A non-streaming reply can also carry typed content blocks (#386)."""
+        client = _make_client()
+        body = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": [{"type": "text", "text": "."}],
+                                "closed": True,
+                            },
+                            {"type": "text", "text": "OK"},
+                        ],
+                    },
+                }
+            ]
+        }
+        with patch(
+            "kicad_plugin.llm_client._https_post_json",
+            return_value=(200, json.dumps(body)),
+        ):
+            result = client._call_openai("sys", [])
+
+        assert "error" not in result, result.get("error")
+        assert result["message"]["content"] == "OK"
+
+    @pytest.mark.parametrize("content", ["plain", "", None])
+    def test_call_openai_keeps_string_and_none_content(self, content):
+        client = _make_client()
+        body = {
+            "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": content}}
+            ]
+        }
+        with patch(
+            "kicad_plugin.llm_client._https_post_json",
+            return_value=(200, json.dumps(body)),
+        ):
+            result = client._call_openai("sys", [])
+
+        assert "error" not in result, result.get("error")
+        assert result["message"]["content"] == content
+
     def test_custom_base_url_remains_available_on_anthropic_provider(self):
         client = _make_client()
         client._settings.llm_provider = "anthropic"
@@ -3171,6 +3218,45 @@ class TestHttpsFallback:
 # ---------------------------------------------------------------------------
 
 
+class TestFlattenStreamContent:
+    """``_flatten_stream_content`` turns block-typed deltas into text (#386)."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (None, ""),
+            ("", ""),
+            ("plain", "plain"),
+            ({"type": "text", "text": "block"}, "block"),
+            ([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], "ab"),
+            (
+                [{"type": "thinking", "thinking": [{"type": "text", "text": "x"}], "closed": True}],
+                "",
+            ),
+            ([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}], ""),
+            (
+                [
+                    {
+                        "type": "text",
+                        "text": [{"type": "text", "text": "n"}, {"type": "text", "text": "m"}],
+                    }
+                ],
+                "nm",
+            ),
+            ({"type": "text", "text": 7}, ""),
+            ([{"type": "text", "text": "ok"}, "junk", None], "ok"),
+            (42, ""),
+            (["bare string"], ""),
+            ([], ""),
+        ],
+    )
+    def test_normalizes_without_raising(self, value, expected):
+        assert llm_client._flatten_stream_content(value) == expected
+
+    def test_arbitrary_object_returns_empty_string(self):
+        assert llm_client._flatten_stream_content(object()) == ""
+
+
 class TestStreaming:
     def _make_sse_response(self, lines):
         """Return a mock response object that yields SSE lines via readline()."""
@@ -3211,6 +3297,72 @@ class TestStreaming:
         assert chunks == ["Hello", " world"]
         assert result["message"]["content"] == "Hello world"
         assert result["finish_reason"] == "stop"
+
+    def test_stream_openai_flattens_block_typed_content_deltas(self):
+        """Mistral reasoning models stream delta.content as content blocks
+        (#386): thinking blocks are skipped and only text reaches the panel."""
+        client = _make_client()
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":""},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"The user just"}],"closed":true}]},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"."}],"closed":true},'
+            '{"type":"text","text":"OK"}]},"finish_reason":"stop"}],"usage":{}}',
+            "data: [DONE]",
+        ]
+        events = []
+        mock_resp = self._make_sse_response(sse_lines)
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            result = client._stream_openai("sys", [], on_stream_event=events.append)
+
+        assert "error" not in result, result.get("error")
+        assert result["message"]["content"] == "OK"
+        assert [e for e in events if e["type"] == "text_chunk"] == [
+            {"type": "text_chunk", "content": "OK"}
+        ]
+        assert result["finish_reason"] == "stop"
+
+    def test_stream_openai_mixes_string_and_block_deltas_in_order(self):
+        client = _make_client()
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":"A"},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"text","text":"B"}]},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":"C"},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"..."}],"closed":true},'
+            '{"type":"text","text":"D"}]},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        chunks = []
+        mock_resp = self._make_sse_response(sse_lines)
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            result = client._stream_openai("sys", [], on_stream_event=_on_event_collect(chunks))
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["A", "B", "C", "D"]
+        assert result["message"]["content"] == "ABCD"
+
+    def test_stream_openai_ignores_block_typed_reasoning_content(self):
+        """reasoning_content sent as blocks must not reach the join (#386)."""
+        client = _make_client()
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":"OK","reasoning_content":'
+            '[{"type":"thinking","thinking":[{"type":"text","text":"x"}],'
+            '"closed":true}]},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        chunks = []
+        mock_resp = self._make_sse_response(sse_lines)
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            result = client._stream_openai("sys", [], on_stream_event=_on_event_collect(chunks))
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["OK"]
+        assert result["message"]["content"] == "OK"
+        assert "reasoning_content" not in result["message"]
 
     def test_stream_openai_emits_text_boundary_events(self):
         """text_start precedes the chunks and text_end follows the last one —
@@ -5574,6 +5726,40 @@ class TestSubprocessSSEStream:
         assert chunks == ["Hello", " world"]
         assert result["message"]["content"] == "Hello world"
         assert result["finish_reason"] == "stop"
+
+    def test_openai_block_typed_content_is_flattened(self):
+        """The relay must flatten Mistral's block-typed deltas too (#386)."""
+        lines = [
+            'data: {"choices":[{"delta":{"content":""},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"The user just"}],"closed":true}]},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"."}],"closed":true},'
+            '{"type":"text","text":"OK"}]},"finish_reason":"stop"}],"usage":{}}',
+            "data: [DONE]",
+        ]
+        result, chunks = self._relay(lines, fmt="openai")
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["OK"]
+        assert result["message"]["content"] == "OK"
+        assert result["finish_reason"] == "stop"
+
+    def test_openai_block_typed_reasoning_content_is_ignored(self):
+        """The relay must not join block-typed reasoning_content (#386)."""
+        lines = [
+            'data: {"choices":[{"delta":{"content":"OK","reasoning_content":'
+            '[{"type":"thinking","thinking":[{"type":"text","text":"x"}],'
+            '"closed":true}]},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        result, chunks = self._relay(lines, fmt="openai")
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["OK"]
+        assert result["message"]["content"] == "OK"
+        assert "reasoning_content" not in result["message"]
 
     def test_openai_tool_calls_and_reasoning_aggregated(self):
         lines = [
