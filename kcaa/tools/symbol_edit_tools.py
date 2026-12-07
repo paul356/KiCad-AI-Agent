@@ -4137,12 +4137,18 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             y: Y placement coordinate in mm (will be aligned to 1.27 mm / 50-mil grid).
             rotation: Rotation in degrees; must be 0, 90, 180, or 270.
             value: Override for the Value property. Defaults to symbol_name.
-            fields_autoplaced: When True (default) the placed symbol is marked
-                ``(fields_autoplaced yes)`` so KiCad will automatically
-                re-flow the Reference/Value field positions when the
-                schematic is opened.  Set to False to suppress the flag,
-                keeping the field positions fixed at the coordinates
-                computed by this tool.
+            fields_autoplaced: When True (default) the placed symbol node is
+                written with ``(fields_autoplaced yes)``, recording that the
+                Reference/Value positions came from an autoplace pass.  When
+                False the node is omitted and every property of the placed
+                symbol carries ``(do_not_autoplace yes)``.  Either way the
+                field coordinates are computed and written here (Reference
+                ``FIELD_GAP`` = 2.6 mm above the pin-inclusive world bbox,
+                Value a further 2.4 mm below the Reference, i.e. 0.2 mm
+                above the bbox top); opening the schematic in KiCad does
+                not reposition them — positions are recomputed only when the
+                symbol is moved/rotated or autoplace is triggered again, and
+                ``do_not_autoplace`` opts a field out of that pass.
 
         Returns:
             dict with keys: success (bool), reference_assigned, lib_id,
@@ -5821,8 +5827,9 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 # those fields stay attached to their side of the body.
                 # Reference/Value are repositioned from the rotated body bbox
                 # below, matching KiCad's horizontal, centred-above placement.
-                # Also ensure fields_autoplaced is set so KiCad's GUI knows
-                # to reflow fields if the user manually opens the file.
+                # Also ensure fields_autoplaced is set so KiCad keeps the
+                # fields flagged as auto-placed for later move/rotate
+                # autoplace.
                 try:
                     raw_tree = sym._pv._tree
                     fa_found = False
