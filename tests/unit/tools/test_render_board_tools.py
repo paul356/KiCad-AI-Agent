@@ -24,6 +24,8 @@ FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_board.kicad_pcb")
 SIDES_FIXTURE = os.path.join(FIXTURE_DIR, "test_board_sides.kicad_pcb")
 
+from kcaa.tools import pcb_query_tools as _pcb_query_module  # noqa: E402
+from kcaa.tools import render_board_tools as _render_module  # noqa: E402
 from kcaa.tools.render_board_tools import (  # noqa: E402
     _BG_COLOR,
     _MAX_RENDER_WIDTH_PX,
@@ -549,10 +551,21 @@ class TestExcludeNets:
         assert filtered["pad_labels"] == baseline["pad_labels"]
         assert filtered["pads"] == baseline["pads"]
 
-    def test_without_connect_pads_reports_empty_excluded(self):
+    def test_reports_all_matched_board_nets(self):
+        # `excluded_nets` is board-scoped, like get_ratsnest: patterns are
+        # reported even when connect_pads requested no pad of that net.
         _, _, report = render_board(BOARD_FIXTURE, exclude_nets=["GND", "/NOPE"])
-        assert report["excluded_nets"] == []
+        assert report["excluded_nets"] == ["GND"]
         assert report["exclude_nets_unmatched"] == ["/NOPE"]
+        assert report["pending_nets"] == []
+        assert report["routed_nets"] == []
+
+    def test_partial_connect_pads_still_reports_every_excluded_net(self):
+        # connect_pads covers VCC only; GND is still reported as excluded.
+        _, _, report = self._render(["GND"], connect_pads=self.VCC_PADS)
+        assert report["excluded_nets"] == ["GND"]
+        assert report["exclude_nets_unmatched"] == []
+        assert report["pending_nets"] == ["VCC"]
 
 
 class TestPadLabelCollision:
@@ -1076,3 +1089,33 @@ class TestExportPcbLayerImageVisionGate:
 
         assert isinstance(raw[1], Image)
         assert raw[1].data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def _net_exclusion_helper_dump(module) -> str:
+    """AST dump of ``_resolve_excluded_nets`` with its docstring normalized.
+
+    The two tool modules cannot import one another, so each carries its own
+    copy of the helper; that copy's docstring deliberately names the *other*
+    module, which is why only the docstring is normalized away here.
+    """
+    with open(module.__file__, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_resolve_excluded_nets":
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                body[0] = ast.Expr(value=ast.Constant(value="<docstring>"))
+            return ast.dump(node, include_attributes=False)
+    raise AssertionError(f"_resolve_excluded_nets not found in {module.__file__}")
+
+
+def test_net_exclusion_helper_stays_in_sync():
+    """#392: the duplicated helper must not drift between the two modules."""
+    assert _net_exclusion_helper_dump(_render_module) == _net_exclusion_helper_dump(
+        _pcb_query_module
+    )

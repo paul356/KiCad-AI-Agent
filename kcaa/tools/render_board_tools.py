@@ -1685,7 +1685,6 @@ def _resolve_excluded_nets(patterns: list[str], board_nets: set[str]) -> tuple[s
 def render_board(
     pcb_path: str,
     connect_pads: list[str] | None = None,
-    exclude_nets: list[str] | None = None,
     dpi: int | None = None,
     layer: str | None = None,
     show_pad_labels: bool = True,
@@ -1695,6 +1694,7 @@ def render_board(
     label_format: str = "number",
     show_footprint_refs: bool = True,
     min_width_px: int | None = None,
+    exclude_nets: list[str] | None = None,
 ) -> tuple[list[str], bytes, dict[str, Any]]:
     """Render a board to (report_lines, png_bytes, report_dict).
 
@@ -1754,7 +1754,8 @@ def render_board(
     is matched only with ``fnmatch.fnmatchcase``.  Patterns are resolved
     against every net present on the board, so typos land in
     ``exclude_nets_unmatched``.  When given, the report also carries
-    ``excluded_nets`` (the dropped net names, sorted) and
+    ``excluded_nets`` (every board net the patterns hit, sorted — whether or
+    not its pads appear in ``connect_pads``) and
     ``exclude_nets_unmatched``; when ``None`` (default) the report is
     byte-for-byte the same as before this parameter existed.
 
@@ -1770,12 +1771,11 @@ def render_board(
     # Resolve `exclude_nets` against every net present on the board — not
     # just the requested ones — so a typo surfaces in the report instead of
     # silently doing nothing.
+    board_nets = {p.net for p in board.pads if p.net}
     excluded: set[str] = set()
     exclude_nets_unmatched: list[str] = []
     if exclude_nets is not None:
-        excluded, exclude_nets_unmatched = _resolve_excluded_nets(
-            exclude_nets, {p.net for p in board.pads if p.net}
-        )
+        excluded, exclude_nets_unmatched = _resolve_excluded_nets(exclude_nets, board_nets)
 
     # Resolve requested pads to nets (name-based in KiCad 10).
     requested: dict[str, list[tuple[tuple[float, float], tuple[str, ...]]]] = {}
@@ -1796,9 +1796,12 @@ def render_board(
     # Drop excluded nets whole after pad resolution: they reach neither
     # ``pending_nets`` nor ``routed_nets`` and draw no ratsnest edge.  Pad
     # drawing below iterates ``board.pads``, so their copper and labels stay.
+    # ``excluded_nets`` reports every board net the patterns hit — not only
+    # the ones whose pads happen to be in ``connect_pads`` — matching
+    # ``get_ratsnest``'s semantics.
     excluded_nets_dropped: list[str] = []
     if exclude_nets is not None:
-        excluded_nets_dropped = sorted(net for net in requested if net in excluded)
+        excluded_nets_dropped = sorted(excluded & board_nets)
         requested = {net: pts for net, pts in requested.items() if net not in excluded}
 
     # Each ratsnest edge carries the copper layers shared by its endpoint
@@ -1960,7 +1963,6 @@ def register_render_board_tools(mcp: FastMCP) -> None:
     async def export_pcb_layer_image(
         pcb_path: str,
         connect_pads: list[str] | None = None,
-        exclude_nets: list[str] | None = None,
         output_dir: str | None = None,
         layer: str | None = None,
         show_pad_labels: bool = True,
@@ -1970,6 +1972,7 @@ def register_render_board_tools(mcp: FastMCP) -> None:
         label_format: str = "number",
         show_footprint_refs: bool = True,
         min_width_px: int | None = None,
+        exclude_nets: list[str] | None = None,
         ctx: Context | None = None,
     ) -> tuple[str, Image] | str:
         """Render a KiCad PCB to a PNG image (no kicad-cli needed).
@@ -2020,9 +2023,10 @@ def register_render_board_tools(mcp: FastMCP) -> None:
                 must equal the net name exactly, and one containing any of
                 them is matched only via ``fnmatch.fnmatchcase``.  Patterns
                 resolve against every net on the board, so typos are
-                reported in ``exclude_nets_unmatched`` alongside the dropped
-                ``excluded_nets`` (both keys only appear when this argument
-                is passed).
+                reported in ``exclude_nets_unmatched`` alongside
+                ``excluded_nets`` — every board net the patterns hit, even
+                when its pads are not among ``connect_pads`` (both keys only
+                appear when this argument is passed).
             output_dir: Optional directory to write the PNG to.
             layer: Optional copper layer name for a single-layer render.
             show_pad_labels: Draw a pad label beside every pad (default
