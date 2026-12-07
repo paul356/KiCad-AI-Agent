@@ -135,7 +135,7 @@ that transformation, and its docstring is the authoritative element table:
 | element | change stored by a flip |
 | --- | --- |
 | footprint `(at x y rot)` | x/y unchanged (the anchor does not move), `rot' = (180 - rot) mod 360` |
-| pad `(at x y a)` | `y' = -y`, `a' = (180 - a) mod 360` |
+| pad `(at x y a)` | `y' = -y`, `a' = (180 - a) mod 360`; pad-local geometry mirrors too: `(drill (offset x y))` and `(rect_delta x y)` negate their Y, and custom-pad `(primitives …)` mirror (a `gr_arc` additionally swaps `start`/`end`, as for `fp_arc`) |
 | `fp_line` / `fp_rect` / `fp_circle` / `fp_poly` / `fp_curve` | Y of every `start`/`end`/`center`/`mid`/`xy` negates |
 | `fp_arc` | all three points mirror, then `start`/`end` swap so the arc keeps its sweep direction |
 | text (`property` / `fp_text`) `(at x y a)` | `y' = -y`, `a' = (180 - a) mod 180` (text angles have a 180° period); `mirror` is toggled inside `(justify …)`, creating `(effects (justify mirror))` when the text has no effects |
@@ -159,7 +159,8 @@ representative of the same angle (270 stays `270`) and drops the angle token
 when the result is 0.  The same flip mirrors the Reference local offset
 `(50, 10)` to `(50, -10)` with `IsMirrored()` true, stored as
 `(justify mirror)`.  The pcbnew-measured world anchors agree, without kcaa
-self-confirmation: with the footprint at rot 90 the Reference world anchor is
+self-confirmation: with the footprint at `(20, 30)` and the flipped Reference
+local offset `(50, -10)`, rot 90 puts the Reference world anchor at
 `(10, -20)`; flipping a rot-0 footprint to 180 puts it at `(-30, 40)`.
 
 Because the flip is written into the file, a B.Cu pad's local `ly` is the
