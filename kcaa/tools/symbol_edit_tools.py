@@ -1764,6 +1764,327 @@ def _clear_property_horizontal_justify(prop_node: list) -> None:
             return
 
 
+# Flags KiCad accepts inside a property's ``(justify ...)`` node.  A missing
+# horizontal (left/right) or vertical (top/bottom) flag means "centred" on
+# that axis, so ``(justify ...)`` absent is fully centred.
+_PROPERTY_JUSTIFY_FLAGS: frozenset[str] = frozenset({"left", "right", "top", "bottom"})
+
+# set_symbol_text item grammar.  ``property_name`` is mandatory (no default):
+# the tool edits an existing property's text-field geometry by name.
+_SYMBOL_TEXT_ITEM_KEYS: frozenset[str] = frozenset(
+    {
+        "reference",
+        "property_name",
+        "x",
+        "y",
+        "relative_x",
+        "relative_y",
+        "rotation_deg",
+        "justify",
+        "visible",
+    }
+)
+_SYMBOL_TEXT_GEOMETRY_KEYS: frozenset[str] = _SYMBOL_TEXT_ITEM_KEYS - {
+    "reference",
+    "property_name",
+}
+_SYMBOL_TEXT_COORDINATE_KEYS: frozenset[str] = frozenset({"x", "y", "relative_x", "relative_y"})
+
+
+def _property_child(prop_node: list, tag: str) -> list | None:
+    """Return the first direct ``(tag ...)`` child of a property node."""
+    for child in prop_node:
+        if (
+            isinstance(child, list)
+            and len(child) >= 1
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == tag
+        ):
+            return child
+    return None
+
+
+def _ensure_property_effects(prop_node: list) -> list:
+    """Return the property's ``(effects ...)`` child, creating a minimal one.
+
+    A missing effects node is inserted after ``(at ...)`` and after a
+    property-level ``(hide yes)`` if one is present (KiCad's field grammar
+    order: name, value, ``at``, ``hide``, ``effects``,
+    ``do_not_autoplace``) with the default 1.27 mm font so justify flags have
+    a home.
+    """
+    effects = _property_child(prop_node, "effects")
+    if effects is not None:
+        return effects
+    effects = [
+        sexpdata.Symbol("effects"),
+        [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
+    ]
+    at_index = next(
+        (
+            index
+            for index, child in enumerate(prop_node)
+            if isinstance(child, list)
+            and len(child) >= 1
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "at"
+        ),
+        None,
+    )
+    if at_index is None:
+        prop_node.append(effects)
+    else:
+        insert_at = at_index + 1
+        if _property_child(prop_node, "hide") is not None:
+            insert_at += 1
+        prop_node.insert(insert_at, effects)
+    return effects
+
+
+def _set_property_justify(prop_node: list, flags: list[str]) -> None:
+    """Write a property's ``(justify ...)`` atoms; ``[]`` removes the node.
+
+    Flags are stored as bare sexpdata symbols (``(justify left)``), never as
+    strings or nested lists.  An empty list means "fully centred", which the
+    file expresses by omitting the node.
+    """
+    effects = _property_child(prop_node, "effects")
+    if effects is None:
+        if not flags:
+            return
+        effects = _ensure_property_effects(prop_node)
+    for index, child in enumerate(effects):
+        if (
+            isinstance(child, list)
+            and len(child) >= 1
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "justify"
+        ):
+            if flags:
+                child[:] = [sexpdata.Symbol("justify"), *(sexpdata.Symbol(flag) for flag in flags)]
+            else:
+                del effects[index]
+            return
+    if not flags:
+        return
+    justify = [sexpdata.Symbol("justify"), *(sexpdata.Symbol(flag) for flag in flags)]
+    font_index = next(
+        (
+            index
+            for index, child in enumerate(effects)
+            if isinstance(child, list)
+            and len(child) >= 1
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "font"
+        ),
+        None,
+    )
+    if font_index is None:
+        effects.insert(1, justify)
+    else:
+        effects.insert(font_index + 1, justify)
+
+
+def _property_justify_flags(prop_node: list) -> list[str]:
+    """Return a property's ``(justify ...)`` flag texts (``[]`` when absent)."""
+    effects = _property_child(prop_node, "effects")
+    if effects is None:
+        return []
+    justify = _property_child(effects, "justify")
+    if justify is None:
+        return []
+    return [atom.value() for atom in justify[1:] if isinstance(atom, sexpdata.Symbol)]
+
+
+def _clear_property_hide(prop_node: list) -> None:
+    """Remove every ``(hide ...)`` marker from a property node.
+
+    KiCad 10 writes the marker as a direct property child, KiCad 8/9 put it
+    inside ``(effects ...)``; both spellings are cleared so the property has
+    exactly one visibility state.
+    """
+    for parent in (prop_node, _property_child(prop_node, "effects")):
+        if parent is None:
+            continue
+        for index in range(len(parent) - 1, 0, -1):
+            child = parent[index]
+            if (
+                isinstance(child, list)
+                and len(child) >= 1
+                and isinstance(child[0], sexpdata.Symbol)
+                and child[0].value() == "hide"
+            ):
+                del parent[index]
+
+
+def _set_property_visible(prop_node: list, visible: bool) -> None:
+    """Write property-level ``(hide yes)``; remove hide for ``visible=True``.
+
+    KiCad 10 emits the marker directly on the property, immediately after
+    ``(at ...)`` and before ``(show_name ...)``/``(do_not_autoplace ...)``/
+    ``(effects ...)``.  Older files spell it inside ``(effects ...)``; either
+    spelling is removed first so both can be cleared by ``visible=True``.
+    """
+    _clear_property_hide(prop_node)
+    if visible:
+        return
+    hide = [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]
+    at_index = next(
+        (
+            index
+            for index, child in enumerate(prop_node)
+            if isinstance(child, list)
+            and len(child) >= 1
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "at"
+        ),
+        None,
+    )
+    if at_index is None:
+        prop_node.append(hide)
+    else:
+        prop_node.insert(at_index + 1, hide)
+
+
+def _property_visible(prop_node: list) -> bool:
+    """Return a property's visibility (a missing hide marker means visible)."""
+    if _flag_is_set(_property_child(prop_node, "hide")):
+        return False
+    effects = _property_child(prop_node, "effects")
+    if effects is not None and _flag_is_set(_property_child(effects, "hide")):
+        return False
+    return True
+
+
+def _property_do_not_autoplace(prop_node: list) -> bool:
+    """True when the field opted out of KiCad's auto-placer."""
+    return _flag_is_set(_property_child(prop_node, "do_not_autoplace"))
+
+
+def _mark_property_do_not_autoplace(prop_node: list) -> None:
+    """Set ``(do_not_autoplace yes)`` on a property, updating an existing node.
+
+    The node is appended at the end of the property when absent; an existing
+    ``(do_not_autoplace no)`` is flipped in place rather than duplicated.
+    """
+    node = _property_child(prop_node, "do_not_autoplace")
+    if node is None:
+        prop_node.append([sexpdata.Symbol("do_not_autoplace"), sexpdata.Symbol("yes")])
+        return
+    if len(node) > 1:
+        node[1] = sexpdata.Symbol("yes")
+    else:
+        node.append(sexpdata.Symbol("yes"))
+
+
+def _write_property_geometry(
+    prop_node: list,
+    geometry: dict[str, Any],
+    anchor: tuple[float, float],
+) -> None:
+    """Apply a ``set_symbol_text`` item's geometry keys to one property.
+
+    *anchor* is the placed unit's own ``(at x y)``; ``relative_x`` /
+    ``relative_y`` are resolved against it (``world = anchor + offset``), so
+    every unit of a multi-unit symbol keeps its own world position.  Axes not
+    named in *geometry* (and ``rotation_deg`` when omitted) keep their current
+    values.  ``rotation_deg`` is rounded to an int and normalized to
+    ``[0, 360)``.  Any geometry write marks the property
+    ``(do_not_autoplace yes)`` so KiCad's field auto-placer and this module's
+    ``_place_symbol_fields`` leave the hand-placed field alone.
+    """
+    if any(key in geometry for key in ("x", "y", "relative_x", "relative_y", "rotation_deg")):
+        if _property_child(prop_node, "at") is None:
+            x, y, rot = float(anchor[0]), float(anchor[1]), 0
+        else:
+            x, y, rot = _get_property_at(prop_node)
+        if "x" in geometry:
+            x = float(geometry["x"])
+        elif "relative_x" in geometry:
+            x = float(anchor[0]) + float(geometry["relative_x"])
+        if "y" in geometry:
+            y = float(geometry["y"])
+        elif "relative_y" in geometry:
+            y = float(anchor[1]) + float(geometry["relative_y"])
+        if "rotation_deg" in geometry:
+            rot = int(round(float(geometry["rotation_deg"]))) % 360
+        _set_property_at(prop_node, x, y, rot)
+    if "justify" in geometry:
+        _set_property_justify(prop_node, list(geometry["justify"]))
+    if "visible" in geometry:
+        _set_property_visible(prop_node, bool(geometry["visible"]))
+    _mark_property_do_not_autoplace(prop_node)
+
+
+def _property_value_text(prop_node: list) -> str:
+    """Return a property node's value atom as text (handles ``private``)."""
+    index = 1
+    if (
+        len(prop_node) > 1
+        and isinstance(prop_node[1], sexpdata.Symbol)
+        and prop_node[1].value() == "private"
+    ):
+        index = 2
+    index += 1
+    if index >= len(prop_node):
+        return ""
+    atom = prop_node[index]
+    return atom.value() if isinstance(atom, sexpdata.Symbol) else str(atom)
+
+
+def _property_node_by_name_casefold(sym_raw: list, name: str) -> list | None:
+    """Return the first property whose name matches *name* case-insensitively."""
+    target = name.casefold()
+    for child in sym_raw:
+        if not (
+            isinstance(child, list)
+            and len(child) >= 2
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "property"
+        ):
+            continue
+        child_name = _property_name(child)
+        if child_name is not None and child_name.casefold() == target:
+            return child
+    return None
+
+
+def _available_property_names(sym_raw: list) -> list[str]:
+    """Return a placed symbol's property names in file order, deduplicated."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for child in sym_raw:
+        if not (
+            isinstance(child, list)
+            and len(child) >= 2
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "property"
+        ):
+            continue
+        name = _property_name(child)
+        if name is not None and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _symbol_anchor(symbol: Any) -> tuple[float, float]:
+    """Return a placed symbol's ``(at x y)`` anchor, defaulting to the origin."""
+    try:
+        at_value = symbol.at.value
+        return float(at_value[0]), float(at_value[1])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return 0.0, 0.0
+
+
+def _symbol_unit(symbol: Any) -> int:
+    """Return a placed symbol's unit number (1 when absent or unparseable)."""
+    try:
+        return int(symbol.unit.value)
+    except (AttributeError, TypeError, ValueError):
+        return 1
+
+
 def _place_symbol_fields(
     sym_node: list,
     lib_sym_raw: list,
@@ -1779,6 +2100,11 @@ def _place_symbol_fields(
     centred on the body's world-space X centre and sits ``FIELD_GAP`` above
     the body's top edge; Value is ``_FIELD_VALUE_PITCH`` below Reference.
     Both lose any horizontal ``justify`` flag so KiCad renders them centred.
+
+    Fields carrying ``(do_not_autoplace yes)`` are left untouched: a
+    hand-placed field written by ``set_symbol_text`` must survive a
+    rotation/move, otherwise the geometry API would be undone by the next
+    autoplace pass.
 
     *lib_sym_raw* is the library ``(symbol ...)`` node for *sym_node*'s
     ``lib_id``; *anchor* is the member's world position, *unit* selects the
@@ -1803,7 +2129,7 @@ def _place_symbol_fields(
     val_y = ref_y + _FIELD_VALUE_PITCH
     for name, field_y in (("Reference", ref_y), ("Value", val_y)):
         node = _property_node_by_name(sym_node, name)
-        if node is None:
+        if node is None or _property_do_not_autoplace(node):
             continue
         _set_property_at(node, center_x, field_y, 0)
         _clear_property_horizontal_justify(node)
@@ -5433,6 +5759,416 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             "count": len(results),
             "failure_count": failure_count,
         }
+
+    @mcp.tool()
+    async def set_symbol_text(
+        schematic_path: str,
+        items: list[dict[str, Any]],
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Set geometry and visibility of a placed symbol's text field.
+
+        Use this to fix overlapping or misplaced schematic fields: move a
+        property's text, rotate it, align it, or hide/show it.  It never
+        changes the property's value (use ``set_symbol_property``) and never
+        moves the symbol body (use ``move_component``).
+
+        Coordinates are mm, **+Y down**.  ``x``/``y`` are the **field text's
+        own absolute schematic coordinates** — KiCad 10 stores a placed
+        symbol's ``(property ... (at 163.83 104.1399 0))`` in drawing
+        coordinates, not as an offset from the symbol.  ``relative_x`` /
+        ``relative_y`` are offsets from the unit's own ``(at x y)`` anchor
+        (``world = anchor + offset``); on a multi-unit symbol each unit
+        resolves them against its own anchor.  Absolute ``x``/``y`` is
+        rejected for a multi-unit symbol because one absolute point cannot
+        describe every unit — use ``relative_*`` there.  The absolute
+        (``x``/``y``) and relative (``relative_x``/``relative_y``) families
+        are mutually exclusive per item.
+
+        ``property_name`` is required and must match an **existing** property
+        case-insensitively; the matched node's original spelling is kept.
+        Symbol flags (``dnp``/``in_bom``/``on_board``/``exclude_from_sim``)
+        are not properties and are rejected — use ``set_symbol_property``'s
+        ``attributes``.  ``rotation_deg`` accepts an int or a float (``90.0``
+        is valid), is rounded to an int, and is normalized to ``[0, 360)``.
+        ``justify`` is a list drawn from ``left``/``right``/``top``/``bottom``
+        (case-insensitive, stored lowercase); ``[]`` clears alignment to
+        centred, and opposing flags (``left``+``right`` or
+        ``top``+``bottom``) are rejected.  ``mirror`` is not supported.
+        ``visible=False`` writes a **property-level** ``(hide yes)``
+        immediately after ``(at ...)`` (before ``(show_name ...)``/
+        ``(do_not_autoplace ...)``/``(effects ...)``); ``visible=True``
+        removes both property-level and effects-level hide markers.
+
+        Every geometry write adds ``(do_not_autoplace yes)`` so the field
+        survives later symbol rotations/moves and KiCad's field auto-placer.
+
+        All items are processed in one parse + one save (single ``.bak``).
+        Partial-apply: because property presence and multi-unit checks need
+        the parsed file, an item that fails them keeps its own error in
+        ``results`` while the remaining items are still applied and saved.
+        Unknown item keys, missing/empty ``property_name``, duplicate
+        ``(reference, property_name)`` pairs, invalid numbers/rotations/
+        justify flags, and absolute+relative mixing are rejected up front
+        without touching disk.
+
+        Args:
+            schematic_path: Absolute path to the target .kicad_sch file.
+            items: List of per-field specs.  Keys: ``reference`` (str,
+                required), ``property_name`` (str, required, no default),
+                ``x``/``y`` (absolute drawing mm), ``relative_x``/
+                ``relative_y`` (mm offset from the unit anchor),
+                ``rotation_deg`` (int or float), ``justify`` (list of
+                ``left``/``right``/``top``/``bottom``), ``visible`` (bool).
+                Each item must set at least one geometry key.
+            ctx: MCP context (unused).
+
+        Returns:
+            dict with keys: success (bool — every item applied and count >
+            0), results (list in item order: {success, reference,
+            property_name, previous} where ``previous`` holds the original
+            values of only the keys that item changed, or {error,
+            reference, property_name}), count, applied_count, failure_count,
+            backup_path (str or None), schematic_path.
+        """
+        if not schematic_path.endswith(".kicad_sch"):
+            return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
+        if not os.path.isfile(schematic_path):
+            return {"error": f"Schematic file not found: {schematic_path!r}"}
+        if not isinstance(items, list) or not items:
+            return {"error": "items must not be empty"}
+        flag_names = {flag.casefold() for flag in _SYMBOL_FLAG_NAME_SET}
+        for item in items:
+            if not isinstance(item, dict):
+                return {"error": "each item must be a dict"}
+            unknown = set(item) - _SYMBOL_TEXT_ITEM_KEYS
+            if unknown:
+                return {
+                    "error": (
+                        f"Unknown item fields: {sorted(unknown)}. "
+                        f"Valid: {sorted(_SYMBOL_TEXT_ITEM_KEYS)}"
+                    )
+                }
+            ref = item.get("reference")
+            if not isinstance(ref, str) or not ref:
+                return {"error": "items must not contain empty or missing references"}
+            name = item.get("property_name")
+            if not isinstance(name, str) or not name:
+                return {"error": "each item must contain a non-empty property_name"}
+            if name.casefold() in flag_names:
+                return {
+                    "error": (
+                        f"property_name {name!r} is a symbol flag, not a property; "
+                        "use set_symbol_property's attributes field instead"
+                    )
+                }
+            if not (_SYMBOL_TEXT_GEOMETRY_KEYS & set(item)):
+                return {
+                    "error": (
+                        f"item for {ref!r} ({name!r}) must set at least one geometry "
+                        f"field: {sorted(_SYMBOL_TEXT_GEOMETRY_KEYS)}"
+                    )
+                }
+            has_absolute = bool({"x", "y"} & set(item))
+            has_relative = bool({"relative_x", "relative_y"} & set(item))
+            if has_absolute and has_relative:
+                return {
+                    "error": (
+                        f"item for {ref!r} ({name!r}) must not mix absolute (x/y) "
+                        "and relative (relative_x/relative_y) coordinates"
+                    )
+                }
+            for key in _SYMBOL_TEXT_COORDINATE_KEYS:
+                if key not in item:
+                    continue
+                value = item[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return {"error": (f"{key} must be a number in mm, got {type(value).__name__}")}
+                if not math.isfinite(float(value)):
+                    return {"error": f"{key} must be a finite number"}
+            if "rotation_deg" in item:
+                rotation = item["rotation_deg"]
+                if isinstance(rotation, bool) or not isinstance(rotation, (int, float)):
+                    return {
+                        "error": (
+                            "rotation_deg must be a number (int or float), got "
+                            f"{type(rotation).__name__}"
+                        )
+                    }
+                if not math.isfinite(float(rotation)):
+                    return {"error": "rotation_deg must be a finite number"}
+            if "justify" in item:
+                justify = item["justify"]
+                if not isinstance(justify, list) or any(
+                    not isinstance(flag, str) for flag in justify
+                ):
+                    return {"error": "justify must be a list of flag strings"}
+                flags = [flag.lower() for flag in justify]
+                invalid = set(flags) - _PROPERTY_JUSTIFY_FLAGS
+                if invalid:
+                    return {
+                        "error": (
+                            f"invalid justify flags: {sorted(invalid)}. "
+                            f"Valid: {sorted(_PROPERTY_JUSTIFY_FLAGS)}"
+                        )
+                    }
+                if "left" in flags and "right" in flags:
+                    return {"error": "justify must not contain both 'left' and 'right'"}
+                if "top" in flags and "bottom" in flags:
+                    return {"error": "justify must not contain both 'top' and 'bottom'"}
+            if "visible" in item and not isinstance(item["visible"], bool):
+                return {"error": "visible must be a boolean"}
+
+        pairs = [(item["reference"], item["property_name"].casefold()) for item in items]
+        if len(set(pairs)) != len(pairs):
+            return {"error": "items must not contain duplicate (reference, property_name) pairs"}
+
+        try:
+            sch = safe_schematic(schematic_path)
+        except Exception as exc:
+            return {"error": f"Failed to open schematic: {exc}"}
+
+        def apply_one(item: dict[str, Any]) -> dict[str, Any]:
+            ref: str = item["reference"]
+            requested_name: str = item["property_name"]
+            units: list[Any] = []
+            try:
+                for sym in sch.symbol:
+                    try:
+                        if sym.property.Reference.value == ref:
+                            units.append(sym)
+                    except AttributeError:
+                        continue
+            except AttributeError:
+                pass
+            if not units:
+                return {
+                    "error": f"No symbol with reference {ref!r} found",
+                    "reference": ref,
+                    "property_name": requested_name,
+                }
+            if len(units) > 1 and ({"x", "y"} & set(item)):
+                return {
+                    "error": (
+                        f"{ref}: absolute x/y is rejected for a multi-unit symbol "
+                        f"({len(units)} units) — each unit has its own anchor; "
+                        "use relative_x/relative_y instead"
+                    ),
+                    "reference": ref,
+                    "property_name": requested_name,
+                }
+
+            property_nodes: list[list] = []
+            canonical_name: str | None = None
+            for sym in units:
+                raw_tree = _symbol_raw_tree(sym)
+                node = (
+                    _property_node_by_name_casefold(raw_tree, requested_name)
+                    if raw_tree is not None
+                    else None
+                )
+                if node is None:
+                    available = _available_property_names(raw_tree or [])
+                    return {
+                        "error": (
+                            f"{ref}: property {requested_name!r} not found; "
+                            f"available properties: {available}"
+                        ),
+                        "reference": ref,
+                        "property_name": requested_name,
+                    }
+                property_nodes.append(node)
+                if canonical_name is None:
+                    canonical_name = _property_name(node) or requested_name
+
+            first_node = property_nodes[0]
+            first_anchor = _symbol_anchor(units[0])
+            if _property_child(first_node, "at") is None:
+                first_x, first_y, first_rot = first_anchor[0], first_anchor[1], 0
+            else:
+                first_x, first_y, first_rot = _get_property_at(first_node)
+
+            previous: dict[str, Any] = {}
+            geometry: dict[str, Any] = {}
+            if "x" in item:
+                previous["x"] = round(first_x, 4)
+                geometry["x"] = float(item["x"])
+            if "y" in item:
+                previous["y"] = round(first_y, 4)
+                geometry["y"] = float(item["y"])
+            if "relative_x" in item:
+                previous["relative_x"] = round(first_x - first_anchor[0], 4)
+                geometry["relative_x"] = float(item["relative_x"])
+            if "relative_y" in item:
+                previous["relative_y"] = round(first_y - first_anchor[1], 4)
+                geometry["relative_y"] = float(item["relative_y"])
+            if "rotation_deg" in item:
+                previous["rotation_deg"] = int(first_rot)
+                geometry["rotation_deg"] = float(item["rotation_deg"])
+            if "justify" in item:
+                previous["justify"] = _property_justify_flags(first_node)
+                geometry["justify"] = list(dict.fromkeys(flag.lower() for flag in item["justify"]))
+            if "visible" in item:
+                previous["visible"] = _property_visible(first_node)
+                geometry["visible"] = item["visible"]
+
+            for sym, node in zip(units, property_nodes):
+                _write_property_geometry(node, geometry, _symbol_anchor(sym))
+            return {
+                "success": True,
+                "reference": ref,
+                "property_name": canonical_name,
+                "previous": previous,
+            }
+
+        results: list[dict[str, Any]] = []
+        for item in items:
+            try:
+                results.append(apply_one(item))
+            except Exception as exc:
+                log.warning(
+                    "set_symbol_text: reference %r property %r failed: %s",
+                    item.get("reference"),
+                    item.get("property_name"),
+                    exc,
+                )
+                results.append(
+                    {
+                        "error": f"{item.get('reference')}: {exc}",
+                        "reference": item.get("reference"),
+                        "property_name": item.get("property_name"),
+                    }
+                )
+
+        applied_count = sum(1 for result in results if result.get("success"))
+        backup_path: str | None = None
+        if applied_count > 0:
+            try:
+                backup_path = save_schematic(schematic_path, sch)
+            except OSError as exc:
+                return {"error": f"Failed to write schematic file: {exc}"}
+        return {
+            "success": applied_count == len(results) and len(results) > 0,
+            "results": results,
+            "count": len(results),
+            "applied_count": applied_count,
+            "failure_count": len(results) - applied_count,
+            "backup_path": backup_path,
+            "schematic_path": schematic_path,
+        }
+
+    @mcp.tool()
+    async def get_symbol_text(
+        schematic_path: str,
+        references: list[str] | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read text-field geometry for properties of placed schematic symbols.
+
+        Covers ``Reference``/``Value`` and every user property stored on a
+        placed ``(symbol ...)``.  Each item reports both the absolute drawing
+        position and the offset from its own unit's anchor, so callers can
+        detect overlapping fields and fix them with ``set_symbol_text``.
+
+        Schematic coordinates: mm, **+Y down**.  ``x``/``y`` are the field
+        text's own absolute coordinates as stored in the property's
+        ``(at x y rot)`` node — not an offset from the symbol.
+        ``relative_x``/``relative_y`` are that position minus the unit's own
+        ``(at x y)`` anchor (``relative = world - anchor``).
+        ``rotation_deg`` is the raw file angle as an int, ``justify`` is the
+        raw ``(justify ...)`` flag order (empty when centred), ``visible``
+        reflects a property-level or effects-level ``(hide yes)``, and
+        ``do_not_autoplace`` reflects ``(do_not_autoplace yes)``.
+
+        A property without an ``(at ...)`` node is reported at its unit's
+        anchor with rotation ``0`` rather than inventing a missing node.
+        Every unit of a multi-unit symbol is returned separately with its own
+        ``unit`` number; results follow file order.
+
+        Args:
+            schematic_path: Absolute path to the target .kicad_sch file.
+            references: Reference designators to inspect, e.g. ``["R1"]``.
+                ``None`` (default) returns every placed symbol.  Unknown
+                references are listed in ``not_found`` without aborting the
+                rest of the query.
+            ctx: MCP context (unused).
+
+        Returns:
+            dict with keys: items (list of per-property dicts:
+            {reference, unit, property_name, text, x, y, relative_x,
+            relative_y, rotation_deg, justify, visible, do_not_autoplace}),
+            count, not_found (unknown requested references).
+        """
+        if not schematic_path.endswith(".kicad_sch"):
+            return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
+        if not os.path.isfile(schematic_path):
+            return {"error": f"Schematic file not found: {schematic_path!r}"}
+        if references is not None and (
+            not isinstance(references, list)
+            or any(not isinstance(ref, str) or not ref for ref in references)
+        ):
+            return {"error": "references must be a list of non-empty strings"}
+
+        try:
+            sch = safe_schematic(schematic_path)
+        except Exception as exc:
+            return {"error": f"Failed to open schematic: {exc}"}
+
+        wanted = set(references) if references is not None else None
+        matched: set[str] = set()
+        items: list[dict[str, Any]] = []
+        try:
+            for sym in sch.symbol:
+                try:
+                    ref = sym.property.Reference.value
+                except AttributeError:
+                    continue
+                if wanted is not None and ref not in wanted:
+                    continue
+                matched.add(ref)
+                raw_tree = _symbol_raw_tree(sym)
+                if raw_tree is None:
+                    continue
+                anchor_x, anchor_y = _symbol_anchor(sym)
+                unit = _symbol_unit(sym)
+                for prop_node in raw_tree:
+                    if not (
+                        isinstance(prop_node, list)
+                        and len(prop_node) >= 2
+                        and isinstance(prop_node[0], sexpdata.Symbol)
+                        and prop_node[0].value() == "property"
+                    ):
+                        continue
+                    name = _property_name(prop_node)
+                    if name is None:
+                        continue
+                    if _property_child(prop_node, "at") is None:
+                        x, y, rotation = anchor_x, anchor_y, 0
+                    else:
+                        x, y, rotation = _get_property_at(prop_node)
+                    items.append(
+                        {
+                            "reference": ref,
+                            "unit": unit,
+                            "property_name": name,
+                            "text": _property_value_text(prop_node),
+                            "x": x,
+                            "y": y,
+                            "relative_x": round(x - anchor_x, 4),
+                            "relative_y": round(y - anchor_y, 4),
+                            "rotation_deg": int(rotation),
+                            "justify": _property_justify_flags(prop_node),
+                            "visible": _property_visible(prop_node),
+                            "do_not_autoplace": _property_do_not_autoplace(prop_node),
+                        }
+                    )
+        except AttributeError:
+            pass
+
+        not_found: list[str] = []
+        if references is not None:
+            not_found = list(dict.fromkeys(ref for ref in references if ref not in matched))
+        return {"items": items, "count": len(items), "not_found": not_found}
 
     @mcp.tool()
     async def delete_symbol_property(

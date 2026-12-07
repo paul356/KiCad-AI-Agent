@@ -388,6 +388,7 @@ FRAMEWORK_PREAMBLE = (
 QUERY_CATEGORY: dict[str, str] = {
     # Schematic queries
     "list_symbol_properties": "symbol_properties",
+    "get_symbol_text": "symbol_properties",
     "get_library_symbol_pins": "symbol_pins",
     "check_reference_conflicts": "symbol_inventory",
     "list_labels_in_schematic": "labels",
@@ -436,6 +437,7 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
         "placement",
     },
     "set_symbol_property": {"symbol_properties"},
+    "set_symbol_text": {"symbol_properties"},
     "update_schematic_symbol_pin": {"netlist"},
     "update_schematic_symbol_from_library": {"symbol_pins", "netlist"},
     "update_library_symbol_pin": {"symbol_pins"},

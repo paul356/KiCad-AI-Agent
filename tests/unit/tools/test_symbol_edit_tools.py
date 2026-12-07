@@ -592,6 +592,28 @@ def _asym_lib_raw() -> list:
     return sexpdata.loads(_ASYMMETRIC_LIB_TEXT)
 
 
+def _disk_symbol_nodes(path: str, reference: str) -> list[list]:
+    """Return the raw placed ``(symbol ...)`` nodes for *reference* from disk.
+
+    Reads the written file with sexpdata so assertions see exactly the
+    serialised atoms (position, rotation, justify flags), not skip's parsed
+    view or the production helpers.
+    """
+    tree = sexpdata.loads(Path(path).read_text())
+    return [
+        node
+        for node in tree
+        if _sexp_tag(node) == "symbol" and _property_pairs(node).get("Reference") == reference
+    ]
+
+
+def _disk_property_node(path: str, reference: str, name: str) -> list:
+    """Return the raw on-disk property node *name* of a single-unit symbol."""
+    nodes = _disk_symbol_nodes(path, reference)
+    assert len(nodes) == 1, f"expected one placed unit for {reference!r}, got {len(nodes)}"
+    return _raw_property_node(nodes[0], name)
+
+
 def _write_asym_schematic(
     path: Path,
     placements: list[tuple[str, float, float]],
@@ -2741,6 +2763,412 @@ class TestSetComponentProperty:
 
 
 # ---------------------------------------------------------------------------
+# TestSymbolText
+# ---------------------------------------------------------------------------
+
+
+class TestSymbolText:
+    """Text-field geometry for placed symbol properties (issue #399)."""
+
+    @staticmethod
+    def _set(tools, path, items):
+        return asyncio.run(tools["set_symbol_text"](schematic_path=path, items=items))
+
+    @staticmethod
+    def _get(tools, path, references=None):
+        return asyncio.run(tools["get_symbol_text"](schematic_path=path, references=references))
+
+    @staticmethod
+    def _get_property(tools, path, reference, name):
+        result = TestSymbolText._get(tools, path, [reference])
+        assert result["not_found"] == [], result
+        return next(
+            item
+            for item in result["items"]
+            if item["reference"] == reference and item["property_name"] == name
+        )
+
+    def test_writes_position_rotation_justify_and_property_level_hide(self, tools, tmp_sch):
+        result = self._set(
+            tools,
+            tmp_sch,
+            [
+                {
+                    "reference": "R1",
+                    "property_name": "Value",
+                    "x": 170.25,
+                    "y": 110.5,
+                    "rotation_deg": 90.0,
+                    "justify": ["Left"],
+                    "visible": False,
+                }
+            ],
+        )
+        assert result["success"] is True, result
+        assert result["count"] == 1
+        assert result["applied_count"] == 1
+        assert result["failure_count"] == 0
+
+        node = _disk_property_node(tmp_sch, "R1", "Value")
+        at = _sexp_child(node, "at")
+        assert at is not None
+        assert (at[1], at[2], at[3]) == (170.25, 110.5, 90)
+        assert isinstance(at[3], int)
+        assert _raw_property_justify(_disk_symbol_nodes(tmp_sch, "R1")[0], "Value") == ["left"]
+
+        # KiCad 10 writes (hide yes) on the property, right after (at ...),
+        # and not inside (effects ...).
+        hide = _sexp_child(node, "hide")
+        effects = _sexp_child(node, "effects")
+        assert hide is not None and hide[1].value() == "yes"
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is None
+        assert node.index(hide) == node.index(at) + 1
+        assert node.index(hide) < node.index(effects)
+        assert _sexp_child(node, "do_not_autoplace")[1].value() == "yes"
+
+    @pytest.mark.parametrize(("requested", "saved"), [(90, 90), (90.0, 90), (-90, 270), (450, 90)])
+    def test_rotation_is_rounded_and_normalised(self, tools, tmp_sch, requested, saved):
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "rotation_deg": requested}],
+        )
+        assert result["success"] is True, result
+        at = _sexp_child(_disk_property_node(tmp_sch, "R1", "Value"), "at")
+        assert at is not None
+        assert at[3] == saved
+        assert isinstance(at[3], int)
+        assert self._get_property(tools, tmp_sch, "R1", "Value")["rotation_deg"] == saved
+
+    def test_justify_empty_list_clears_alignment(self, tools, tmp_sch):
+        # Value starts with (justify left) in the fixture; [] means centred.
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "justify": []}],
+        )
+        assert result["success"] is True, result
+        effects = _sexp_child(_disk_property_node(tmp_sch, "R1", "Value"), "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "justify") is None
+        assert self._get_property(tools, tmp_sch, "R1", "Value")["justify"] == []
+
+    def test_visible_true_clears_property_and_effects_level_hide(self, tools, tmp_sch):
+        # Footprint ships with (hide yes) inside (effects ...).
+        shown = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Footprint", "visible": True}],
+        )
+        assert shown["success"] is True, shown
+        node = _disk_property_node(tmp_sch, "R1", "Footprint")
+        assert _sexp_child(node, "hide") is None
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is None
+        assert self._get_property(tools, tmp_sch, "R1", "Footprint")["visible"] is True
+
+        hidden = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Footprint", "visible": False}],
+        )
+        assert hidden["success"] is True, hidden
+        node = _disk_property_node(tmp_sch, "R1", "Footprint")
+        hide = _sexp_child(node, "hide")
+        assert hide is not None and hide[1].value() == "yes"
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is None
+        assert self._get_property(tools, tmp_sch, "R1", "Footprint")["visible"] is False
+
+    def test_custom_property_is_matched_case_insensitively_and_keeps_its_value(
+        self, tools, tmp_sch
+    ):
+        added = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[{"reference": "R1", "property_name": "MPN", "property_value": "RC0402FR"}],
+            )
+        )
+        assert added.get("success") is True, added
+
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "mpn", "relative_x": 1.5}],
+        )
+        assert result["success"] is True, result
+        assert result["results"][0]["property_name"] == "MPN"
+
+        node = _disk_property_node(tmp_sch, "R1", "MPN")
+        at = _sexp_child(node, "at")
+        assert at is not None
+        assert float(at[1]) == pytest.approx(162.79)
+        # The text value is untouched; set_symbol_text only moves the field.
+        assert _property_pairs(_disk_symbol_nodes(tmp_sch, "R1")[0])["MPN"] == "RC0402FR"
+
+    def test_missing_or_empty_property_name_is_rejected_before_parsing(self, tools, tmp_sch):
+        before = Path(tmp_sch).read_bytes()
+        for item in (
+            {"reference": "R1", "x": 1.0},
+            {"reference": "R1", "property_name": "", "x": 1.0},
+        ):
+            result = self._set(tools, tmp_sch, [item])
+            assert "error" in result
+            assert "property_name" in result["error"]
+        assert Path(tmp_sch).read_bytes() == before
+        assert not os.path.exists(tmp_sch + ".bak")
+
+    def test_unknown_property_is_a_per_item_error_listing_available_names(self, tools, tmp_sch):
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "NOPE", "relative_x": 1.0}],
+        )
+        assert result["success"] is False
+        assert result["applied_count"] == 0
+        assert result["failure_count"] == 1
+        error = result["results"][0]["error"]
+        assert "NOPE" in error
+        assert "Reference" in error
+        assert "Value" in error
+        assert not os.path.exists(tmp_sch + ".bak")
+
+    def test_marked_field_survives_rotation_while_unmarked_field_is_replaced(self, tools, tmp_sch):
+        """Regression lock: autoplace must skip (do_not_autoplace yes) fields."""
+        result = self._set(
+            tools,
+            tmp_sch,
+            [
+                {
+                    "reference": "R1",
+                    "property_name": "Value",
+                    "relative_x": 2.54,
+                    "relative_y": 1.27,
+                }
+            ],
+        )
+        assert result["success"] is True, result
+        before_node = _disk_symbol_nodes(tmp_sch, "R1")[0]
+        assert _raw_property_at(before_node, "Value") == (163.83, 106.68, 0)
+        reference_at = _raw_property_at(before_node, "Reference")
+        assert reference_at == (163.83, 104.1399, 0)
+        value_node = _disk_property_node(tmp_sch, "R1", "Value")
+        assert _flag_count(value_node, "do_not_autoplace") == 1
+        assert _flag_value(value_node, "do_not_autoplace") == "yes"
+
+        rotated = asyncio.run(
+            tools["move_component"](schematic_path=tmp_sch, reference="R1", rotation=90)
+        )
+        assert rotated.get("success") is True, rotated
+
+        after_node = _disk_symbol_nodes(tmp_sch, "R1")[0]
+        assert _raw_property_at(after_node, "Value") == (163.83, 106.68, 0)
+        assert _raw_property_at(after_node, "Reference") != reference_at
+
+    def test_multi_unit_relative_offsets_use_each_anchor_and_absolute_is_rejected(
+        self, tools, tmp_multi_sch
+    ):
+        before = Path(tmp_multi_sch).read_bytes()
+        rejected = self._set(
+            tools,
+            tmp_multi_sch,
+            [{"reference": "U1", "property_name": "Value", "x": 10.0, "y": 20.0}],
+        )
+        assert rejected["success"] is False, rejected
+        assert rejected["applied_count"] == 0
+        assert "relative_x" in rejected["results"][0]["error"]
+        assert Path(tmp_multi_sch).read_bytes() == before
+        assert not os.path.exists(tmp_multi_sch + ".bak")
+
+        applied = self._set(
+            tools,
+            tmp_multi_sch,
+            [{"reference": "U1", "property_name": "Value", "relative_x": 2.54}],
+        )
+        assert applied["success"] is True, applied
+        nodes = _disk_symbol_nodes(tmp_multi_sch, "U1")
+        assert len(nodes) == 2
+        # U1's units are anchored at x=100 and x=120.
+        assert [_raw_property_at(node, "Value")[0] for node in nodes] == [102.54, 122.54]
+
+    @pytest.mark.parametrize(
+        ("items", "expected"),
+        [
+            (
+                [{"reference": "R1", "property_name": "Value", "x": 1.0, "relative_x": 1.0}],
+                "mix",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "x": 1.0, "bogus": 1}],
+                "bogus",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "justify": ["left", "right"]}],
+                "left",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "justify": ["mirror"]}],
+                "justify",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "justify": ["top", "bottom"]}],
+                "top",
+            ),
+            (
+                [
+                    {"reference": "R1", "property_name": "Value", "x": 1.0},
+                    {"reference": "R1", "property_name": "value", "x": 2.0},
+                ],
+                "duplicate",
+            ),
+            (
+                [{"reference": "R1", "property_name": "dnp", "x": 1.0}],
+                "attributes",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "x": True}],
+                "number",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "relative_x": float("inf")}],
+                "finite",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "rotation_deg": "90"}],
+                "rotation_deg",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "visible": 1}],
+                "boolean",
+            ),
+        ],
+    )
+    def test_batch_validation_rejects_without_touching_disk(self, tools, tmp_sch, items, expected):
+        before = Path(tmp_sch).read_bytes()
+        result = self._set(tools, tmp_sch, items)
+        assert "error" in result, result
+        assert expected in result["error"]
+        assert Path(tmp_sch).read_bytes() == before
+        assert not os.path.exists(tmp_sch + ".bak")
+
+    def test_partial_apply_writes_success_and_one_backup(self, tools, tmp_sch):
+        before = Path(tmp_sch).read_bytes()
+        result = self._set(
+            tools,
+            tmp_sch,
+            [
+                {"reference": "R1", "property_name": "MPN", "relative_x": 1.0},
+                {"reference": "R2", "property_name": "Value", "relative_x": 2.0},
+            ],
+        )
+        assert result["success"] is False
+        assert result["count"] == 2
+        assert result["applied_count"] == 1
+        assert result["failure_count"] == 1
+        assert "MPN" in result["results"][0]["error"]
+        assert result["results"][1]["success"] is True
+
+        assert _property_pairs(_disk_symbol_nodes(tmp_sch, "R1")[0]).get("MPN") is None
+        assert _raw_property_at(_disk_symbol_nodes(tmp_sch, "R2")[0], "Value")[0] == 102.0
+        assert Path(tmp_sch).read_bytes() != before
+        assert os.path.exists(tmp_sch + ".bak")
+        assert Path(tmp_sch + ".bak").read_bytes() == before
+
+    def test_get_reports_file_geometry_and_anchor_relative_offsets(self, tools, tmp_sch):
+        written = self._set(
+            tools,
+            tmp_sch,
+            [
+                {
+                    "reference": "R1",
+                    "property_name": "Value",
+                    "x": 170.5,
+                    "y": 110.25,
+                    "rotation_deg": -90,
+                    "justify": ["Right", "Top"],
+                    "visible": False,
+                }
+            ],
+        )
+        assert written["success"] is True, written
+
+        at = _sexp_child(_disk_property_node(tmp_sch, "R1", "Value"), "at")
+        assert at is not None
+        value = self._get_property(tools, tmp_sch, "R1", "Value")
+        assert (value["x"], value["y"]) == (float(at[1]), float(at[2]))
+        assert value["relative_x"] == round(float(at[1]) - 161.29, 4)
+        assert value["relative_y"] == round(float(at[2]) - 105.41, 4)
+        assert value["unit"] == 1
+        assert value["text"] == "R_Small"
+        assert value["rotation_deg"] == 270
+        assert value["justify"] == ["right", "top"]
+        assert value["visible"] is False
+        assert value["do_not_autoplace"] is True
+
+    def test_get_falls_back_to_anchor_when_property_has_no_at(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = '(property "Value" "R_Small" (at 163.83 106.6799 0)'
+        assert needle in text
+        Path(tmp_sch).write_text(text.replace(needle, '(property "Value" "R_Small"', 1))
+
+        value = self._get_property(tools, tmp_sch, "R1", "Value")
+        assert (value["x"], value["y"]) == (161.29, 105.41)
+        assert (value["relative_x"], value["relative_y"]) == (0.0, 0.0)
+        assert value["rotation_deg"] == 0
+
+    def test_get_all_references_and_not_found(self, tools, tmp_sch):
+        every = self._get(tools, tmp_sch, None)
+        assert every["not_found"] == []
+        assert {item["reference"] for item in every["items"]} == {
+            "R1",
+            "R2",
+            "R3",
+            "R4",
+            "R5",
+            "R6",
+            "R7",
+            "C1",
+        }
+        assert every["count"] == len(every["items"])
+
+        partial = self._get(tools, tmp_sch, ["R1", "Z99", "Z99"])
+        assert partial["not_found"] == ["Z99"]
+        assert {item["reference"] for item in partial["items"]} == {"R1"}
+
+    def test_get_multi_unit_returns_each_unit(self, tools, tmp_multi_sch):
+        values = [
+            item
+            for item in self._get(tools, tmp_multi_sch, ["U1"])["items"]
+            if item["property_name"] == "Value"
+        ]
+        assert [item["unit"] for item in values] == [1, 2]
+        assert [(item["x"], item["y"]) for item in values] == [
+            (163.83, 106.6799),
+            (163.83, 106.6799),
+        ]
+        # Unit anchors are x=100 and x=120.
+        assert [item["relative_x"] for item in values] == [63.83, 43.83]
+
+    def test_set_symbol_property_rejects_geometry_keys(self, tools, tmp_sch):
+        """Baseline: geometry lives in set_symbol_text, not set_symbol_property."""
+        before = Path(tmp_sch).read_bytes()
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[{"reference": "R1", "property_name": "Value", "x": 1.0}],
+            )
+        )
+        assert "error" in result
+        assert "Unknown item fields" in result["error"]
+        assert "x" in result["error"]
+        assert Path(tmp_sch).read_bytes() == before
+        assert not os.path.exists(tmp_sch + ".bak")
+
+
+# ---------------------------------------------------------------------------
 # TestListComponentProperties
 # ---------------------------------------------------------------------------
 
@@ -2759,6 +3187,9 @@ class TestListComponentProperties:
         names = [p["name"] for p in result["results"][0]["properties"]]
         assert "Reference" in names
         assert "Value" in names
+        # Baseline contract: properties carry name/value only, no geometry.
+        for prop in result["results"][0]["properties"]:
+            assert set(prop) == {"name", "value"}
 
     def test_returns_correct_values(self, tools, tmp_sch):
         """The values returned should match what is in the fixture schematic."""

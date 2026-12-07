@@ -42,6 +42,8 @@
 | `remove_symbol_from_schematic` | `symbol_edit_tools` | Remove one or more components by reference designator |
 | `set_symbol_property` | `symbol_edit_tools` | Set or create a named property and/or the DNP, BOM, board and simulation flags on one or more components (batch, partial-apply) |
 | `list_symbol_properties` | `symbol_edit_tools` | Return all properties and the DNP/BOM/board/simulation flags for one or more components (batch) |
+| `get_symbol_text` | `symbol_edit_tools` | Read text-field geometry (position, rotation, justify, visibility) for properties of placed schematic symbols |
+| `set_symbol_text` | `symbol_edit_tools` | Set text-field geometry (position, rotation, justify, visibility) for existing properties of placed schematic symbols (batch, partial-apply) |
 | `delete_symbol_property` | `symbol_edit_tools` | Delete a named property from a component |
 | `move_component` | `symbol_edit_tools` | Move a component to new coordinates, optionally changing rotation |
 | `add_label_to_schematic` | `symbol_edit_tools` | Place a net label at specific coordinates |
@@ -563,6 +565,38 @@ set_symbol_property(schematic_path="/abs/project/board.kicad_sch",
 **Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "properties": [{"name": "Reference", "value": "R1"}, {"name": "Value", "value": "10k"}], "attributes": {"exclude_from_sim": false, "in_bom": true, "on_board": true, "dnp": false}}], "count": 1, "failure_count": 0}`
 
 All four `attributes` keys are always present; each is `true` / `false`, or `null` when the flag node is missing or its value is unrecognised. Both `properties` and `attributes` are read from the first unit of the reference; a well-formed multi-unit symbol should carry identical flags on every unit. Flags never appear in `properties`.
+
+---
+
+#### `get_symbol_text(schematic_path, references=None)`
+
+**Purpose:** Returns the text-field geometry of every property on placed schematic symbols, one item per `(unit, property)` in file order. Use it to find fields that overlap the symbol body or each other before calling `set_symbol_text`.
+
+**Key parameters:**
+- `references` (`list[str] | None`) — optional reference designators. `None` returns every placed symbol; unknown references are listed in `not_found` without aborting the rest of the query.
+
+**Success response:** `{"items": [{"reference": "R1", "unit": 1, "property_name": "Value", "text": "10k", "x": 163.83, "y": 106.68, "relative_x": 2.54, "relative_y": 1.27, "rotation_deg": 0, "justify": ["left"], "visible": true, "do_not_autoplace": true}], "count": 1, "not_found": []}`
+
+`x`/`y` are the field **text's own** absolute schematic coordinates in mm (**+Y down**), exactly as stored in the property's `(at x y rot)` node — not an offset from the symbol. `relative_x`/`relative_y` are `x`/`y` minus that unit's own `(at x y)` anchor. `rotation_deg` is the raw file angle as an int. `justify` preserves file order and is empty when centred. `visible` is `false` when either the property-level or effects-level `(hide yes)` is present. A property without an `(at ...)` node is reported at its unit's anchor with rotation `0`.
+
+---
+
+#### `set_symbol_text(schematic_path, items)`
+
+**Purpose:** Sets the position, rotation, justification and visibility of a property's text field on a placed symbol. The property's value is not changed (use `set_symbol_property`) and the symbol body is not moved (use `move_component`). All items are processed in one parse and one save (single `.bak`). Partial-apply: a missing reference/property or a multi-unit absolute write keeps a per-item error while the remaining items are still applied and saved. Unknown keys, missing/empty `property_name`, duplicate `(reference, property_name)` pairs, invalid numbers/rotations/justify flags, and absolute+relative mixing are rejected before the file is parsed; validation failures never touch disk.
+
+**Key parameters:**
+- `items` (`list[dict]`) — each entry is `{"reference", "property_name", "x", "y", "relative_x", "relative_y", "rotation_deg", "justify", "visible"}`. `reference` and `property_name` are required; `property_name` has **no default**, must be a non-empty string, and must match an existing property case-insensitively (the file's original spelling is kept for writes). Symbol flags (`dnp`, `in_bom`, `on_board`, `exclude_from_sim`) are rejected — use `set_symbol_property`'s `attributes`. At least one geometry key is required.
+- **Coordinates:** `x`/`y` are the field text's **own absolute** schematic coordinates in mm (**+Y down**) — the property's `(at ...)` node already stores drawing coordinates, not a symbol-relative offset. `relative_x`/`relative_y` are offsets from the unit's own `(at x y)` anchor (`world = anchor + offset`). The absolute and relative families are **mutually exclusive as a group**: an item may use `x`/`y` or `relative_x`/`relative_y`, never both. Absolute `x`/`y` is rejected for a multi-unit symbol because each unit has its own anchor; use `relative_*` there.
+- `rotation_deg` — int or float (`90.0` is valid), rounded to an int and normalized to `[0, 360)`.
+- `justify` — list of `left`/`right`/`top`/`bottom` (case-insensitive, stored lowercase); `[]` clears alignment to centred; `left`+`right` or `top`+`bottom` is rejected; `mirror` is not supported.
+- `visible` — bool. `false` writes a **property-level** `(hide yes)` immediately after `(at ...)`, before `(show_name ...)`, `(do_not_autoplace ...)` and `(effects ...)`; `true` removes both property-level and effects-level hide markers.
+
+Every geometry write marks the property `(do_not_autoplace yes)` (an existing `(do_not_autoplace no)` is flipped in place) so the field survives `move_component`/rotations and KiCad's field auto-placer.
+
+**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "property_name": "Value", "previous": {"relative_x": 2.54, "rotation_deg": 0, "visible": true}}], "count": 1, "applied_count": 1, "failure_count": 0, "backup_path": "...", "schematic_path": "..."}`
+
+`previous` holds the original values of only the keys that item changed. A failed item is `{"error": "...", "reference": "R1", "property_name": "Value"}`; a missing property error lists the symbol's available property names in file order.
 
 ---
 

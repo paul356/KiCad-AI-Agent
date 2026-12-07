@@ -17,7 +17,7 @@ KiCad (GUI)
             └─ settings_dialog.py ← Settings dialog
 
 kcaa MCP server (subprocess, streamable-http on localhost)
-  └─ Profile: "plugin" — 130 tools; 25 are the milestone-1 schematic/symbol core below
+  └─ Profile: "plugin" — 132 tools; 27 are the milestone-1 schematic/symbol core below
 ```
 
 ## Installation
@@ -130,11 +130,11 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 ## Available Tools (Milestone 1)
 
-The plugin registers 130 tools in total. The 25 tools below are the milestone-1 schematic/symbol core:
+The plugin registers 132 tools in total. The 27 tools below are the milestone-1 schematic/symbol core:
 
 - **Netlist inspection:** `extract_schematic_netlist`, `find_component_connections`
 - **Symbol search:** `search_library_symbols`, `get_library_symbol`, `list_symbol_libraries`, `get_library_symbol_pins` + 4 more
-- **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `move_component`, `set_symbol_property` + 6 more
+- **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `move_component`, `set_symbol_property`, `get_symbol_text`, `set_symbol_text` + 6 more
 - **Wire editing:** `connect_points_with_wire`, `connect_pins_with_wire`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
 
 See `docs/plugin/tool_contract.md` for full documentation.
