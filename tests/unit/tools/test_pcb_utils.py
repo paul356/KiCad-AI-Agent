@@ -10,6 +10,7 @@ from decimal import Decimal
 import os
 import shutil
 
+import numpy as np
 import pytest
 import sexpdata
 
@@ -775,6 +776,27 @@ def test_normalize_number_preserves_large_ints():
 
 
 def test_normalize_number_rejects_non_contract_types():
-    for value in (True, Decimal("1.0"), "1.0", None):
+    for value in (True, Decimal("1.0"), "1.0", None, np.int64(3)):
         with pytest.raises(TypeError):
             normalize_number(value)
+
+
+def test_normalize_number_numpy_scalars_follow_isinstance():
+    """numpy.int64 is not an int; numpy.float64 is a float subclass.
+
+    Measured with numpy 2.2.6: ``isinstance(np.int64(3), int)`` is False and
+    ``isinstance(np.float64(3.0), float)`` is True.  A plain ``isinstance``
+    check therefore rejects int64/float32 while letting float64 through, so
+    callers holding numpy scalars must convert with ``int()``/``float()`` at
+    the boundary rather than rely on ``normalize_number``.  Because float64
+    passes that check, integral values such as 3.0 normalise to ``int``,
+    while a fractional 2.5 stays a ``numpy.float64`` unchanged.
+    """
+    with pytest.raises(TypeError):
+        normalize_number(np.float32(3.0))
+    integral = normalize_number(np.float64(3.0))
+    assert integral == 3
+    assert isinstance(integral, int)
+    fractional = normalize_number(np.float64(2.5))
+    assert isinstance(fractional, np.float64)
+    assert not isinstance(fractional, int)

@@ -1014,6 +1014,7 @@ class TestSetFootprintText:
             flip_fp_geometry,
             flip_fp_layers,
             get_fp_at,
+            get_fp_layer,
         )
         from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
@@ -1046,6 +1047,7 @@ class TestSetFootprintText:
         save_pcb(str(board), data)
 
         fp = find_footprint(load_pcb(str(board)), "R1")
+        assert get_fp_layer(fp) == "B.Cu"
         assert get_fp_at(fp) == pytest.approx((30.0, 40.0, 150.0))
         item = _read_text_item(query_tools, str(board), "R1", "Reference")
         assert item["layer"] == "B.SilkS"

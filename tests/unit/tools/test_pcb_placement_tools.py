@@ -56,9 +56,22 @@ def _get_tools() -> dict:
     return mock.tools
 
 
+def _get_query_tools() -> dict:
+    from kcaa.tools.pcb_query_tools import register_pcb_query_tools
+
+    mock = _MockMCP()
+    register_pcb_query_tools(mock)
+    return mock.tools
+
+
 @pytest.fixture(scope="module")
 def tools():
     return _get_tools()
+
+
+@pytest.fixture(scope="module")
+def query_tools():
+    return _get_query_tools()
 
 
 @pytest.fixture
@@ -421,6 +434,7 @@ class TestFlipFootprint:
         assert "error" not in result, result
 
         fp = find_footprint(load_pcb(board_copy), "C1")
+        assert get_fp_layer(fp) == "B.Cu"
         at = _child(_property(fp, "Reference"), "at")
         assert (float(at[1]), float(at[2]), float(at[3])) == (50.0, -10.0, 90.0)
         assert _justify_tokens(_property(fp, "Reference")) == ["mirror"]
@@ -433,10 +447,36 @@ class TestFlipFootprint:
         assert "error" not in result, result
 
         fp = find_footprint(load_pcb(board_copy), "C1")
+        assert get_fp_layer(fp) == "B.Cu"
         at = _child(_property(fp, "Reference"), "at")
         assert (float(at[1]), float(at[2]), float(at[3])) == (50.0, -10.0, 0.0)
         assert _justify_tokens(_property(fp, "Reference")) == ["mirror"]
         assert get_fp_at(fp) == (20.0, 30.0, 90.0)
+
+    def test_flipped_text_query_reports_local_and_world_coords(
+        self, tools, query_tools, board_copy
+    ):
+        """Query sees the field after a flip, with section-4 world coordinates.
+
+        The fixture has C1 at (20, 30, 90) on F.Cu with the Reference field at
+        local (50, 10).  A flip mirrors the field's local Y (10 -> -10), keeps
+        the footprint rotation at (180 - 90) % 360 = 90, and moves the field
+        to B.SilkS.  Section 4 at d = 90 gives x' = dx*cos90 + dy*sin90 = dy
+        = -10 and y' = -dx*sin90 + dy*cos90 = -dx = -50, so the world
+        position is (20 - 10, 30 - 50) = (10, -20).
+        """
+        result = _run(tools["flip_footprint"](pcb_path=board_copy, reference="C1", ctx=None))
+        assert "error" not in result, result
+
+        result = _run(
+            query_tools["get_footprint_text"](pcb_path=board_copy, references=["C1"], ctx=None)
+        )
+        item = next(item for item in result["items"] if item["field"] == "Reference")
+        assert item["relative_x"] == pytest.approx(50.0)
+        assert item["relative_y"] == pytest.approx(-10.0)
+        assert item["layer"] == "B.SilkS"
+        assert item["x"] == pytest.approx(10.0)
+        assert item["y"] == pytest.approx(-20.0)
 
     @pytest.mark.parametrize("phi", [0, 30, 45, 135, 200, 315])
     @pytest.mark.parametrize(("before", "after"), [(30, 150), (100, 80)])
