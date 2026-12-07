@@ -1051,13 +1051,20 @@ class SchematicParser:
         * a junction dot joins every wire passing through it.
 
         Each placed pin tip is its own connection point (a shared unit-0 pin
-        is drawn once per unit), so every placement joins its own group.  A
-        group takes its name from a member pin's KiCad net when that pin is
-        in one net; a pin exported into several nets (the shared-unit case)
-        is disambiguated by the group's own label.  A group whose pins carry
-        no KiCad net falls back to a local/global/hierarchical label, a
-        sheet-pin name, or a power-symbol value — this keeps pure
-        label/power groups named even though they contain no component pin.
+        is drawn once per unit), so every placement joins its own group.
+        A group is named from, in order:
+
+        * the single KiCad net its member pins export, when they export one;
+        * the group's own declared name — a local/global/hierarchical label,
+          sheet-pin name or power-symbol value — when the pin exports several
+          nets and that name's leaf matches one of them;
+        * ``pin_net`` for the lowest ``(ref, pin)`` member when the pin
+          exports several nets but the group has no matching declared name;
+          ``pin_net`` is last-wins over the export order, so distinct
+          unlabeled placements of one shared pin can report the same name;
+        * the declared name alone when no member pin exports a net, which
+          keeps pure label/power groups named.
+
         Groups with neither produce no entries.
         """
         print("Building point-to-net table from schematic geometry")
