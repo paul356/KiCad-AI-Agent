@@ -127,22 +127,46 @@ y' = −x·sin(d) + y·cos(d)        # d=90 → (x, y) → (y, −x)   → scree
 ### B-side (B.Cu) footprints
 
 Footprints are drawn for the F.Cu side.  KiCad's **flip** shortcut `F`
-mirrors the part's elements vertically (the Y direction) while moving it
-F.Cu ↔ B.Cu, so the geometry coordinates change: a B.Cu pad's local `ly`
-is the negation of the same part's F.Cu `ly` (verified — same-name rot-0
-parts on both sides of `two_ax_PCB.kicad_pcb` match exactly under ly
-negation).  A flip rewrites the footprint's `(at … rot)` rotation as
-`rot' = (180 - rot) mod 360`, serialized by KiCad in `(-180, 180]`:
-pcbnew 10.0.6 on the C1 fixture stores `(at 20 30 180)` for rot 0,
-`(at 20 30 150)` for 30, `(at 20 30 90)` for 90, and `(at 20 30 -90)` for
-270; the same flip mirrors the Reference field's local offset
-`(50, 10)` → `(50, -10)` and writes `(justify mirror)` into its
-`effects`.  The file therefore already contains the mirrored geometry;
-kcaa reads it once and, using the stored `rot`, applies no further mirror
-or angle step when computing world coordinates.  The pcbnew-measured
-world anchors agree, without kcaa self-confirmation: the C1 flip from
-rot 90 leaves local `(50, -10)` at world `(10, -20)`, and a rot-0 flip
-becomes rot 180 and moves it to `(-30, 40)`.
+mirrors the part about its own X axis (local Y coordinates negate) while
+moving it F.Cu ↔ B.Cu, so both the stored geometry and the stored angles
+change.  `flip_fp_geometry` (`kcaa/utils/pcb_footprint_utils.py`) implements
+that transformation, and its docstring is the authoritative element table:
+
+| element | change stored by a flip |
+| --- | --- |
+| footprint `(at x y rot)` | x/y unchanged (the anchor does not move), `rot' = (180 - rot) mod 360` |
+| pad `(at x y a)` | `y' = -y`, `a' = (180 - a) mod 360` |
+| `fp_line` / `fp_rect` / `fp_circle` / `fp_poly` / `fp_curve` | Y of every `start`/`end`/`center`/`mid`/`xy` negates |
+| `fp_arc` | all three points mirror, then `start`/`end` swap so the arc keeps its sweep direction |
+| text (`property` / `fp_text`) `(at x y a)` | `y' = -y`, `a' = (180 - a) mod 180` (text angles have a 180° period); `mirror` is toggled inside `(justify …)`, creating `(effects (justify mirror))` when the text has no effects |
+| `fp_text_box` | polygon `pts` Y negates, `(angle …)` becomes `(180 - stored) mod 360` (footprint-relative), `mirror` toggled in `justify` |
+| `zone` outline | **known divergence, not KiCad behaviour:** pcbnew mirrors the outline about the footprint position; kcaa leaves the zone geometry untouched and only flips its layer |
+| layers | `flip_fp_geometry` never touches them; `flip_fp_layers` maps F.* ↔ B.* and, given the board layer table, mirrors inner copper layers across the stackup |
+
+Measured on pcbnew (KiCad 10.0.6, `FOOTPRINT::Flip(TOP_BOTTOM)`) for the
+footprint rotation:
+
+| start rot | pcbnew writes |
+| --- | --- |
+| 0   | 180 |
+| 30  | 150 |
+| 90  | 90  |
+| 270 | -90 |
+
+pcbnew serialises that equivalent angle in `(-180, 180]`, so a start of 270
+is written as `-90`; `flip_fp_geometry` writes the non-negative
+representative of the same angle (270 stays `270`) and drops the angle token
+when the result is 0.  The same flip mirrors the Reference local offset
+`(50, 10)` to `(50, -10)` with `IsMirrored()` true, stored as
+`(justify mirror)`.  The pcbnew-measured world anchors agree, without kcaa
+self-confirmation: with the footprint at rot 90 the Reference world anchor is
+`(10, -20)`; flipping a rot-0 footprint to 180 puts it at `(-30, 40)`.
+
+Because the flip is written into the file, a B.Cu pad's local `ly` is the
+negation of the same part's F.Cu `ly` (verified — same-name rot-0 parts on
+both sides of `two_ax_PCB.kicad_pcb` match exactly under ly negation).  The
+file therefore already contains the mirrored geometry; kcaa reads it once
+and applies no second mirror or angle step when computing world coordinates.
 
 ## 5. Direction-string mapping tables
 
