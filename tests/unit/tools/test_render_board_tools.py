@@ -72,6 +72,16 @@ def _png_size(data: bytes) -> tuple[int, int]:
     return width, height
 
 
+def _signed_deg(deg: float) -> float:
+    """Map matplotlib's [0, 360) artist rotation back to (-180, 180].
+
+    matplotlib stores ``ax.text(rotation=-45)`` as 315; the render code
+    speaks in signed degrees, so compare in that domain.
+    """
+    deg %= 360.0
+    return deg - 360.0 if deg > 180.0 else deg
+
+
 def _write_synthetic_board(path: str, pad_specs: list[tuple[str, float, float]]) -> str:
     """Write a tiny board with one footprint per ``(ref, x, y)`` pad spec.
 
@@ -837,12 +847,14 @@ class TestFootprintRefs:
 
 
 class TestSilkTextRotation:
-    """Silk text is drawn at its stored angle mod 180 (#385).
+    """Silk text is drawn at its stored angle folded into (-90, 90] (#385).
 
-    KiCad draws ``(at x y a)`` text at ``a % 180``: 180 reads upright like 0,
-    and 270 is vertical like 90.  ``silk_text_angles.kicad_pcb`` was saved by
-    KiCad 10.0.6 pcbnew with its four Reference property angles set to
-    0/90/180/270, so these are exactly the angles KiCad itself writes.
+    KiCad draws ``(at x y a)`` footprint text at the upright representative
+    of ``a``: 180 reads like 0, 270 is vertical like 90, 135 like -45 and
+    100 like -80.  ``silk_text_angles.kicad_pcb`` was saved by KiCad 10.0.6
+    pcbnew with its seven Reference property angles set to
+    0/90/180/270/135/314.5/100, so these are exactly the angles KiCad
+    itself writes.
     """
 
     FIXTURE = os.path.normpath(
@@ -862,10 +874,18 @@ class TestSilkTextRotation:
         fig, ax, _, _ = _new_board_figure(xmin, ymin, xmax, ymax, 200)
         try:
             _draw_board_layers(ax, board, show_footprint_refs=False)
-            rotations = {t.get_text(): t.get_rotation() for t in ax.texts}
+            rotations = {t.get_text(): _signed_deg(t.get_rotation()) for t in ax.texts}
         finally:
             plt.close(fig)
-        assert rotations == {"R1": 0.0, "R2": 90.0, "R3": 0.0, "R4": 90.0}
+        assert rotations == {
+            "R1": 0.0,
+            "R2": 90.0,
+            "R3": 0.0,
+            "R4": 90.0,
+            "R5": -45.0,
+            "R6": -45.5,
+            "R7": -80.0,
+        }
 
 
 class TestToolRegistration:

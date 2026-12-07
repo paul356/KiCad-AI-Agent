@@ -596,7 +596,7 @@ def _parse_text(
     """Parse a silk text from an ``fp_text`` or ``property`` node.
 
     The returned ``rot`` is the drawing angle in degrees, folded into
-    ``[0, 180)`` — see the normalization note at the end of this function.
+    ``(-90, 90]`` — see the normalization note at the end of this function.
     """
     if len(node) < 3:
         return None
@@ -647,13 +647,18 @@ def _parse_text(
                                 pass
                         if isinstance(f, str) and f == "bold":
                             bold = True
-    # KiCad draws text at its stored angle folded into [0, 180): a 180°
-    # label reads upright exactly like 0°, and a 270° label is vertical
-    # like 90° (verified against ``kicad-cli pcb export pdf``).  It is
-    # mod 180, not mod 360, because the glyph is two-sided: an extra half
-    # turn must not render it upside down / bottom-to-top.  Position is
-    # unaffected — ``_wpt`` already applied the footprint rotation.
+    # KiCad folds footprint text angles into (-90°, 90°] to keep the glyph
+    # upright: 180° reads like 0°, 270° is vertical like 90°, and oblique
+    # angles take the half-turn that avoids upside-down text (135° draws
+    # exactly like -45°, 100° like -80°; verified against ``kicad-cli pcb
+    # export pdf`` rasters).  It is mod 180, not mod 360, because the glyph
+    # is two-sided — an extra half turn must not render it upside down /
+    # bottom-to-top; ``% 180`` folds the half-circle and the ``> 90``
+    # correction picks the upright representative.  Position is unaffected
+    # — ``_wpt`` already applied the footprint rotation.
     rot %= 180.0
+    if rot > 90.0:
+        rot -= 180.0
     return {
         "kind": "text",
         "text_kind": text_kind,

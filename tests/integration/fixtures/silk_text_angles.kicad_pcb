@@ -239,6 +239,156 @@
 	)
 	(footprint "Resistor_SMD:R_0402_1005Metric"
 		(layer "F.Cu")
+		(uuid "4eb88039-2ac8-45d1-b21e-91bbd7bb8ea3")
+		(at 12 30)
+		(property "Reference" "R5"
+			(at 0 -1.5 135)
+			(layer "F.SilkS")
+			(uuid "18a2e61f-888a-49f2-aefa-c7f03fa8adee")
+			(effects
+				(font
+					(size 1 1)
+				)
+			)
+		)
+		(property "Value" "10k"
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "13a59579-0c2a-4713-8b3f-2a14232fc113")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "cd57ecfc-fc20-4625-aeae-fef593bb3609")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "08502199-e052-46a4-aba4-667491fea2c2")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(duplicate_pad_numbers_are_jumpers no)
+		(embedded_fonts no)
+	)
+	(footprint "Resistor_SMD:R_0402_1005Metric"
+		(layer "F.Cu")
+		(uuid "53c14733-2343-42c1-80ec-039d7fa1903a")
+		(at 48 30)
+		(property "Reference" "R7"
+			(at 0 -1.5 100)
+			(layer "F.SilkS")
+			(uuid "7166d09a-8b36-43f5-a4e8-8bc720d99c74")
+			(effects
+				(font
+					(size 1 1)
+				)
+			)
+		)
+		(property "Value" "10k"
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "64806acb-6f87-4c3a-8c77-54c3ee85f5d4")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "29933a71-c291-4602-8626-b12574cc9032")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "e5b79617-70dc-482a-8f57-3853edb0ebc0")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(duplicate_pad_numbers_are_jumpers no)
+		(embedded_fonts no)
+	)
+	(footprint "Resistor_SMD:R_0402_1005Metric"
+		(layer "F.Cu")
+		(uuid "8e5738d5-9bea-4f56-a17c-d6e9ebd6c8de")
+		(at 30 30)
+		(property "Reference" "R6"
+			(at 0 -1.5 314.5)
+			(layer "F.SilkS")
+			(uuid "1fb5b872-0139-44b8-82de-1a48da336d32")
+			(effects
+				(font
+					(size 1 1)
+				)
+			)
+		)
+		(property "Value" "10k"
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "49f5d878-8c15-4986-803f-7e784d06a3cf")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "84eb43cb-d6a9-4937-adf6-25a72b628e06")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 0 0 0)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "632165d5-c4d2-4137-a900-8365d206a165")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(duplicate_pad_numbers_are_jumpers no)
+		(embedded_fonts no)
+	)
+	(footprint "Resistor_SMD:R_0402_1005Metric"
+		(layer "F.Cu")
 		(uuid "e76b4bc4-dff9-46af-9e8d-fdc30e7c4f41")
 		(at 48 18)
 		(property "Reference" "R4"
