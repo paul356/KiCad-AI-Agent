@@ -4398,9 +4398,8 @@ def _same_net_pad_polygons(
         if not _is_list(item) or str(item[0]) != "footprint":
             continue
         fp_x, fp_y, fp_rot = _node_at3(item)
-        # Same parser as the world model: accepts both the KiCad 8+
-        # ``(property "Reference" ...)`` and legacy ``(fp_text reference ...)``
-        # forms, so KiCad 6/7 boards keep pad identities in audit messages.
+        # Footprint identity comes from the ``(property "Reference" ...)``
+        # node, the form KiCad 10 writes.
         ref = _footprint_ref(item) or ""
         for sub in item:
             if not _is_list(sub) or str(sub[0]) != "pad":

@@ -872,7 +872,7 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
         therefore treats a connection timeout as a successful dispatch
         (the dialog is open and waiting for the user).
 
-        Requires KiCad 9+ to be running with the IPC API enabled.
+        Requires KiCad 10+ to be running with the IPC API enabled.
 
         WARNING: The underlying action name is part of an unstable KiCad
         internal API and may change in future KiCad versions.

@@ -1293,7 +1293,7 @@ if _WX_AVAILABLE:
                             "The 'Reload PCB' feature and 'update_pcb_from_schematic' "
                             "tool require it. Enable it in KiCad: "
                             "Preferences → Preferences → Plugins → "
-                            "'Enable KiCad API' (KiCad 9+)."
+                            "'Enable KiCad API' (KiCad 10+)."
                         ),
                         "color_hex": self._C_WARN_HEX,
                     }

@@ -214,7 +214,7 @@ def add_gr_arc(
     width: float = 0.05,
     layer: str = "Edge.Cuts",
 ) -> None:
-    """Append a ``gr_arc`` node using KiCad 6+ 3-point (start/mid/end) format.
+    """Append a ``gr_arc`` node using KiCad 10 3-point (start/mid/end) format.
 
     Angle parameters follow KiCad's file-angle convention: CCW-positive
     on screen (0=right, 90=up).

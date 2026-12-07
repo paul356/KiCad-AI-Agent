@@ -3,7 +3,8 @@
 Covers: placing library footprints onto a board copy with correct
 ``(at ...)`` / reference / nets-netting, the §4 local→world rotation
 transform, per-item required ``nets`` (missing pad -> hard error, ``""`` ->
-net 0), net auto-add, every validation error branch (duplicate reference,
+unconnected), name-only pad net references with no top-level net table, every
+validation error branch (duplicate reference,
 unknown footprint, unknown library prefix, missing board, unsafe name),
 batch placement with partial failure, backup creation, and the outline
 placement warning.  Also covers batch removal with partial not-found,
@@ -15,6 +16,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +28,7 @@ from kcaa.utils.pcb_footprint_utils import (
     get_fp_property,
     iter_footprint_nodes,
 )
-from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+from kcaa.utils.pcb_sexp_utils import load_pcb
 
 FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "integration", "fixtures")
 BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_routing_board.kicad_pcb")
@@ -118,35 +120,31 @@ def _pad_at(pad: list) -> tuple[float, float, float]:
     raise KeyError("pad has no (at ...)")
 
 
-def _pad_net(pad: list) -> tuple[int, str]:
+def _pad_net(pad: list) -> str | None:
     for sub in pad:
         if isinstance(sub, list) and _sym(sub[0]) == "net":
-            return int(sub[1]), _sym(sub[2])
+            return _sym(sub[1]) if len(sub) > 1 and isinstance(sub[1], str) else None
     return None
 
 
-def _add_numberless_net_decls(data: list, names: tuple[str, ...]) -> None:
-    """Append legacy/synthetic ``(net "name")`` declarations to a board.
-
-    KiCad 10 writes no top-level net table and rejects a numberless top-level
-    declaration (``need a number for 'net number'``); only net *references*
-    inside pads/segments/zones may omit the id.  This shape exists solely to
-    exercise the defensive parser.
-    """
-    for name in names:
-        data.append([sexpdata.Symbol("net"), name])
-
-
-def _nets(board_path: str) -> dict[str, int]:
+def _net_names(board_path: str) -> list[str]:
+    """Return the name of every top-level net declaration, in file order."""
     data = load_pcb(board_path)
-    result = {}
+    names = []
     for item in data:
-        if isinstance(item, list) and len(item) >= 3 and _sym(item[0]) == "net":
-            try:
-                result[_sym(item[2])] = int(item[1])
-            except (TypeError, ValueError):
-                continue
-    return result
+        if not (isinstance(item, list) and len(item) >= 2 and _sym(item[0]) == "net"):
+            continue
+        for value in reversed(item[1:]):
+            if isinstance(value, str):
+                names.append(_sym(value))
+                break
+    return names
+
+
+def _assert_name_only_net_refs(board_path: str) -> None:
+    """Fail if the written board contains a numbered ``(net <id> ...)``."""
+    text = open(board_path, encoding="utf-8").read()
+    assert re.search(r"\(net \d", text) is None, "wrote a numeric net reference"
 
 
 @pytest.fixture(scope="module")
@@ -243,7 +241,7 @@ class TestPlacement:
         at_node = [sub for sub in node if _sym(sub[0]) == "at"][0]
         assert (float(at_node[1]), float(at_node[2])) == (20.0, 25.0)
         for pad in _pads(node):
-            assert _pad_net(pad) == (0, "")
+            assert _pad_net(pad) == ""
         # Other footprints untouched, board still parses as a board.
         assert get_fp_property(_fp_node(board_with_table, "R1"), "Reference") == "R1"
 
@@ -301,14 +299,7 @@ class TestPlacement:
             assert calc_x == pytest.approx(wx, abs=1e-9)
             assert calc_y == pytest.approx(wy, abs=1e-9)
 
-    def test_assigns_same_existing_net_to_all_pads(self, tools, board_with_table):
-        # KiCad 10 output has no top-level net table, so seed a numbered VCC
-        # declaration explicitly: the test must exercise the reuse branch,
-        # not the auto-add path.
-        data = load_pcb(board_with_table)
-        data.append([sexpdata.Symbol("net"), 3, "VCC"])
-        save_pcb(board_with_table, data)
-
+    def test_assigns_same_net_to_all_pads(self, tools, board_with_table):
         res = _add_one(
             tools,
             board_with_table,
@@ -324,21 +315,12 @@ class TestPlacement:
             {"pad": "2", "net": "VCC"},
         ]
         for pad in _pads(_fp_node(board_with_table, "R9")):
-            assert _pad_net(pad) == (3, "VCC")
-        # Reuse must not append a second VCC declaration.
-        vcc_decls = [
-            node
-            for node in load_pcb(board_with_table)
-            if isinstance(node, list)
-            and len(node) >= 3
-            and _sym(node[0]) == "net"
-            and _sym(node[2]) == "VCC"
-        ]
-        assert len(vcc_decls) == 1
-        assert vcc_decls[0][1] == 3
+            assert _pad_net(pad) == "VCC"
+        assert _net_names(board_with_table) == []
+        _assert_name_only_net_refs(board_with_table)
 
-    def test_auto_adds_missing_net(self, tools, board_with_table):
-        assert "NEWNET" not in _nets(board_with_table)
+    def test_named_net_writes_no_top_level_declaration(self, tools, board_with_table):
+        assert _net_names(board_with_table) == []
         res = _add_one(
             tools,
             board_with_table,
@@ -349,12 +331,10 @@ class TestPlacement:
             nets={"1": "NEWNET", "2": "NEWNET"},
         )
         assert "error" not in res, res
-        # A KiCad 10 fixture has no top-level net table, so the first
-        # auto-added net number is 1.
-        nets = _nets(board_with_table)
-        assert nets["NEWNET"] == 1
+        assert _net_names(board_with_table) == []
         for pad in _pads(_fp_node(board_with_table, "R9")):
-            assert _pad_net(pad) == (1, "NEWNET")
+            assert _pad_net(pad) == "NEWNET"
+        _assert_name_only_net_refs(board_with_table)
 
 
 class TestNets:
@@ -374,14 +354,12 @@ class TestNets:
         assert result["pad_count"] == 2
         assert result["pads_net"] == [{"pad": "1", "net": "A"}, {"pad": "2", "net": "B"}]
 
-        nets = _nets(board_with_table)
-        assert {"A", "B"} <= set(nets)
+        assert _net_names(board_with_table) == []
         pads = _pads(_fp_node(board_with_table, "R9"))
         assert len(pads) == 2
         pad1_net, pad2_net = _pad_net(pads[0]), _pad_net(pads[1])
-        assert pad1_net == (nets["A"], "A")
-        assert pad2_net == (nets["B"], "B")
-        assert pad1_net[0] != pad2_net[0]
+        assert pad1_net == "A"
+        assert pad2_net == "B"
 
     def test_named_net_and_net_zero(self, tools, board_with_table):
         res = _add_one(
@@ -399,10 +377,9 @@ class TestNets:
             {"pad": "2", "net": ""},
         ]
 
-        nets = _nets(board_with_table)
         pads = _pads(_fp_node(board_with_table, "R9"))
-        assert _pad_net(pads[0]) == (nets["A"], "A")
-        assert _pad_net(pads[1]) == (0, "")
+        assert _pad_net(pads[0]) == "A"
+        assert _pad_net(pads[1]) == ""
 
     def test_all_net_zero_via_empty_strings(self, tools, board_with_table):
         res = _add_one(tools, board_with_table, "R_0402_1005Metric", "R9", 20.0, 20.0)
@@ -411,9 +388,10 @@ class TestNets:
             {"pad": "1", "net": ""},
             {"pad": "2", "net": ""},
         ]
-        assert _nets(board_with_table).get("") == 0
+        assert "" not in _net_names(board_with_table)
         for pad in _pads(_fp_node(board_with_table, "R9")):
-            assert _pad_net(pad) == (0, "")
+            assert _pad_net(pad) == ""
+        _assert_name_only_net_refs(board_with_table)
 
     def test_none_net_value_means_net_zero(self, tools, board_with_table):
         res = _add_one(
@@ -431,7 +409,7 @@ class TestNets:
             {"pad": "2", "net": ""},
         ]
         pads = _pads(_fp_node(board_with_table, "R9"))
-        assert _pad_net(pads[1]) == (0, "")
+        assert _pad_net(pads[1]) == ""
 
     def test_missing_pad_net_is_hard_error_no_write(self, tools, board_with_table):
         before = _board_bytes(board_with_table)
@@ -452,22 +430,12 @@ class TestNets:
         data = load_pcb(board_with_table)
         assert all(get_fp_property(n, "Reference") != "R9" for n in iter_footprint_nodes(data))
 
-    def test_numberless_board_net_matches_numberless_form(self, tools, tmp_path, lib_dir):
-        """Legacy/synthetic boards may declare ``(net "GND")`` without an id
-        (KiCad 10 rejects that top-level form).  Placing onto an existing
-        numberless net must reuse it in the same numberless form
-        (``(net "GND")`` on the pad) instead of int()-ing the id (ValueError
-        before the fix) or inventing a numbered twin."""
-        board = tmp_path / "numberless.kicad_pcb"
-        shutil.copy(BOARD_FIXTURE, board)
-        (tmp_path / "fp-lib-table").write_text(FP_TABLE)
-        data = load_pcb(str(board))
-        _add_numberless_net_decls(data, ("VCC", "GND", "NET_A"))
-        save_pcb(str(board), data)
-
+    def test_places_name_only_net_without_top_level_table(self, tools, board_with_table):
+        """Named and unconnected pads both get name-only references; the
+        board gains no top-level net declaration."""
         res = _add_one(
             tools,
-            str(board),
+            board_with_table,
             "R_0402_1005Metric",
             "R9",
             20.0,
@@ -479,37 +447,19 @@ class TestNets:
             {"pad": "1", "net": "GND"},
             {"pad": "2", "net": ""},
         ]
-        # The net declaration is not duplicated and stays numberless.
-        data = load_pcb(str(board))
-        net_nodes = [i for i in data if isinstance(i, list) and _sym(i[0]) == "net"]
-        gnd_decls = [n for n in net_nodes if len(n) >= 2 and _sym(n[-1]) == "GND"]
-        assert len(gnd_decls) == 1
-        assert not isinstance(gnd_decls[0][1], int)
-        pad1 = _pads(_fp_node(str(board), "R9"))[0]
+        assert _net_names(board_with_table) == []
+        pad1, pad2 = _pads(_fp_node(board_with_table, "R9"))
         net_node = next(c for c in pad1 if isinstance(c, list) and _sym(c[0]) == "net")
         assert len(net_node) == 2 and _sym(net_node[1]) == "GND"
+        assert _pad_net(pad2) == ""
+        _assert_name_only_net_refs(board_with_table)
 
-    def test_numberless_digit_name_net_stays_numberless(self, tools, tmp_path, lib_dir):
-        """P3-1: a numberless net whose NAME is a pure digit string —
-        ``(net "7")`` — must keep the numberless pad reference
-        ``(net "7")``.  The id column of a numberless node is empty, so a
-        digit-string name must never be misread as a numeric id: writing
-        the numbered form ``(net 7 "7")`` against a declaration that
-        carries no id creates a dangling reference KiCad cannot resolve."""
-        board = tmp_path / "numberless_digit.kicad_pcb"
-        shutil.copy(BOARD_FIXTURE, board)
-        (tmp_path / "fp-lib-table").write_text(FP_TABLE)
-        data = load_pcb(str(board))
-        _add_numberless_net_decls(data, ("VCC", "GND", "NET_A"))
-        net_nodes = [i for i in data if isinstance(i, list) and _sym(i[0]) == "net"]
-        assert net_nodes, "the test must declare numberless nets"
-        # Rename the first declaration to a digit-string name.
-        net_nodes[0][-1] = "7"
-        save_pcb(str(board), data)
-
+    def test_digit_name_net_stays_name_only(self, tools, board_with_table):
+        """A pure-digit net name is written as the name ``(net "7")``, never
+        as a numbered reference."""
         res = _add_one(
             tools,
-            str(board),
+            board_with_table,
             "R_0402_1005Metric",
             "R9",
             20.0,
@@ -521,36 +471,21 @@ class TestNets:
             {"pad": "1", "net": "7"},
             {"pad": "2", "net": ""},
         ]
-        # One declaration for "7", still numberless; pad references the
-        # numberless (net "7") form, never an invented (net 7 "7").
-        data = load_pcb(str(board))
-        net_nodes = [i for i in data if isinstance(i, list) and _sym(i[0]) == "net"]
-        seven_decls = [n for n in net_nodes if len(n) >= 2 and _sym(n[-1]) == "7"]
-        assert len(seven_decls) == 1
-        assert not isinstance(seven_decls[0][1], int)
-        pad1 = _pads(_fp_node(str(board), "R9"))[0]
+        assert _net_names(board_with_table) == []
+        pad1 = _pads(_fp_node(board_with_table, "R9"))[0]
         net_node = next(c for c in pad1 if isinstance(c, list) and _sym(c[0]) == "net")
         assert len(net_node) == 2 and _sym(net_node[1]) == "7"
         assert not isinstance(net_node[1], int)
+        _assert_name_only_net_refs(board_with_table)
 
-    def test_resolve_board_net_digit_name_numberless(self):
-        """P3-1 unit: ``_resolve_board_net`` keeps a numberless digit-name
-        net numberless (``net_number=None``), matches it by name, and does
-        not invent a numbered twin."""
-        import sexpdata
-
+    def test_resolve_board_net_returns_name(self):
+        """The resolver normalizes the name and treats empty/None as unconnected."""
         from kcaa.tools.pcb_library_tools import _resolve_board_net
 
-        board = [[sexpdata.Symbol("net"), "7"], [sexpdata.Symbol("net"), "GND"]]
-        no, name = _resolve_board_net(board, "7")
-        assert no is None and name == "7"
-        # Match by name, declaration not duplicated.
-        assert len([n for n in board if _sym(n[-1]) == "7"]) == 1
-        # A numbered KiCad 8 declaration with a digit-string name still
-        # resolves through its int id.
-        board2 = [[sexpdata.Symbol("net"), 3, "GND"], [sexpdata.Symbol("net"), 7, "7"]]
-        no2, name2 = _resolve_board_net(board2, "7")
-        assert no2 == 7 and name2 == "7"
+        assert _resolve_board_net("GND") == "GND"
+        assert _resolve_board_net("NEW") == "NEW"
+        assert _resolve_board_net("") is None
+        assert _resolve_board_net(None) is None
 
     def test_numeric_net_value_rejected_no_write(self, tools, board_with_table):
         """P2-2: a JSON slip with a numeric ``net`` value must fail the item
@@ -599,12 +534,10 @@ class TestRemoveFootprint:
         refs = self._refs(board_with_table)
         assert "R9" not in refs
         assert "R10" in refs
-        # Net definitions are kept; R10 still references NEWNET (net 1 on a
-        # board whose KiCad 10 fixture starts with no net table).
-        nets = _nets(board_with_table)
-        assert nets.get("NEWNET") == 1
+        # Net names live on the surviving pads; no top-level table is written.
+        assert _net_names(board_with_table) == []
         for pad in _pads(_fp_node(board_with_table, "R10")):
-            assert _pad_net(pad) == (1, "NEWNET")
+            assert _pad_net(pad) == "NEWNET"
 
     def test_remove_again_returns_not_found_untouched(self, tools, board_with_table):
         assert self._place(tools, board_with_table, "R9", 20.0, 20.0)["success"]
@@ -690,11 +623,10 @@ class TestBatchRemove:
         assert "R9" not in refs and "R10" not in refs
         assert "R11" in refs  # untouched batch survivor
         assert "C1" in refs and "U1" in refs and "D1" in refs and "R1" in refs
-        # Nets of the removed footprints stay on the board (dangling nets).
-        nets = _nets(board_with_table)
-        assert nets.get("NET_KEEP") is not None
+        # Surviving pads keep their net names; no top-level table is written.
+        assert _net_names(board_with_table) == []
         for pad in _pads(_fp_node(board_with_table, "R11")):
-            assert _pad_net(pad) == (nets["NET_KEEP"], "NET_KEEP")
+            assert _pad_net(pad) == "NET_KEEP"
 
     def test_batch_all_fixture_footprints_success(self, tools, board_copy):
         result = _remove(tools, board_copy, "R1", "C1", "U1")
@@ -801,12 +733,11 @@ class TestBatchPlacement:
         ]
         assert "R9" in refs and "R11" in refs
         assert "R10" not in refs  # failed item never landed
-        nets = _nets(board_with_table)
-        assert nets.get("BATCH_A") is not None
+        assert _net_names(board_with_table) == []
         for pad in _pads(_fp_node(board_with_table, "R9")) + _pads(
             _fp_node(board_with_table, "R11")
         ):
-            assert _pad_net(pad) == (nets["BATCH_A"], "BATCH_A")
+            assert _pad_net(pad) == "BATCH_A"
 
     def test_batch_all_ok(self, tools, board_with_table):
         res = _add(
@@ -965,11 +896,10 @@ class TestBatchPlacement:
         res = _add(tools, board_with_table, items)
         assert "error" not in res, res
         assert res["success"] is True
-        nets = _nets(board_with_table)
-        assert nets.get("SHARED_NEW") is not None
+        assert _net_names(board_with_table) == []
         for ref in ("R9", "R10"):
             for pad in _pads(_fp_node(board_with_table, ref)):
-                assert _pad_net(pad) == (nets["SHARED_NEW"], "SHARED_NEW")
+                assert _pad_net(pad) == "SHARED_NEW"
 
     def test_batch_outline_warning_only_on_outside_item(self, tools, outline_board_with_table):
         res = _add(

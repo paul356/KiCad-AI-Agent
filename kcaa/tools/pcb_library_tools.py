@@ -252,13 +252,12 @@ async def _place_one_footprint(
         set_fp_at(fp_node, x, y, rotation)
         upsert_fp_property(fp_node, "Reference", reference)
 
-        # "" (or None) in nets -> net 0; named nets resolve or auto-add to the
-        # board's (net ...) list.  Sorted so auto-added numbers are stable.
+        # Pads carry the net name themselves; no top-level net table is written.
         pad_nets = {
-            pad_no: _resolve_board_net(data, net_name if net_name else None)
+            pad_no: _resolve_board_net(net_name) or ""
             for pad_no, net_name in sorted(pad_nets_by_num.items())
         }
-        pad_count, pads_net_list = _apply_nets_to_pads(fp_node, pad_nets, (0, ""))
+        pad_count, pads_net_list = _apply_nets_to_pads(fp_node, pad_nets, "")
         data.append(fp_node)
         try:
             bak_path = save_pcb(pcb_path, data)
@@ -980,12 +979,11 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
         the library prefix, else the bare name.
 
         Netting — required, per-pad: each item's ``nets`` argument maps every
-        pad number (``"1"``, ``"2"``, ...) to that pad's net name.  A net name
-        that does not exist in the board's ``(net ...)`` list is auto-added
-        with the next free net number (max + 1) — friendlier than failing,
-        and matches drawing-demo boards that have no nets.  An empty string
-        (or ``None``) as the net name means net 0 (unconnected); the
-        ``(net 0 "")`` node is appended if the board lacks one.  A pad NOT
+        pad number (``"1"``, ``"2"``, ...) to that pad's net name.  The name
+        is written on the pad as the KiCad 10 name-only ``(net "<name>")``
+        reference; no top-level net table is created or modified.  An empty
+        string (or ``None``) as the net name means unconnected and writes
+        ``(net "")`` on the pad.  A pad NOT
         covered by an item's ``nets`` is a hard error for that item
         (``"missing net for pad(s): ..."``) and nothing is written for it —
         a partial nets dict can never silently land an uncovered pad on net 0
@@ -1887,73 +1885,27 @@ def _find_footprint_mod_path(
     )
 
 
-def _resolve_board_net(data: list[Any], name: str | None) -> tuple[int | None, str]:
-    """Return ``(net_number, net_name)`` to assign to a new footprint's pads.
+def _resolve_board_net(name: str | None) -> str | None:
+    """Return the normalized pad net name, or ``None`` when unconnected.
 
-    With a *name*: the number of the matching ``(net N "name")`` node, or the
-    name is auto-added with number max+1 (1 when the board has no nets).
-    With ``None``: ``(0, "")`` — KiCad net 0, unconnected — appending a
-    ``(net 0 "")`` node when the board does not have one.
-
-    Name-match comes first — boards written by KiCad 10 may hold numberless
-    ``(net "GND")`` nodes (id elided) and ``int()`` on such a node raises
-    ValueError, so the id is parsed leniently.  An existing net whose *name*
-    matches is returned (never duplicated), with ``net_number=None`` for a
-    numberless match — the caller then writes a pad reference in the same
-    numberless form the board already uses.  A fresh name always appends its
-    own numbered declaration.
-
-    The id is only ever the numeric first element of a KiCad 8
-    ``(net <id> "<name>")`` node.  A digital-string FIRST element in a
-    two-element numberless node is the *name*, not an id: ``(net "3")``
-    declares a net *named* ``"3"`` on KiCad 10, so treating it as id 3 would
-    make the pad reference write ``(net 3 "3")`` — numbered form — against a
-    declaration that carries no id, a dangling reference KiCad cannot
-    resolve.
+    KiCad 10 stores the net name directly on each pad; nothing on the board
+    is consulted or modified.
     """
-    nets: list[tuple[int | None, str]] = []
-    for item in data:
-        if not (isinstance(item, list) and len(item) >= 2):
-            continue
-        if not (isinstance(item[0], sexpdata.Symbol) and _sym(item[0]) == "net"):
-            continue
-        net_name: str | None = None
-        for v in item[1:]:
-            if isinstance(v, str):
-                net_name = v
-        if net_name is None:
-            continue
-        raw_id = item[1]
-        net_no: int | None = None
-        if isinstance(raw_id, int):
-            net_no = raw_id
-        nets.append((net_no, net_name))
-
-    if name is None:
-        if not any(no == 0 for no, _ in nets):
-            data.append([sexpdata.Symbol("net"), 0, ""])
-        return 0, ""
-    for net_no, net_name in nets:
-        if net_name == name:
-            return net_no, name
-    next_no = max((net_no for net_no, _ in nets if net_no is not None), default=0) + 1
-    data.append([sexpdata.Symbol("net"), next_no, name])
-    return next_no, name
+    return name or None
 
 
 def _apply_nets_to_pads(
     fp_node: list[Any],
-    pad_nets: dict[str, tuple[int | None, str]],
-    default_net: tuple[int | None, str],
+    pad_nets: dict[str, str],
+    default_net: str,
 ) -> tuple[int, list[dict[str, str]]]:
-    """Assign per-pad ``(net ...)`` nodes to *fp_node* in place.
+    """Assign per-pad ``(net "<name>")`` nodes to *fp_node* in place.
 
-    Pads whose number is a key of *pad_nets* get that pad's
-    ``(net_no, net_name)``; every other pad gets *default_net* — the
-    per-pad fallback of the ``add_footprints_to_pcb`` netting.  Replaces
-    pre-existing net sub-nodes.  A ``net_no`` of ``None`` writes the
-    numberless KiCad 10 form ``(net "GND")`` (the board's own net
-    declaration carries no id, so the pad reference mirrors it).
+    Pads whose number is a key of *pad_nets* get that pad's net name; every
+    other pad gets *default_net* — the per-pad fallback of the
+    ``add_footprints_to_pcb`` netting.  Replaces pre-existing net sub-nodes.
+    The KiCad 10 name-only form is always written, including ``(net "")``
+    for unconnected pads.
 
     Returns ``(pad_count, pad_net_list)`` where *pad_net_list* maps each
     pad number (in pad order) to its assigned net name (``""`` for net 0).
@@ -1966,11 +1918,8 @@ def _apply_nets_to_pads(
         if not (isinstance(child[0], sexpdata.Symbol) and _sym(child[0]) == "pad"):
             continue
         pad_no = _sym(child[1]) if len(child) > 1 else ""
-        net_no, net_name = pad_nets.get(pad_no, default_net)
-        if net_no is None:
-            net_node = [sexpdata.Symbol("net"), net_name]
-        else:
-            net_node = [sexpdata.Symbol("net"), net_no, net_name]
+        net_name = pad_nets.get(pad_no, default_net)
+        net_node = [sexpdata.Symbol("net"), net_name]
         for i, sub in enumerate(child):
             if isinstance(sub, list) and len(sub) >= 1 and _sym(sub[0]) == "net":
                 child[i] = net_node

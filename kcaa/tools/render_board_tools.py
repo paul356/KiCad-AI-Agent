@@ -556,12 +556,10 @@ def _oval_points(w: float, h: float, n: int = 12) -> list[tuple[float, float]]:
 
 
 def _pad_net(pad: list) -> str | None:
-    """Net name of a pad (KiCad 10 name-only; KiCad 8 ``(net N "X")``)."""
+    """Net name of a pad, read from its KiCad 10 ``(net "<name>")`` node."""
     for sub in pad:
         if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net":
-            if len(sub) >= 3 and isinstance(sub[1], int):
-                return str(sub[2])
-            return str(sub[1])
+            return str(sub[1]) if isinstance(sub[1], str) else None
     return None
 
 
@@ -594,7 +592,7 @@ def _pad_drill(pad: list) -> float | None:
 def _parse_text(
     node: list, fp: tuple[float, float, float], ref: str = "", value: str = ""
 ) -> dict | None:
-    """Parse a silk text from an ``fp_text`` or ``property`` node.
+    """Parse a silk text from a ``property`` or ``fp_text user`` node.
 
     The returned ``rot`` is the drawing angle in degrees, folded into
     ``(-90, 90]`` — see the normalization note at the end of this function.
@@ -612,10 +610,9 @@ def _parse_text(
             if isinstance(sub, list) and _sym(sub[0]) == "hide":
                 return None
     else:  # fp_text
-        kind = _sym(node[1])
-        if kind not in ("reference", "value", "user"):
+        if _sym(node[1]) != "user":
             return None
-        text_kind = kind
+        text_kind = "user"
         label = str(node[2]) if len(node) > 2 else ""
         if label == "${REFERENCE}":
             label = ref

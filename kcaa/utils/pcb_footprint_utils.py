@@ -31,12 +31,12 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 LAYER_FLIP_MAP: dict[str, str] = {
-    # KiCad 6 dot-separated names
+    # Dot-separated layer names
     "F.Cu": "B.Cu",
     "B.Cu": "F.Cu",
     "F.Adhes": "B.Adhes",
     "B.Adhes": "F.Adhes",
-    # KiCad 8+ writes the layer id as "F.Adhes" and the long spelling as the
+    # KiCad writes the layer id as "F.Adhes" and the long spelling as the
     # entry's user name ("F.Adhesive"); accept the long form too in case a
     # file uses it as the id.
     "F.Adhesive": "B.Adhesive",
@@ -51,11 +51,11 @@ LAYER_FLIP_MAP: dict[str, str] = {
     "B.Fab": "F.Fab",
     "F.Courtyard": "B.Courtyard",
     "B.Courtyard": "F.Courtyard",
-    # KiCad 6+ canonical courtyard name (the "F.Courtyard" aliases above are
+    # Canonical courtyard name (the "F.Courtyard" aliases above are
     # user names KiCad writes as secondary strings, not the layer id)
     "F.CrtYd": "B.CrtYd",
     "B.CrtYd": "F.CrtYd",
-    # KiCad 7+ underscore names
+    # Underscore aliases
     "F_Cu": "B_Cu",
     "B_Cu": "F_Cu",
     "F_Fab": "B_Fab",
@@ -95,22 +95,13 @@ def find_footprint(data: list[Any], reference: str) -> list[Any]:
 def get_fp_reference(fp_node: list[Any]) -> str | None:
     """Extract the Reference value from a footprint node.
 
-    Current boards store it as a ``property`` node; boards written by older
-    KiCad versions use ``(fp_text reference "R1" ...)``.
+    Reads the ``(property "Reference" ...)`` node KiCad 10 writes.
     """
     for sub in fp_node:
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "property":
             name = _sym(sub[1])
             if name == "Reference":
                 return _sym(sub[2])
-    for sub in fp_node:
-        if (
-            isinstance(sub, list)
-            and len(sub) >= 3
-            and _sym(sub[0]) == "fp_text"
-            and _sym(sub[1]) == "reference"
-        ):
-            return _sym(sub[2])
     return None
 
 
@@ -332,7 +323,7 @@ def upsert_fp_property(fp_node: list[Any], name: str, value: str, *, hidden: boo
     exist it is appended as a minimal ``(property name value)`` node.
 
     When *hidden* is true the node is marked invisible on the PCB canvas
-    with a node-level ``(hide yes)`` marker — the form KiCad 8/9/10 write
+    with a node-level ``(hide yes)`` marker — the form KiCad 10 writes
     for hidden properties.  A pre-existing node that is still visible gets
     the marker added as well, so markers written by older servers are
     healed on the next update.  Hidden is a presentation flag for
@@ -407,7 +398,7 @@ def _propagate_rotation_delta(fp_node: list[Any], delta: float) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Text field geometry — board properties and legacy fp_text nodes
+# Text field geometry — board properties and fp_text user nodes
 # ---------------------------------------------------------------------------
 
 _DEFAULT_TEXT_SIZE_MM = 1.27
@@ -424,23 +415,19 @@ def _child(node: Any, key: str) -> list[Any] | None:
 
 
 def _fp_text_field_name(node: list[Any]) -> str:
-    """Return the user-facing field name for a ``property``/``fp_text`` node."""
+    """Return the user-facing field name for a ``property``/``fp_text user`` node."""
     if _sym(node[0]) == "property":
         return _sym(node[1])
-    kind = _sym(node[1]) if len(node) > 1 else ""
-    if kind == "reference":
-        return "Reference"
-    if kind == "value":
-        return "Value"
     # ``fp_text user "NAME"`` carries the field name as its text value.
-    return _sym(node[2]) if len(node) > 2 else kind
+    return _sym(node[2]) if len(node) > 2 else ""
 
 
 def iter_fp_text_fields(fp_node: list[Any]) -> Iterator[tuple[str, list[Any]]]:
     """Yield ``(field_name, node)`` for every text field of a footprint.
 
-    Supports current ``property`` nodes and legacy ``fp_text`` nodes
-    (``reference`` / ``value`` / ``user``).  ``fp_text_box`` is intentionally
+    Supports KiCad 10 ``property`` nodes and ``fp_text user`` nodes. Board-side
+    ``fp_text reference``/``fp_text value`` are the pre-KiCad-10 dialect and are
+    ignored. ``fp_text_box`` is intentionally
     excluded: it has no ``(at ...)`` node and is handled by the flip path;
     text boxes are out of scope for this change.
     """
@@ -450,7 +437,7 @@ def iter_fp_text_fields(fp_node: list[Any]) -> Iterator[tuple[str, list[Any]]]:
         key = _sym(sub[0])
         if key == "property":
             yield _sym(sub[1]), sub
-        elif key == "fp_text":
+        elif key == "fp_text" and _sym(sub[1]) == "user":
             yield _fp_text_field_name(sub), sub
 
 
@@ -1235,8 +1222,8 @@ def normalize_footprint_for_library(
             if prop_name in _INSTANCE_PROPERTIES:
                 text_type = "reference" if prop_name == "Reference" else "value"
                 if _has_fp_text_of_type(node, text_type):
-                    # The board already carries the text as fp_text (older
-                    # format); drop the duplicate property copy.
+                    # The board already carries the text as fp_text; drop the
+                    # duplicate property copy.
                     del node[i]
                 else:
                     # Convert to the library's fp_text form, keeping the board

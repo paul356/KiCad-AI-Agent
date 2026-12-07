@@ -211,19 +211,6 @@ class TestTrackObstacle:
         minx, miny, maxx, maxy = o.shape.bounds
         assert (maxx - minx) == pytest.approx(10.707, abs=1e-2)
 
-    def test_track_with_kicad9_net_format(self, tmp_path):
-        seg = [
-            _sym("segment"),
-            [_sym("start"), 10.0, 20.0],
-            [_sym("end"), 20.0, 20.0],
-            [_sym("width"), 0.25],
-            [_sym("layer"), "F.Cu"],
-            [_sym("net"), 1, "VCC"],
-        ]
-        path = _write_pcb(tmp_path, _make_pcb(segments=[seg]))
-        m = build_world_model(path)
-        assert m.obstacles[0].net == "VCC"
-
     def test_net_filter_excludes_same_net_tracks(self, tmp_path):
         seg = [
             _sym("segment"),
@@ -549,13 +536,13 @@ def test_pad_identity_name_matches_router_for_missing_and_present_numbers() -> N
     (at 0 0)
     (size 0.5 0.5)
     (layers "F.Cu")
-    (net 1 "N")
+    (net "N")
   )
   (pad "" smd rect
     (at 1 0)
     (size 0.5 0.5)
     (layers "F.Cu")
-    (net 2 "M")
+    (net "M")
   )
 )
 """

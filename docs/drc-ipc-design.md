@@ -90,7 +90,7 @@ wrappers that don't fully exist yet.
 
 ---
 
-## kipy IPC Capabilities (KiCad 9+)
+## kipy IPC Capabilities (KiCad 10+)
 
 ### Available via `kipy.board_rules` (kipy v9.1.0)
 

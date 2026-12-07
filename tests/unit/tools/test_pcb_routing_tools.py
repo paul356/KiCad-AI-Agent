@@ -103,17 +103,13 @@ class TestSegmentFields:
             [sexpdata.Symbol("layer"), layer],
         ]
         if net is not None:
-            parts.append(
-                [sexpdata.Symbol("net"), net[0], net[1]]
-                if len(net) == 2
-                else [sexpdata.Symbol("net"), net[0]]
-            )
+            parts.append([sexpdata.Symbol("net"), net[0]])
         return self._node(*parts)
 
     def test_well_formed(self):
         from kcaa.tools.pcb_routing_tools import _segment_fields
 
-        fields = _segment_fields(self._seg(net=(2, "GND")))
+        fields = _segment_fields(self._seg(net=("GND",)))
         assert fields == {
             "start": (0.0, 0.0),
             "end": (1.0, 1.0),
@@ -169,7 +165,7 @@ class TestSegmentFields:
 
         node = [
             sexpdata.Symbol("segment"),
-            [sexpdata.Symbol("net"), 2, "GND"],
+            [sexpdata.Symbol("net"), "GND"],
             [sexpdata.Symbol("layer"), "F.Cu"],
             [sexpdata.Symbol("width"), 0.5],
             [sexpdata.Symbol("end"), 3.0, 4.0],
@@ -229,8 +225,7 @@ _CLEAR_BOARD = """(kicad_pcb
 \t\t(31 "B.Cu" signal)
 \t\t(44 "Edge.Cuts" user)
 \t)
-\t(net 0 "")
-\t(net 1 "VCC")
+\t(net "VCC")
 \t(footprint "R"
 \t\t(layer "F.Cu")
 \t\t(at 30.0 30.0 0.0)
@@ -239,7 +234,7 @@ _CLEAR_BOARD = """(kicad_pcb
 \t\t\t(at -0.5 0.0)
 \t\t\t(size 0.5 0.5)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 1 "VCC")
+\t\t\t(net "VCC")
 \t\t)
 \t)
 \t(footprint "C"
@@ -250,7 +245,7 @@ _CLEAR_BOARD = """(kicad_pcb
 \t\t\t(at 0.0 -0.5)
 \t\t\t(size 0.5 0.5)
 \t\t\t(layers "F.Cu" "F.Mask")
-\t\t\t(net 1 "VCC")
+\t\t\t(net "VCC")
 \t\t)
 \t)
 \t(gr_rect
@@ -311,10 +306,8 @@ def crossing_board(tmp_path):
     shoved.  A family-angle track is the fixture that actually exercises
     the shove write path."""
     dest = tmp_path / "crossing.kicad_pcb"
-    text = _CLEAR_BOARD.replace('\t(net 1 "VCC")\n', '\t(net 1 "VCC")\n\t(net 2 "GND")\n')
-    seg = (
-        '\t(segment (start 40.0 25.0) (end 55.0 40.0) (width 0.25) (layer "F.Cu") (net 2 "GND"))\n'
-    )
+    text = _CLEAR_BOARD.replace('\t(net "VCC")\n', '\t(net "VCC")\n\t(net "GND")\n')
+    seg = '\t(segment (start 40.0 25.0) (end 55.0 40.0) (width 0.25) (layer "F.Cu") (net "GND"))\n'
     text = text.rstrip()[:-1] + seg + ")"
     dest.write_text(text, encoding="utf-8")
     pro = tmp_path / "crossing.kicad_pro"
@@ -335,10 +328,8 @@ def parallel_board(tmp_path):
     """
     dest = tmp_path / "parallel.kicad_pcb"
     text = _CLEAR_BOARD.replace("(at 60.0 40.0 0.0)", "(at 60.0 30.5 0.0)")
-    text = text.replace('\t(net 1 "VCC")\n', '\t(net 1 "VCC")\n\t(net 2 "GND")\n')
-    seg = (
-        '\t(segment (start 35.0 30.2) (end 55.0 30.2) (width 0.25) (layer "F.Cu") (net 2 "GND"))\n'
-    )
+    text = text.replace('\t(net "VCC")\n', '\t(net "VCC")\n\t(net "GND")\n')
+    seg = '\t(segment (start 35.0 30.2) (end 55.0 30.2) (width 0.25) (layer "F.Cu") (net "GND"))\n'
     text = text.rstrip()[:-1] + seg + ")"
     dest.write_text(text, encoding="utf-8")
     pro = tmp_path / "parallel.kicad_pro"
@@ -367,9 +358,8 @@ def two_layer_same_net_board(tmp_path):
 		(31 "B.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
-	(net 0 "")
-	(net 1 "VCC")
-	(net 2 "GND")
+	(net "VCC")
+	(net "GND")
 	(footprint "R"
 		(layer "F.Cu")
 		(at 30.0 30.0 0.0)
@@ -378,7 +368,7 @@ def two_layer_same_net_board(tmp_path):
 			(at 0.0 0.0)
 			(size 0.5 0.5)
 			(layers "F.Cu" "F.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
 	(footprint "C"
@@ -389,11 +379,11 @@ def two_layer_same_net_board(tmp_path):
 			(at 0.0 -0.5)
 			(size 0.5 0.5)
 			(layers "B.Cu" "B.Mask")
-			(net 1 "VCC")
+			(net "VCC")
 		)
 	)
-	(segment (start 45.0 30.7) (end 55.0 30.7) (width 0.2) (layer "B.Cu") (net 1 "VCC"))
-	(segment (start 45.0 30.2) (end 55.0 30.2) (width 0.2) (layer "B.Cu") (net 2 "GND"))
+	(segment (start 45.0 30.7) (end 55.0 30.7) (width 0.2) (layer "B.Cu") (net "VCC"))
+	(segment (start 45.0 30.2) (end 55.0 30.2) (width 0.2) (layer "B.Cu") (net "GND"))
 	(gr_rect
 		(start 20.0 20.0)
 		(end 70.0 60.0)
