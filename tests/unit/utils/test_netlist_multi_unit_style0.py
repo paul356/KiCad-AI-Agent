@@ -48,7 +48,8 @@ import pytest
 import sexpdata
 from sexpdata import Symbol
 
-from kcaa.utils.netlist_parser import SchematicParser
+from kcaa.utils.kicad_cli import find_kicad_cli
+from kcaa.utils.netlist_parser import SchematicParser, extract_netlist, net_name_leaf
 from kcaa.utils.skip_helpers import _lib_declares_demorgan, _lib_unit_pins
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
@@ -92,7 +93,7 @@ def _golden_ref_pins(nets: dict[str, set[tuple[str, str]]]) -> dict[str, set[str
 
 @pytest.fixture(scope="module")
 def parsed() -> dict:
-    return SchematicParser(str(FIXTURE)).parse()
+    return SchematicParser(str(FIXTURE)).parse_geometry()
 
 
 @pytest.fixture(scope="module")
@@ -272,6 +273,7 @@ class TestUnrecognisedDemorganFixture:
         ["", "\t\t\t(body_styles DEMORGAN)\n"],
         ids=["removed", "uppercase-token"],
     )
+    @pytest.mark.requires_kicad
     def test_parser_matches_kicad_cli_when_declaration_not_recognised(self, tmp_path, replacement):
         """Removed or uppercase tokens must match kicad-cli 10.0.6.
 
@@ -287,15 +289,22 @@ class TestUnrecognisedDemorganFixture:
         stripped.write_text(text.replace(declaration, replacement), encoding="utf-8")
 
         with contextlib.redirect_stdout(io.StringIO()):
-            parsed = SchematicParser(str(stripped)).parse()
+            parsed = SchematicParser(str(stripped)).parse_geometry()
 
         assert set(_pins(parsed, "U1", "1")) == {"1", "2", "3", "8"}
         assert set(_pins(parsed, "U1", "2")) == {"1", "4", "5"}
         assert set(_pins(parsed, "U2", "1")) == {"1", "8"}
-        assert parsed["net_count"] == 9
+
+        if find_kicad_cli() is None:
+            pytest.skip("kicad-cli not installed")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            netlist = extract_netlist(str(stripped))
+
+        assert netlist["net_count"] == 9
         nets = {
-            name: {(pin["component"], pin["pin"]) for pin in pins}
-            for name, pins in parsed["nets"].items()
+            net_name_leaf(name): {(pin["component"], pin["pin"]) for pin in pins}
+            for name, pins in netlist["nets"].items()
         }
         assert nets["COM_C"] == {("U2", "1")}
         assert nets["VCC_B"] == {("U2", "8")}

@@ -1011,7 +1011,7 @@ class SchematicParser:
         One entry per power-symbol pin, coincident duplicates preserved:
         two power symbols stacked on the same coordinate are two connection
         points.  Populated by ``_extract_components``; empty before
-        ``parse()`` runs.  Distinct from :attr:`power_symbols`, which merges
+        ``parse_geometry()`` runs.  Distinct from :attr:`power_symbols`, which merges
         identical ``(net, x, y)`` entries for reporting.
         """
         return [(float(c["x"]), float(c["y"])) for c in self._power_connections]

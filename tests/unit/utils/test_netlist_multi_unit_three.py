@@ -34,7 +34,8 @@ import pytest
 import sexpdata
 from sexpdata import Symbol
 
-from kcaa.utils.netlist_parser import SchematicParser
+from kcaa.utils.kicad_cli import find_kicad_cli
+from kcaa.utils.netlist_parser import SchematicParser, extract_netlist, net_name_leaf
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
 FIXTURE = FIXTURE_DIR / "multi_unit_three.kicad_sch"
@@ -69,7 +70,15 @@ def _golden_nets(path: Path) -> dict[str, set[tuple[str, str]]]:
 
 @pytest.fixture(scope="module")
 def parsed() -> dict:
-    return SchematicParser(str(FIXTURE)).parse()
+    return SchematicParser(str(FIXTURE)).parse_geometry()
+
+
+@pytest.fixture(scope="module")
+def netlist() -> dict:
+    """Nets now come from ``kicad-cli``; absent, only membership tests skip."""
+    if find_kicad_cli() is None:
+        pytest.skip("kicad-cli not installed")
+    return extract_netlist(str(FIXTURE))
 
 
 @pytest.fixture(scope="module")
@@ -171,25 +180,25 @@ class TestThreeUnitPins:
         assert float(pin["x"]) == pytest.approx(x, abs=1e-6)
         assert float(pin["y"]) == pytest.approx(y, abs=1e-6)
 
-    def test_net_count_matches_kicad_cli(self, parsed, golden):
+    @pytest.mark.requires_kicad
+    def test_net_count_matches_kicad_cli(self, netlist, golden):
         assert len(golden) == 3, "golden fixture should contain three nets"
-        assert parsed["net_count"] == len(golden)
-        # Correct per-unit coordinates produce one net per unit.  Ghost pins
-        # (all nine pin numbers placed at every anchor) leave the wires
-        # flapping and produce many more nets — the regression is visible.
-        assert parsed["net_count"] == 3
+        assert netlist["net_count"] == len(golden)
+        assert netlist["net_count"] == 3
 
-    def test_nets_match_kicad_cli(self, parsed, golden):
+    @pytest.mark.requires_kicad
+    def test_nets_match_kicad_cli(self, netlist, golden):
         got = {
-            name: {(pin["component"], pin["pin"]) for pin in pins}
-            for name, pins in parsed["nets"].items()
+            net_name_leaf(name): {(pin["component"], pin["pin"]) for pin in pins}
+            for name, pins in netlist["nets"].items()
         }
         assert got == golden
 
-    def test_key_net_members(self, parsed):
+    @pytest.mark.requires_kicad
+    def test_key_net_members(self, netlist):
         nets = {
-            name: {(pin["component"], pin["pin"]) for pin in pins}
-            for name, pins in parsed["nets"].items()
+            net_name_leaf(name): {(pin["component"], pin["pin"]) for pin in pins}
+            for name, pins in netlist["nets"].items()
         }
         assert nets["UA"] == {("U1", "1"), ("U1", "2"), ("U1", "3")}
         assert nets["UB"] == {("U1", "4"), ("U1", "5"), ("U1", "6")}
@@ -223,7 +232,7 @@ class TestEcc83DemoMultiUnit:
         workdir = tmp_path_factory.mktemp("ecc83-demo")
         copied = workdir / Path(ECC83_DEMO).name
         shutil.copyfile(ECC83_DEMO, copied)
-        return SchematicParser(str(copied)).parse()
+        return SchematicParser(str(copied)).parse_geometry()
 
     def test_unit_pin_sets(self, demo):
         units = demo["components"]["U1"]["units"]
