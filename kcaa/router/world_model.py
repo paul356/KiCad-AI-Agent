@@ -28,6 +28,7 @@ from typing import Any, Literal
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import polygonize, unary_union
 
+from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -62,9 +63,16 @@ class Obstacle:
     layers: frozenset[str]
     net: str | None
     kind: ObstacleKind
-    ref: str | None = None  # footprint reference for diagnostics
+    ref: str | None = None  # footprint reference; with ``name`` it forms the audit identity
     track_centerline: tuple[tuple[float, float], tuple[float, float]] | None = None
     track_width: float | None = None
+    # Pad number.  This is part of the audit identity, not just a
+    # diagnostic: ``_is_terminal_pad`` compares ``(ref, name)`` to decide
+    # whether a pad may be exempted as the route's own terminal pad.
+    # Contract: pad obstacles carry the pad number, or ``""`` when the
+    # pad declares none (matching ``router._get_pad_name`` — never
+    # ``None``); non-pad obstacles keep ``None``.
+    name: str | None = None
 
 
 @dataclass
@@ -93,6 +101,7 @@ def build_world_model(
     net_filter: str | None = None,
     *,
     data: list | None = None,
+    cancel: CancelToken | None = None,
 ) -> WorldModel:
     """Build a world model from a .kicad_pcb file.
 
@@ -120,8 +129,16 @@ def build_world_model(
     model = WorldModel()
     model.board_bbox = _board_bbox(data)
     model.board_outline = _board_outline(data)
+    items = 0
 
     for item in data:
+        # Check every 64 processed items (top-level nodes plus pads):
+        # polygon clipping per pad is the expensive part, so a large
+        # footprint must not hide a whole route's cancellation window.
+        items += 1
+        if items >= 64:
+            items = 0
+            check_cancel(cancel, "world-model")
         if not _is_list(item):
             continue
         tag = _sym(item[0])
@@ -129,13 +146,26 @@ def build_world_model(
             # NPTH drill holes are real copper-free regions on every
             # layer and block routing on all layers.
             fp_x, fp_y, fp_rot = _node_at3(item)
+            fp_ref = _footprint_ref(item)
             for sub in item:
                 if not _is_list(sub) or str(sub[0]) != "pad":
                     continue
+                items += 1
+                if items >= 64:
+                    items = 0
+                    check_cancel(cancel, "world-model")
                 obs = _npth_obstacle(sub, fp_x, fp_y, fp_rot)
                 if obs is not None:
                     model.obstacles.append(obs)
-                obs = _pad_obstacle(sub, fp_x, fp_y, fp_rot, net_filter)
+                obs = _pad_obstacle(
+                    sub,
+                    fp_x,
+                    fp_y,
+                    fp_rot,
+                    net_filter,
+                    ref=fp_ref,
+                    name=_pad_name(sub),
+                )
                 if obs is not None:
                     model.obstacles.append(obs)
         elif tag == "segment":
@@ -157,7 +187,9 @@ def build_world_model(
 
     # Edge.Cuts internal openings (cutouts / routing slots) are physical
     # voids through the whole stack: block them on every copper layer.
-    for opening in _edge_cuts_openings(data):
+    for i, opening in enumerate(_edge_cuts_openings(data)):
+        if i % 64 == 0:
+            check_cancel(cancel, "world-model")
         model.obstacles.append(
             Obstacle(
                 shape=opening,
@@ -195,23 +227,32 @@ def _get_layer_str(node: list[Any]) -> str | None:
     return None
 
 
-def _get_net(node: list[Any]) -> str | None:
-    """Return the net name from a ``(net ...)`` subnode.
+def _footprint_ref(node: list[Any]) -> str | None:
+    """Return a footprint's reference designator, or ``None``.
 
-    Supports both legacy ``(net "VCC")`` and KiCad 9+ ``(net 1 "VCC")``
-    (id + name) formats.
+    Reads the ``(property "Reference" "R5" ...)`` node KiCad 10 writes.
+    """
+    for sub in node:
+        if (
+            _is_list(sub)
+            and _sym(sub[0]) == "property"
+            and len(sub) >= 3
+            and _sym(sub[1]) == "Reference"
+        ):
+            return _sym(sub[2])
+    return None
+
+
+def _get_net(node: list[Any]) -> str | None:
+    """Return the net name from a ``(net "<name>")`` subnode.
+
+    KiCad 10 writes only the net name; the numeric form
+    ``(net <id> "<name>")`` is the KiCad ≤9 dialect and is not supported.
     """
     sub = _get_sub(node, "net")
-    if sub is None or len(sub) < 2:
+    if sub is None or len(sub) < 2 or not isinstance(sub[1], str):
         return None
-    # KiCad 9+: (net <id> "<name>") — name is the last string.
-    for v in reversed(sub[1:]):
-        if isinstance(v, str):
-            return _sym(v)
-        s = _sym(v)
-        if s and not s.lstrip("-").isdigit():
-            return s
-    return None
+    return _sym(sub[1])
 
 
 def _node_xy(node: list[Any], tag: str) -> tuple[float, float] | None:
@@ -235,6 +276,17 @@ def _node_at3(node: list[Any]) -> tuple[float, float, float]:
     except (TypeError, ValueError):
         return 0.0, 0.0, 0.0
     return x, y, rot
+
+
+def _pad_name(pad_node: list[Any]) -> str:
+    """Return a pad's number/name (``"20"``), or ``""`` when absent.
+
+    The empty string is deliberate: ``router._get_pad_name`` already uses
+    ``""`` for a nameless pad, and the audit compares terminal identities
+    as ``(ref, name)`` tuples, so the two extraction paths must agree.
+    (``None`` stays reserved for non-pad obstacles in ``Obstacle.name``.)
+    """
+    return _sym(pad_node[1]) if len(pad_node) >= 2 else ""
 
 
 def _segment_obstacle(seg_node: list[Any], net_filter: str | None) -> Obstacle | None:
@@ -307,7 +359,7 @@ def _oriented_rect(x1: float, y1: float, x2: float, y2: float, width: float) -> 
 def _arc_obstacle(arc_node: list[Any], net_filter: str | None) -> Obstacle | None:
     """Build a track obstacle from an ``arc`` node (3-point form).
 
-    KiCad 9+ ``(arc (start X Y) (mid X Y) (end X Y) (width W) (layer L)
+    KiCad 10 ``(arc (start X Y) (mid X Y) (end X Y) (width W) (layer L)
     (net N))`` — the arc is sampled to a polyline (via the PNS ArcSeg
     3-point reconstruction) and buffered by half the width, mirroring
     ``_segment_obstacle`` semantics.
@@ -423,6 +475,9 @@ def _pad_obstacle(
     fp_y: float,
     fp_rot: float,
     net_filter: str | None,
+    *,
+    ref: str | None = None,
+    name: str | None = None,
 ) -> Obstacle | None:
     """Build a pad obstacle for SMD / THT pads (not NPTH).
 
@@ -497,7 +552,8 @@ def _pad_obstacle(
         layers=copper_layers,
         net=pad_net,
         kind="pad",
-        ref=None,
+        ref=ref,
+        name=name,
     )
 
 

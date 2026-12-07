@@ -24,6 +24,8 @@ FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_board.kicad_pcb")
 SIDES_FIXTURE = os.path.join(FIXTURE_DIR, "test_board_sides.kicad_pcb")
 
+from kcaa.tools import pcb_query_tools as _pcb_query_module  # noqa: E402
+from kcaa.tools import render_board_tools as _render_module  # noqa: E402
 from kcaa.tools.render_board_tools import (  # noqa: E402
     _BG_COLOR,
     _MAX_RENDER_WIDTH_PX,
@@ -32,6 +34,7 @@ from kcaa.tools.render_board_tools import (  # noqa: E402
     _bounds,
     _draw_board_layers,
     _draw_shape,
+    _new_board_figure,
     _parse_shape,
     estimate_image_token_cost,
     parse_board,
@@ -69,6 +72,16 @@ def _png_size(data: bytes) -> tuple[int, int]:
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "expected a PNG payload"
     width, height = struct.unpack(">II", data[16:24])
     return width, height
+
+
+def _signed_deg(deg: float) -> float:
+    """Map matplotlib's [0, 360) artist rotation back to (-180, 180].
+
+    matplotlib stores ``ax.text(rotation=-45)`` as 315; the render code
+    speaks in signed degrees, so compare in that domain.
+    """
+    deg %= 360.0
+    return deg - 360.0 if deg > 180.0 else deg
 
 
 def _write_synthetic_board(path: str, pad_specs: list[tuple[str, float, float]]) -> str:
@@ -303,11 +316,10 @@ def _silk_ref_board_path(tmp_path) -> str:
         '\t\t(layer "F.Cu")',
         '\t\t(uuid "00000000-0000-0000-0000-0000000000f0")',
         "\t\t(at 0 0 0)",
-        '\t\t(property "Reference" "U7")',
-        '\t\t(property "Value" "R")',
-        '\t\t(fp_text reference "U7" (at 0 0) (layer "F.SilkS")',
+        '\t\t(property "Reference" "U7" (at 0 0) (layer "F.SilkS")',
         "\t\t\t(effects (font (size 1 1) (thickness 0.15)))",
         "\t\t)",
+        '\t\t(property "Value" "R")',
         '\t\t(pad "1" smd rect',
         "\t\t\t(at 10 0)",
         "\t\t\t(size 0.5 0.5)",
@@ -471,6 +483,88 @@ class TestRenderBoardBaseline:
     def test_label_scale_accepted(self):
         _, _, report = render_board(BOARD_FIXTURE, label_scale=0.5)
         assert report["pad_labels"] > 0
+
+
+class TestExcludeNets:
+    """#392: selected nets are dropped from the ratsnest, pads stay drawn.
+
+    Fixture nets: GND (R1.2, J1.1 — already routed by the fixture track),
+    VCC (R1.1, C1.1 — unrouted) and NET_A (C1.2, J1.2 — unrouted).
+    """
+
+    GND_PADS = ["R1.2", "J1.1"]
+    VCC_PADS = ["R1.1", "C1.1"]
+
+    def _render(self, exclude_nets, **kwargs):
+        kwargs.setdefault("connect_pads", [*self.GND_PADS, *self.VCC_PADS])
+        return render_board(BOARD_FIXTURE, exclude_nets=exclude_nets, **kwargs)
+
+    def test_exact_name_drops_net(self):
+        lines, _, report = self._render(["GND"])
+        assert report["excluded_nets"] == ["GND"]
+        assert report["exclude_nets_unmatched"] == []
+        # GND would otherwise be reported as routed; it is dropped whole.
+        assert report["routed_nets"] == []
+        assert report["pending_nets"] == ["VCC"]
+        assert "excluded 1 net(s) (GND)" in "\n".join(lines)
+
+    @pytest.mark.parametrize(
+        ("pattern", "hit"),
+        [("G*", "GND"), ("G?D", "GND"), ("*CC", "VCC"), ("*C?", "VCC")],
+    )
+    def test_glob_patterns_drop_net(self, pattern, hit):
+        _, _, report = self._render([pattern])
+        assert report["excluded_nets"] == [hit]
+        assert report["exclude_nets_unmatched"] == []
+        assert hit not in report["pending_nets"]
+        assert hit not in report["routed_nets"]
+
+    def test_matching_is_case_sensitive(self):
+        _, _, report = self._render(["gnd"])
+        assert report["excluded_nets"] == []
+        assert report["exclude_nets_unmatched"] == ["gnd"]
+        assert report["routed_nets"] == ["GND"]  # GND untouched
+
+    def test_unmatched_patterns_keep_input_order(self):
+        _, _, report = self._render(["/NOPE", "GND", "/NOPE"])
+        assert report["exclude_nets_unmatched"] == ["/NOPE"]
+        assert report["excluded_nets"] == ["GND"]
+
+    def test_none_leaves_report_and_lines_unchanged(self):
+        kwargs = {"connect_pads": [*self.GND_PADS, *self.VCC_PADS], "include_pad_coords": True}
+        baseline_lines, _, baseline = render_board(BOARD_FIXTURE, **kwargs)
+        lines, _, explicit = render_board(BOARD_FIXTURE, exclude_nets=None, **kwargs)
+        assert explicit == baseline
+        assert lines == baseline_lines
+        assert "excluded_nets" not in explicit
+        assert "exclude_nets_unmatched" not in explicit
+        assert not any(line.startswith("exclude_nets:") for line in lines)
+
+    def test_excluded_net_pads_stay_visible(self):
+        baseline = self._render(None, include_pad_coords=True)[2]
+        filtered = self._render(["GND"], include_pad_coords=True)[2]
+        gnd_pads = [p for p in filtered["pads_coords"] if p["net"] == "GND"]
+        assert len(gnd_pads) == 2
+        assert gnd_pads == [p for p in baseline["pads_coords"] if p["net"] == "GND"]
+        assert filtered["pads_coords"] == baseline["pads_coords"]
+        assert filtered["pad_labels"] == baseline["pad_labels"]
+        assert filtered["pads"] == baseline["pads"]
+
+    def test_reports_all_matched_board_nets(self):
+        # `excluded_nets` is board-scoped, like get_ratsnest: patterns are
+        # reported even when connect_pads requested no pad of that net.
+        _, _, report = render_board(BOARD_FIXTURE, exclude_nets=["GND", "/NOPE"])
+        assert report["excluded_nets"] == ["GND"]
+        assert report["exclude_nets_unmatched"] == ["/NOPE"]
+        assert report["pending_nets"] == []
+        assert report["routed_nets"] == []
+
+    def test_partial_connect_pads_still_reports_every_excluded_net(self):
+        # connect_pads covers VCC only; GND is still reported as excluded.
+        _, _, report = self._render(["GND"], connect_pads=self.VCC_PADS)
+        assert report["excluded_nets"] == ["GND"]
+        assert report["exclude_nets_unmatched"] == []
+        assert report["pending_nets"] == ["VCC"]
 
 
 class TestPadLabelCollision:
@@ -835,6 +929,122 @@ class TestFootprintRefs:
         assert report["footprint_refs"] == 1
 
 
+class TestSilkTextRotation:
+    """Silk text is drawn at its stored angle folded into (-90, 90] (#385).
+
+    KiCad draws ``(at x y a)`` footprint text at the upright representative
+    of ``a``: 180 reads like 0, 270 is vertical like 90, 135 like -45 and
+    100 like -80.  ``silk_text_angles.kicad_pcb`` was saved by KiCad 10.0.6
+    pcbnew with its seven Reference property angles set to
+    0/90/180/270/135/314.5/100, so these are exactly the angles KiCad
+    itself writes.
+    """
+
+    FIXTURE = os.path.normpath(
+        os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "..",
+            "integration",
+            "fixtures",
+            "silk_text_angles.kicad_pcb",
+        )
+    )
+
+    def test_stored_angles_fold_to_upright_or_vertical(self):
+        board = parse_board(self.FIXTURE)
+        xmin, ymin, xmax, ymax = _bounds(board, [])
+        fig, ax, _, _ = _new_board_figure(xmin, ymin, xmax, ymax, 200)
+        try:
+            _draw_board_layers(ax, board, show_footprint_refs=False)
+            rotations = {t.get_text(): _signed_deg(t.get_rotation()) for t in ax.texts}
+        finally:
+            plt.close(fig)
+        assert rotations == {
+            "R1": 0.0,
+            "R2": 90.0,
+            "R3": 0.0,
+            "R4": 90.0,
+            "R5": -45.0,
+            "R6": -45.5,
+            "R7": -80.0,
+        }
+
+
+class TestTextVariableExpansion:
+    def test_fp_text_user_expands_reference_and_value(self, tmp_path):
+        """KiCad text variables in ``fp_text user`` labels are expanded; a
+        plain user label is left untouched."""
+        board_path = tmp_path / "user_vars.kicad_pcb"
+        board_path.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(31 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R7"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 10 20)\n"
+            '\t\t(property "Reference" "R7")\n'
+            '\t\t(property "Value" "10k")\n'
+            '\t\t(fp_text reference "LEGACY_REF" (at 0 -3) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text value "LEGACY_VAL" (at 0 3) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "${REFERENCE}" (at 0 -1) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "${VALUE}" (at 0 1) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "CUSTOM" (at 0 0) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        board = parse_board(str(board_path))
+        labels = {t["label"] for t in board.texts if t["text_kind"] == "user"}
+        assert labels == {"R7", "10k", "CUSTOM"}
+        all_labels = {t["label"] for t in board.texts}
+        assert "LEGACY_REF" not in all_labels
+        assert "LEGACY_VAL" not in all_labels
+
+    def test_fp_text_user_expands_to_defaults_without_properties(self, tmp_path):
+        """Without property nodes the variables use their defaults; legacy
+        ``fp_text reference``/``value`` text is not used as a fallback."""
+        board_path = tmp_path / "legacy_only.kicad_pcb"
+        board_path.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(31 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R7"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 10 20)\n"
+            '\t\t(fp_text reference "LEGACY_REF" (at 0 -3) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text value "LEGACY_VAL" (at 0 3) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "${REFERENCE}" (at 0 -1) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            '\t\t(fp_text user "${VALUE}" (at 0 1) (layer "F.SilkS")'
+            " (effects (font (size 1 1))))\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        board = parse_board(str(board_path))
+        user_labels = {t["label"] for t in board.texts if t["text_kind"] == "user"}
+        assert user_labels == {"?", ""}
+        all_labels = {t["label"] for t in board.texts}
+        assert "LEGACY_REF" not in all_labels
+        assert "LEGACY_VAL" not in all_labels
+
+
 class TestToolRegistration:
     def test_export_pcb_layer_image_exposes_new_params(self):
         tools = _get_tools()
@@ -848,6 +1058,7 @@ class TestToolRegistration:
             "label_format",
             "show_footprint_refs",
             "min_width_px",
+            "exclude_nets",
         ):
             assert param in sig.parameters
         assert sig.parameters["show_pad_labels"].default is True
@@ -855,6 +1066,7 @@ class TestToolRegistration:
         assert sig.parameters["label_format"].default == "number"
         assert sig.parameters["show_footprint_refs"].default is True
         assert sig.parameters["min_width_px"].default is None
+        assert sig.parameters["exclude_nets"].default is None
 
     def test_tool_returns_report_and_image(self, tmp_path):
         tools = _get_tools()
@@ -868,6 +1080,19 @@ class TestToolRegistration:
         assert "report=" in report_text
         assert "pads_coords" in report_text
         assert img.data[:8] == b"\x89PNG\r\n\x1a\n"
+
+    def test_tool_forwards_exclude_nets(self):
+        tools = _get_tools()
+        report_text, _ = _run(
+            tools["export_pcb_layer_image"](
+                pcb_path=BOARD_FIXTURE,
+                connect_pads=["R1.2", "J1.1"],
+                exclude_nets=["GND", "/NOPE"],
+                ctx=None,
+            )
+        )
+        assert "'excluded_nets': ['GND']" in report_text
+        assert "'exclude_nets_unmatched': ['/NOPE']" in report_text
 
     def test_tool_downscales_image_but_keeps_text_report(self, tmp_path):
         tools = _get_tools()
@@ -937,3 +1162,33 @@ class TestExportPcbLayerImageVisionGate:
 
         assert isinstance(raw[1], Image)
         assert raw[1].data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def _net_exclusion_helper_dump(module) -> str:
+    """AST dump of ``_resolve_excluded_nets`` with its docstring normalized.
+
+    The two tool modules cannot import one another, so each carries its own
+    copy of the helper; that copy's docstring deliberately names the *other*
+    module, which is why only the docstring is normalized away here.
+    """
+    with open(module.__file__, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_resolve_excluded_nets":
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                body[0] = ast.Expr(value=ast.Constant(value="<docstring>"))
+            return ast.dump(node, include_attributes=False)
+    raise AssertionError(f"_resolve_excluded_nets not found in {module.__file__}")
+
+
+def test_net_exclusion_helper_stays_in_sync():
+    """#392: the duplicated helper must not drift between the two modules."""
+    assert _net_exclusion_helper_dump(_render_module) == _net_exclusion_helper_dump(
+        _pcb_query_module
+    )

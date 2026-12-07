@@ -31,21 +31,58 @@ What components are in my schematic at /path/to/project.kicad_sch?
 
 This will provide:
 - A list of all components in the schematic
-- Component values and footprints
-- Connection information
+- Component references, values, and pin-to-net assignments from KiCad's own
+  netlist (`kicad-cli sch export netlist --format kicadsexpr`; a working
+  KiCad installation is required)
+- Per-component `lib_id` and footprint details via `find_component_connections`
 - Basic schematic structure
 
-Example output:
-```
-# Schematic: my_project.kicad_sch
+The tool returns structured data, which the assistant formats for you.
 
-## Components (Estimated Count: 42)
-
-(symbol (lib_id "Device:R") (at 127 87.63 0) (unit 1)
-(symbol (lib_id "Device:C") (at 142.24 90.17 0) (unit 1)
-(symbol (lib_id "MCU_Microchip_ATmega:ATmega328P-PU") (at 170.18 88.9 0) (unit 1)
-
-... and 39 more components
+Example output (trimmed, run against `tests/integration/fixtures/test_schematic.kicad_sch`):
+```json
+{
+  "success": true,
+  "schematic_path": "tests/integration/fixtures/test_schematic.kicad_sch",
+  "analysis": {
+    "component_count": 8,
+    "net_count": 16,
+    "component_types": {"R": 7, "C": 1},
+    "components": {
+      "R1": {
+        "value": "R_Small",
+        "type": "component",
+        "units": {
+          "1": {
+            "position": {"x": 161.29, "y": 105.41, "rotation": 0.0},
+            "body_bbox": {
+              "min_x": 160.528, "min_y": 102.87,
+              "max_x": 162.052, "max_y": 107.95,
+              "width": 1.524, "height": 5.08
+            },
+            "pins": [
+              {
+                "num": "2", "name": "", "electrical": "passive",
+                "x": "161.29", "y": "107.95", "direction": "down",
+                "net": "unconnected-(R1-Pad2)"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "power_nets": [],
+    "signal_nets": [
+      {"name": "unconnected-(R1-Pad2)", "pin_count": 1}
+    ],
+    "floating_nets": [
+      {
+        "net": "unconnected-(R1-Pad2)",
+        "description": "Net 'unconnected-(R1-Pad2)' appears to be floating (only has 1 connection)"
+      }
+    ]
+  }
+}
 ```
 
 ### Project Validation
@@ -78,15 +115,6 @@ This will provide information about:
 - Component placement
 - Trace characteristics
 - Via usage
-
-## Available Resources
-
-The server provides several resources for accessing design information:
-
-- `kicad://schematic/{schematic_path}` - Information from a schematic file
-- `kicad://pcb/{pcb_path}` - Information from a PCB file
-
-These resources can be accessed programmatically by other MCP clients or directly referenced in conversations.
 
 ## Tips for Better Analysis
 

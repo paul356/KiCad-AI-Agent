@@ -36,9 +36,10 @@ def _parse_zone(node: list[Any]) -> dict[str, Any]:
     Returns a dict with:
         uuid         – zone UUID string (empty string if absent)
         zone_type    – ``"keepout"`` or ``"copper_pour"``
-        net          – netcode (``int``); ``None`` for the name-only
-                       ``(net "GND")`` form; 0 when the zone has no
-                       ``(net ...)`` node at all (e.g. keepout)
+        net          – 0 when the zone has no ``(net ...)`` node at all
+                       (e.g. keepout); ``None`` for the name-only
+                       ``(net "GND")`` form.  A numbered declaration's id is
+                       never parsed into a netcode.
         net_name     – net name string
         layer        – layer string (single-layer zones) or list of layers
         hatch_style  – hatch style string (e.g. ``"edge"``)
@@ -67,12 +68,9 @@ def _parse_zone(node: list[Any]) -> dict[str, Any]:
         if key == "uuid":
             result["uuid"] = _sym(sub[1])
         elif key == "net":
-            try:
-                result["net"] = int(sub[1])
-            except (IndexError, ValueError, TypeError):
-                if len(sub) >= 2 and sub[1] != "":
-                    result["net"] = None
-                    result["net_name"] = _sym(sub[1])
+            if len(sub) >= 2 and isinstance(sub[1], str) and sub[1] != "":
+                result["net"] = None
+                result["net_name"] = _sym(sub[1])
         elif key == "net_name":
             result["net_name"] = _sym(sub[1])
         elif key == "layer":
@@ -132,19 +130,21 @@ def _get_layer_names(data: list[Any]) -> set[str]:
 
 
 def _find_net_by_name(data: list[Any], net_name: str) -> tuple[int | None, str] | None:
-    """Return ``(net_id, canonical_name)`` for *net_name*, or None if absent."""
-    for item in data:
-        if isinstance(item, list) and len(item) >= 3 and _sym(item[0]) == "net":
-            try:
-                net_id = int(item[1])
-            except (TypeError, ValueError):
-                continue
-            name = _sym(item[2])
-            if name == net_name:
-                return net_id, name
+    """Return ``(None, name)`` for the net named *net_name*, or None if absent.
 
-    # KiCad 9/10 boards may omit the top-level net table and use name-only net
-    # references directly in pads: (net "GND").
+    A net is named by a top-level ``(net "<name>")`` declaration or referenced
+    by name directly on pads as ``(net "<name>")``.
+    """
+    for item in data:
+        if (
+            isinstance(item, list)
+            and len(item) == 2
+            and _sym(item[0]) == "net"
+            and isinstance(item[1], str)
+        ):
+            name = _sym(item[1])
+            if name == net_name:
+                return None, name
     for item in data:
         if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
             continue
@@ -154,10 +154,9 @@ def _find_net_by_name(data: list[Any], net_name: str) -> tuple[int | None, str] 
             for psub in sub:
                 if not (isinstance(psub, list) and len(psub) >= 2 and _sym(psub[0]) == "net"):
                     continue
-                if len(psub) >= 3:
-                    raw_name = _sym(psub[2])
-                else:
-                    raw_name = _sym(psub[1])
+                if not isinstance(psub[1], str):
+                    continue
+                raw_name = _sym(psub[1])
                 if raw_name == net_name:
                     return None, raw_name
     return None

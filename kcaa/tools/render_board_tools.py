@@ -13,7 +13,9 @@ report machine-usable pad coordinates alongside the image.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
+import fnmatch
 import io
 import math
 import os
@@ -29,6 +31,7 @@ import matplotlib.patches as mpatches  # noqa: E402
 import matplotlib.patheffects as mpatheffects  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
+from kcaa.tools.render_lock import render_locked
 from kcaa.utils.config import model_supports_vision
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
@@ -555,12 +558,10 @@ def _oval_points(w: float, h: float, n: int = 12) -> list[tuple[float, float]]:
 
 
 def _pad_net(pad: list) -> str | None:
-    """Net name of a pad (KiCad 10 name-only; KiCad 8 ``(net N "X")``)."""
+    """Net name of a pad, read from its KiCad 10 ``(net "<name>")`` node."""
     for sub in pad:
         if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net":
-            if len(sub) >= 3 and isinstance(sub[1], int):
-                return str(sub[2])
-            return str(sub[1])
+            return str(sub[1]) if isinstance(sub[1], str) else None
     return None
 
 
@@ -593,7 +594,11 @@ def _pad_drill(pad: list) -> float | None:
 def _parse_text(
     node: list, fp: tuple[float, float, float], ref: str = "", value: str = ""
 ) -> dict | None:
-    """Parse a silk text from an ``fp_text`` or ``property`` node."""
+    """Parse a silk text from a ``property`` or ``fp_text user`` node.
+
+    The returned ``rot`` is the drawing angle in degrees, folded into
+    ``(-90, 90]`` — see the normalization note at the end of this function.
+    """
     if len(node) < 3:
         return None
     head = _sym(node[0])
@@ -607,10 +612,9 @@ def _parse_text(
             if isinstance(sub, list) and _sym(sub[0]) == "hide":
                 return None
     else:  # fp_text
-        kind = _sym(node[1])
-        if kind not in ("reference", "value", "user"):
+        if _sym(node[1]) != "user":
             return None
-        text_kind = kind
+        text_kind = "user"
         label = str(node[2]) if len(node) > 2 else ""
         if label == "${REFERENCE}":
             label = ref
@@ -643,6 +647,18 @@ def _parse_text(
                                 pass
                         if isinstance(f, str) and f == "bold":
                             bold = True
+    # KiCad folds footprint text angles into (-90°, 90°] to keep the glyph
+    # upright: 180° reads like 0°, 270° is vertical like 90°, and oblique
+    # angles take the half-turn that avoids upside-down text (135° draws
+    # exactly like -45°, 100° like -80°; verified against ``kicad-cli pcb
+    # export pdf`` rasters).  It is mod 180, not mod 360, because the glyph
+    # is two-sided — an extra half turn must not render it upside down /
+    # bottom-to-top; ``% 180`` folds the half-circle and the ``> 90``
+    # correction picks the upright representative.  Position is unaffected
+    # — ``_wpt`` already applied the footprint rotation.
+    rot %= 180.0
+    if rot > 90.0:
+        rot -= 180.0
     return {
         "kind": "text",
         "text_kind": text_kind,
@@ -1631,6 +1647,41 @@ def _validate_region(region: list[float] | None) -> tuple[float, float, float, f
     return (x_min, y_min, x_max, y_max)
 
 
+def _resolve_excluded_nets(patterns: list[str], board_nets: set[str]) -> tuple[set[str], list[str]]:
+    """Resolve net-exclusion ``patterns`` against the net names on the board.
+
+    Matching is case-sensitive.  A pattern with no shell glob metacharacter
+    (``*``, ``?`` or ``[``) matches only the net name exactly equal to it; a
+    pattern containing any of those characters is matched solely with
+    ``fnmatch.fnmatchcase(name, pattern)`` — no literal-equality fallback,
+    the glob is the whole rule for that pattern.
+
+    Patterns are resolved against every net name actually present on the
+    board, not just the nets a caller requested, so a typo is reported
+    instead of silently doing nothing.
+
+    Returns ``(matched, unmatched)``: every board net name selected by at
+    least one pattern (each name once), and the patterns that hit no board
+    net (input order, duplicates removed).
+
+    ``pcb_query_tools`` carries a verbatim copy of this helper — the two
+    tool modules stay independent and must not import one another; keep the
+    copies in sync.
+    """
+    matched: set[str] = set()
+    unmatched: list[str] = []
+    for pattern in patterns:
+        if any(ch in pattern for ch in "*?["):
+            hits = {name for name in board_nets if fnmatch.fnmatchcase(name, pattern)}
+        else:
+            hits = {pattern} if pattern in board_nets else set()
+        matched.update(hits)
+        if not hits and pattern not in unmatched:
+            unmatched.append(pattern)
+    return matched, unmatched
+
+
+@render_locked
 def render_board(
     pcb_path: str,
     connect_pads: list[str] | None = None,
@@ -1643,6 +1694,7 @@ def render_board(
     label_format: str = "number",
     show_footprint_refs: bool = True,
     min_width_px: int | None = None,
+    exclude_nets: list[str] | None = None,
 ) -> tuple[list[str], bytes, dict[str, Any]]:
     """Render a board to (report_lines, png_bytes, report_dict).
 
@@ -1693,6 +1745,20 @@ def render_board(
     connect_pads: optional list of ``ref.pad`` specs (e.g. ``["J1.2", "J2.2"]``)
     to draw ratsnest lines for — green, only for nets that are not yet routed.
 
+    ``exclude_nets``: optional list of net names (or ``fnmatch`` globs, e.g.
+    ``"GND*"``) whose ratsnest is skipped entirely: an excluded net draws no
+    edge and appears in neither ``pending_nets`` nor ``routed_nets``, while
+    its **pads are still drawn** (copper, pad labels and ``pads_coords`` are
+    unaffected).  Matching is case-sensitive: a pattern with no ``*``, ``?``
+    or ``[`` must equal the net name exactly, and a pattern containing one
+    is matched only with ``fnmatch.fnmatchcase``.  Patterns are resolved
+    against every net present on the board, so typos land in
+    ``exclude_nets_unmatched``.  When given, the report also carries
+    ``excluded_nets`` (every board net the patterns hit, sorted — whether or
+    not its pads appear in ``connect_pads``) and
+    ``exclude_nets_unmatched``; when ``None`` (default) the report is
+    byte-for-byte the same as before this parameter existed.
+
     ``min_width_px``: optional pixel-width floor for the rendered image
     (``None`` = the default 1600 sharpness floor; pass e.g. 1024 to
     downscale for budget-limited iterations).  The actual rendered width
@@ -1701,6 +1767,15 @@ def render_board(
     if dpi is None:
         dpi = 200
     board = parse_board(pcb_path)
+
+    # Resolve `exclude_nets` against every net present on the board — not
+    # just the requested ones — so a typo surfaces in the report instead of
+    # silently doing nothing.
+    board_nets = {p.net for p in board.pads if p.net}
+    excluded: set[str] = set()
+    exclude_nets_unmatched: list[str] = []
+    if exclude_nets is not None:
+        excluded, exclude_nets_unmatched = _resolve_excluded_nets(exclude_nets, board_nets)
 
     # Resolve requested pads to nets (name-based in KiCad 10).
     requested: dict[str, list[tuple[tuple[float, float], tuple[str, ...]]]] = {}
@@ -1717,6 +1792,17 @@ def render_board(
             continue
         if found.net:
             requested.setdefault(found.net, []).append((found.center, tuple(found.copper_layers)))
+
+    # Drop excluded nets whole after pad resolution: they reach neither
+    # ``pending_nets`` nor ``routed_nets`` and draw no ratsnest edge.  Pad
+    # drawing below iterates ``board.pads``, so their copper and labels stay.
+    # ``excluded_nets`` reports every board net the patterns hit — not only
+    # the ones whose pads happen to be in ``connect_pads`` — matching
+    # ``get_ratsnest``'s semantics.
+    excluded_nets_dropped: list[str] = []
+    if exclude_nets is not None:
+        excluded_nets_dropped = sorted(excluded & board_nets)
+        requested = {net: pts for net, pts in requested.items() if net not in excluded}
 
     # Each ratsnest edge carries the copper layers shared by its endpoint
     # pads (a route could exist there), so a single-layer render can draw it
@@ -1814,6 +1900,11 @@ def render_board(
         "pending_nets": pending_nets,
         "routed_nets": routed_reported,
     }
+    if exclude_nets is not None:
+        # Only present when the caller opted in, so callers that never pass
+        # `exclude_nets` see the exact same report dict as before.
+        report["excluded_nets"] = excluded_nets_dropped
+        report["exclude_nets_unmatched"] = exclude_nets_unmatched
     if include_pad_coords:
         # Board-mm pad centers (KiCad +Y down) restricted to what the image
         # actually shows: pads outside the rendered frame (region_bbox) or
@@ -1856,6 +1947,12 @@ def render_board(
             f"pending (unrouted) nets={pending_nets or 'none'}; "
             f"already routed nets={routed_reported or 'none'}."
         )
+    if exclude_nets is not None:
+        lines.append(
+            f"exclude_nets: excluded {len(excluded_nets_dropped)} net(s) "
+            f"({', '.join(excluded_nets_dropped) or 'none'}); "
+            f"unmatched={exclude_nets_unmatched or 'none'}."
+        )
     return lines, png_bytes, report
 
 
@@ -1875,6 +1972,7 @@ def register_render_board_tools(mcp: FastMCP) -> None:
         label_format: str = "number",
         show_footprint_refs: bool = True,
         min_width_px: int | None = None,
+        exclude_nets: list[str] | None = None,
         ctx: Context | None = None,
     ) -> tuple[str, Image] | str:
         """Render a KiCad PCB to a PNG image (no kicad-cli needed).
@@ -1917,6 +2015,18 @@ def register_render_board_tools(mcp: FastMCP) -> None:
             connect_pads: Optional list of ``REF.PAD`` specs to check.  Nets
                 with copper already present are reported as routed; the rest
                 are drawn as green ratsnest.
+            exclude_nets: Optional net names (or ``fnmatch`` globs such as
+                ``"GND*"``) whose ratsnest is skipped wholly — no line is
+                drawn and the net drops out of ``pending_nets`` /
+                ``routed_nets``, while its pads are still drawn.  Matching
+                is case-sensitive; a pattern without ``*``, ``?`` or ``[``
+                must equal the net name exactly, and one containing any of
+                them is matched only via ``fnmatch.fnmatchcase``.  Patterns
+                resolve against every net on the board, so typos are
+                reported in ``exclude_nets_unmatched`` alongside
+                ``excluded_nets`` — every board net the patterns hit, even
+                when its pads are not among ``connect_pads`` (both keys only
+                appear when this argument is passed).
             output_dir: Optional directory to write the PNG to.
             layer: Optional copper layer name for a single-layer render.
             show_pad_labels: Draw a pad label beside every pad (default
@@ -1946,9 +2056,13 @@ def register_render_board_tools(mcp: FastMCP) -> None:
             set by the plugin; a text-only model receives the report
             without the image).
         """
-        lines, png, report = render_board(
+        # Rendering is synchronous matplotlib work: keep it off the event
+        # loop (and let the process-wide render lock wait in the worker).
+        lines, png, report = await asyncio.to_thread(
+            render_board,
             pcb_path,
             connect_pads=connect_pads,
+            exclude_nets=exclude_nets,
             layer=layer,
             show_pad_labels=show_pad_labels,
             label_scale=label_scale,

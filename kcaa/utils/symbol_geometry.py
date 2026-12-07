@@ -388,6 +388,43 @@ def _rotate_lib_point(x: float, y: float, rot_deg: int) -> tuple[float, float]:
     )
 
 
+def _snap_lib_rotation(rotation: int) -> int:
+    """Return *rotation* modulo 360, snapped to the nearest right angle."""
+    rot = int(rotation) % 360
+    if rot not in _VALID_ROTS:
+        # Snap unusual angles to nearest valid; bbox stays a conservative AABB.
+        rot = min(_VALID_ROTS, key=lambda r: abs(((r - rot + 180) % 360) - 180))
+    return rot
+
+
+def lib_point_to_world(
+    lx: float,
+    ly: float,
+    sym_x: float,
+    sym_y: float,
+    rotation: int = 0,
+    mirror: str | None = None,
+) -> tuple[float, float]:
+    """Transform one library-space point into world (schematic) coordinates.
+
+    Applies, in order:
+      1. mirror (``"x"`` flips lib x → -x; ``"y"`` flips lib y → -y),
+      2. rotation around the lib origin (CCW in Y-up space),
+      3. translation to ``(sym_x, sym_y)``,
+      4. Y-axis flip (lib Y-up → schematic Y-down): ``world_y = sym_y - rel_y``.
+
+    Non-right-angle rotations are snapped to the nearest 90° multiple by
+    :func:`_snap_lib_rotation`.
+    """
+    x, y = lx, ly
+    if mirror == "x":
+        x = -x
+    elif mirror == "y":
+        y = -y
+    rel_x, rel_y = _rotate_lib_point(x, y, _snap_lib_rotation(rotation))
+    return sym_x + rel_x, sym_y - rel_y
+
+
 def lib_bbox_to_world(
     bbox: BBox,
     sym_x: float,
@@ -397,15 +434,9 @@ def lib_bbox_to_world(
 ) -> BBox:
     """Transform a library-space bbox into world (schematic) coordinates.
 
-    Applies, in order:
-      1. mirror (``"x"`` flips lib x → -x; ``"y"`` flips lib y → -y),
-      2. rotation around the lib origin (CCW in Y-up space),
-      3. translation to ``(sym_x, sym_y)``,
-      4. Y-axis flip (lib Y-up → schematic Y-down): ``world_y = sym_y - rel_y``.
-
-    All four corners of the lib bbox are transformed and re-bounded so that
-    rotations of 90°/270° correctly swap width and height even for
-    asymmetric symbols.
+    All four corners of the lib bbox are transformed through
+    :func:`lib_point_to_world` and re-bounded so that rotations of 90°/270°
+    correctly swap width and height even for asymmetric symbols.
     """
     corners = [
         (bbox.min_x, bbox.min_y),
@@ -413,20 +444,7 @@ def lib_bbox_to_world(
         (bbox.max_x, bbox.max_y),
         (bbox.min_x, bbox.max_y),
     ]
-
-    if mirror == "x":
-        corners = [(-x, y) for (x, y) in corners]
-    elif mirror == "y":
-        corners = [(x, -y) for (x, y) in corners]
-
-    rot = int(rotation) % 360
-    if rot not in _VALID_ROTS:
-        # Snap unusual angles to nearest valid; bbox stays a conservative AABB.
-        rot = min(_VALID_ROTS, key=lambda r: abs(((r - rot + 180) % 360) - 180))
-
-    corners = [_rotate_lib_point(x, y, rot) for (x, y) in corners]
-
-    world = [(sym_x + x, sym_y - y) for (x, y) in corners]
+    world = [lib_point_to_world(x, y, sym_x, sym_y, rotation, mirror) for (x, y) in corners]
     return _bbox_from_points(world) or bbox
 
 

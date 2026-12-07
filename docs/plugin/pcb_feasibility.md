@@ -16,9 +16,9 @@ The schematic-editing plugin must be stable and the feasibility spike below must
 
 ## 3. The `skip` Library and PCB Files
 
-The `skip` library (`kicad-skip` on PyPI) is a pure-Python S-expression parser and writer for KiCad file formats. Feasibility has been validated with a round-trip spike (see §3.2).
+The `skip` library (`kicad-skip` on PyPI) is a pure-Python S-expression parser and writer for KiCad file formats. A round-trip spike validated the operations below on the development board file that was current at the time (see §3.2); that spike has not been re-run on a file saved by KiCad 10.
 
-### 3.1 Spike Results (KiCad 7-format `.kicad_pcb`)
+### 3.1 Spike Results (development board file)
 
 The following operations were tested and **confirmed working**:
 
@@ -37,7 +37,7 @@ The following operations were tested and **confirmed working**:
 ### 3.2 What is still uncertain
 
 - Whether `skip` correctly handles all PCB-specific constructs in real complex boards (net tie footprints, padstacks, complex zones, embedded files, hierarchy)
-- Whether writing a `skip`-modified `.kicad_pcb` back to disk produces a file that KiCad 8/9/10 accepts without error on a real board
+- Whether writing a `skip`-modified `.kicad_pcb` back to disk produces a file that KiCad 10 accepts without error on a real board
 - Zone fill regeneration — `skip` does not invoke KiCad's zone-fill algorithm; zones must be manually refilled in KiCad after any edit
 
 ---

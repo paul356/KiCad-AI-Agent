@@ -3,6 +3,7 @@ Unit tests for kcaa/tools/pcb_query_tools.py
 """
 
 import asyncio
+import math
 import os
 import re
 import shutil
@@ -551,6 +552,91 @@ class TestGetRatsnest:
         assert isinstance(result["connected_pads"], list)
 
 
+class TestGetRatsnestExcludeNets:
+    """#392: excluded nets vanish from every ratsnest record and count.
+
+    Fixture nets: GND, VCC and NET_A, two pads each and all unrouted.
+    """
+
+    def test_exact_name_skips_net(self, tools):
+        result = _run(tools["get_ratsnest"](pcb_path=BOARD_FIXTURE, ctx=None, exclude_nets=["GND"]))
+        assert result["excluded_nets"] == ["GND"]
+        assert result["exclude_nets_unmatched"] == []
+        assert not any(r["net"] == "GND" for r in result["unconnected"])
+        assert result["unconnected_count"] == len(result["unconnected"]) == 4
+        assert result["fully_routed"] is False
+
+    @pytest.mark.parametrize(
+        ("pattern", "hit"),
+        [("G*", "GND"), ("G?D", "GND"), ("*CC", "VCC"), ("*C?", "VCC")],
+    )
+    def test_glob_patterns_skip_net(self, tools, pattern, hit):
+        result = _run(
+            tools["get_ratsnest"](pcb_path=BOARD_FIXTURE, ctx=None, exclude_nets=[pattern])
+        )
+        assert result["excluded_nets"] == [hit]
+        assert result["exclude_nets_unmatched"] == []
+        assert {r["net"] for r in result["unconnected"]}.isdisjoint({hit})
+
+    def test_matching_is_case_sensitive(self, tools):
+        result = _run(tools["get_ratsnest"](pcb_path=BOARD_FIXTURE, ctx=None, exclude_nets=["gnd"]))
+        assert result["excluded_nets"] == []
+        assert result["exclude_nets_unmatched"] == ["gnd"]
+        assert {r["net"] for r in result["unconnected"]} == {"GND", "VCC", "NET_A"}
+
+    def test_unmatched_patterns_keep_input_order_and_dedupe(self, tools):
+        result = _run(
+            tools["get_ratsnest"](
+                pcb_path=BOARD_FIXTURE, ctx=None, exclude_nets=["/NOPE", "GND", "/NOPE"]
+            )
+        )
+        assert result["exclude_nets_unmatched"] == ["/NOPE"]
+        assert result["excluded_nets"] == ["GND"]
+
+    def test_none_leaves_output_unchanged(self, tools):
+        baseline = _run(
+            tools["get_ratsnest"](pcb_path=BOARD_FIXTURE, ctx=None, get_connected_pads=True)
+        )
+        explicit = _run(
+            tools["get_ratsnest"](
+                pcb_path=BOARD_FIXTURE, ctx=None, get_connected_pads=True, exclude_nets=None
+            )
+        )
+        assert explicit == baseline
+        assert "excluded_nets" not in explicit
+        assert "exclude_nets_unmatched" not in explicit
+
+    def test_fully_routed_describes_filtered_set(self, tools, board_two_pads_unrouted):
+        baseline = _run(tools["get_ratsnest"](pcb_path=board_two_pads_unrouted, ctx=None))
+        assert baseline["fully_routed"] is False
+        result = _run(
+            tools["get_ratsnest"](pcb_path=board_two_pads_unrouted, ctx=None, exclude_nets=["N1"])
+        )
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+        assert result["excluded_nets"] == ["N1"]
+
+    def test_excluded_net_absent_from_connected_pads(self, tools, board_two_pads_routed):
+        baseline = _run(
+            tools["get_ratsnest"](pcb_path=board_two_pads_routed, ctx=None, get_connected_pads=True)
+        )
+        assert baseline["connected_count"] == 2
+        result = _run(
+            tools["get_ratsnest"](
+                pcb_path=board_two_pads_routed,
+                ctx=None,
+                get_connected_pads=True,
+                exclude_nets=["N1"],
+            )
+        )
+        assert result["connected_pads"] == []
+        assert result["connected_count"] == len(result["connected_pads"]) == 0
+        assert result["unconnected"] == []
+        assert result["fully_routed"] is True
+        assert result["excluded_nets"] == ["N1"]
+
+
 class TestListTracks:
     def test_returns_valid_structure(self, tools):
         """Base board has 1 existing segment."""
@@ -843,6 +929,60 @@ class TestGetRatsnestZoneCoverage:
         # The whole GND net is covered by the pour, so nothing is unconnected.
         assert [r for r in result["unconnected"] if r["net"] == "GND"] == []
 
+    def test_numeric_zone_net_is_not_attributed(self, tools, tmp_path):
+        """A legacy ``(net 1 "GND")`` zone net is not resolved; the pads keep
+        their own name-only net attribution and stay unconnected."""
+        board = tmp_path / "numeric_zone.kicad_pcb"
+        board.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(31 "B.Cu" signal)\n'
+            "\t)\n"
+            '\t(footprint "Test:R1"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 10 10)\n"
+            '\t\t(property "Reference" "R1")\n'
+            '\t\t(pad "1" smd rect\n'
+            "\t\t\t(at 0 0)\n"
+            "\t\t\t(size 1 1)\n"
+            '\t\t\t(layers "F.Cu" "F.Mask")\n'
+            '\t\t\t(net "GND")\n'
+            "\t\t)\n"
+            "\t)\n"
+            '\t(footprint "Test:R2"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 20 10)\n"
+            '\t\t(property "Reference" "R2")\n'
+            '\t\t(pad "1" smd rect\n'
+            "\t\t\t(at 0 0)\n"
+            "\t\t\t(size 1 1)\n"
+            '\t\t\t(layers "F.Cu" "F.Mask")\n'
+            '\t\t\t(net "GND")\n'
+            "\t\t)\n"
+            "\t)\n"
+            "\t(zone\n"
+            '\t\t(net 1 "GND")\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(fill yes)\n"
+            "\t\t(polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        result = _run(
+            tools["get_ratsnest"](
+                pcb_path=str(board),
+                ctx=None,
+                get_connected_pads=True,
+            )
+        )
+        assert result["connected_pads"] == []
+        assert {r["net"] for r in result["unconnected"]} == {"GND"}
+        assert len(result["unconnected"]) == 2
+
 
 class TestBareSymbolAtoms:
     def test_board_info_layer_name_is_plain_str(self, tools, tmp_path):
@@ -874,3 +1014,184 @@ class TestBareSymbolAtoms:
         name = _get_net_name_pq([sexpdata.Symbol("net"), sexpdata.Symbol("GND")])
         assert name == "GND"
         assert type(name) is str
+
+
+# ---------------------------------------------------------------------------
+# get_footprint_text
+# ---------------------------------------------------------------------------
+
+_TEXT_ITEM_KEYS = {
+    "reference",
+    "field",
+    "text",
+    "size_mm",
+    "size_width_mm",
+    "thickness_mm",
+    "x",
+    "y",
+    "relative_x",
+    "relative_y",
+    "rotation_deg",
+    "justify",
+    "mirrored",
+    "layer",
+    "visible",
+}
+
+
+def _write_text_board(path, footprint_at, children):
+    """Write a minimal board with one footprint and the given child nodes."""
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(2 "B.Cu" signal)\n'
+        "\t)\n"
+        '\t(footprint "Test:R1"\n'
+        '\t\t(layer "F.Cu")\n'
+        f"\t\t(at {footprint_at})\n"
+        f"{children}"
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@pytest.fixture
+def board_copy(tmp_path):
+    dest = tmp_path / "test_board.kicad_pcb"
+    shutil.copy(BOARD_FIXTURE, dest)
+    return str(dest)
+
+
+class TestGetFootprintText:
+    def test_returns_all_fields_with_expected_keys(self, tools):
+        result = _run(tools["get_footprint_text"](pcb_path=BOARD_FIXTURE, ctx=None))
+        assert result["count"] == 12  # 3 footprints x 4 properties
+        assert len(result["items"]) == 12
+        assert "not_found" not in result
+        for item in result["items"]:
+            assert set(item) == _TEXT_ITEM_KEYS
+            assert isinstance(item["reference"], str)
+            assert isinstance(item["field"], str)
+            assert isinstance(item["text"], str)
+            for key in (
+                "size_mm",
+                "size_width_mm",
+                "thickness_mm",
+                "x",
+                "y",
+                "relative_x",
+                "relative_y",
+                "rotation_deg",
+            ):
+                assert isinstance(item[key], float), key
+            assert isinstance(item["justify"], list)
+            assert isinstance(item["mirrored"], bool)
+            assert isinstance(item["layer"], str)
+            assert isinstance(item["visible"], bool)
+
+    def test_reads_r1_reference_and_description_geometry(self, tools):
+        result = _run(
+            tools["get_footprint_text"](pcb_path=BOARD_FIXTURE, references=["R1"], ctx=None)
+        )
+        by_field = {item["field"]: item for item in result["items"]}
+        ref = by_field["Reference"]
+        assert ref["text"] == "R1"
+        assert ref["size_mm"] == pytest.approx(1.27)
+        assert ref["size_width_mm"] == pytest.approx(1.27)
+        assert ref["thickness_mm"] == pytest.approx(0.0)
+        assert ref["relative_x"] == pytest.approx(0.0)
+        assert ref["relative_y"] == pytest.approx(0.0)
+        assert ref["x"] == pytest.approx(10.0)
+        assert ref["y"] == pytest.approx(20.0)
+        assert ref["rotation_deg"] == pytest.approx(0.0)
+        assert ref["justify"] == []
+        assert ref["mirrored"] is False
+        assert ref["layer"] == "F.SilkS"
+        assert ref["visible"] is True
+
+        description = by_field["Description"]
+        assert description["visible"] is False
+        assert description["layer"] == "F.Fab"
+
+    def test_filters_references_and_reports_not_found(self, tools):
+        only = _run(
+            tools["get_footprint_text"](pcb_path=BOARD_FIXTURE, references=["R1"], ctx=None)
+        )
+        assert only["count"] == 4
+        assert {item["reference"] for item in only["items"]} == {"R1"}
+        assert "not_found" not in only
+
+        mixed = _run(
+            tools["get_footprint_text"](pcb_path=BOARD_FIXTURE, references=["R1", "NOPE"], ctx=None)
+        )
+        assert mixed["count"] == 4
+        assert {item["reference"] for item in mixed["items"]} == {"R1"}
+        assert mixed["not_found"] == ["NOPE"]
+
+    def test_transforms_relative_offset_on_rotated_footprint(self, tools, tmp_path):
+        board = _write_text_board(
+            tmp_path / "rotated.kicad_pcb",
+            "10 20 30",
+            '\t\t(property "Reference" "R1"\n'
+            "\t\t\t(at 0 -1.2 0)\n"
+            '\t\t\t(layer "F.SilkS")\n'
+            "\t\t\t(effects (font (size 1.27 1.27)))\n"
+            "\t\t)\n",
+        )
+        result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
+        item = result["items"][0]
+        theta = math.radians(30.0)
+        expected_x = 10.0 + (-1.2) * math.sin(theta)
+        expected_y = 20.0 + (-1.2) * math.cos(theta)
+        assert item["relative_x"] == pytest.approx(0.0)
+        assert item["relative_y"] == pytest.approx(-1.2)
+        assert item["x"] == pytest.approx(expected_x)
+        assert item["y"] == pytest.approx(expected_y)
+
+    def test_missing_size_falls_back_to_default(self, tools, tmp_path):
+        board = _write_text_board(
+            tmp_path / "no_size.kicad_pcb",
+            "10 20",
+            '\t\t(property "Reference" "R1"\n'
+            "\t\t\t(at 0 0)\n"
+            '\t\t\t(layer "F.SilkS")\n'
+            "\t\t\t(effects (font (thickness 0.1)))\n"
+            "\t\t)\n",
+        )
+        result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
+        item = result["items"][0]
+        assert item["size_mm"] == pytest.approx(1.27)
+        assert item["size_width_mm"] == pytest.approx(1.27)
+        assert item["thickness_mm"] == pytest.approx(0.1)
+
+    def test_reads_property_and_fp_text_user_ignores_legacy_reference(self, tools, tmp_path):
+        board = _write_text_board(
+            tmp_path / "mixed_text.kicad_pcb",
+            "10 20",
+            '\t\t(property "Reference" "R1")\n'
+            '\t\t(fp_text reference "R1"\n'
+            "\t\t\t(at 0 -1.2)\n"
+            '\t\t\t(layer "F.SilkS")\n'
+            "\t\t\t(effects (font (size 1 1)))\n"
+            "\t\t)\n"
+            '\t\t(fp_text value "10k"\n'
+            "\t\t\t(at 0 1.2)\n"
+            '\t\t\t(layer "F.Fab")\n'
+            "\t\t\t(effects (font (size 1 1)))\n"
+            "\t\t)\n"
+            '\t\t(fp_text user "NAME"\n'
+            "\t\t\t(at 0 0)\n"
+            '\t\t\t(layer "F.Fab")\n'
+            "\t\t\t(effects (font (size 1 1)))\n"
+            "\t\t)\n",
+        )
+        result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
+        by_field = {item["field"]: item for item in result["items"]}
+        assert set(by_field) == {"Reference", "NAME"}
+        assert by_field["Reference"]["text"] == "R1"
+        assert by_field["NAME"]["text"] == "NAME"

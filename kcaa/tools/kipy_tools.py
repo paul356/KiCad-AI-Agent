@@ -1,8 +1,8 @@
 """
 KiCad IPC API tools using kicad-python (kipy).
 
-Requires KiCad 9+ to be running with the IPC API enabled (KICAD_IPC_API=ON,
-which is the default in KiCad 9/10).  All tools in this module communicate
+Requires KiCad 10+ to be running with the IPC API enabled (KICAD_IPC_API=ON,
+which is the default in KiCad 10).  All tools in this module communicate
 with the live KiCad GUI process via a local socket; they do NOT modify files
 directly.
 
@@ -28,7 +28,7 @@ def _find_kicad_socket() -> str:
     Preference order:
     1. ``KICAD_API_SOCKET`` environment variable (set by KiCad for plugins).
     2. Newest ``api*.sock`` file inside the KiCad temp directory (handles
-       PID-stamped names like ``api-465732.sock`` created by KiCad 9+).
+       PID-stamped names like ``api-465732.sock`` created by KiCad 10+).
     3. Hard-coded default ``ipc:///tmp/kicad/api.sock``.
     """
     env = os.environ.get("KICAD_API_SOCKET")
@@ -235,7 +235,7 @@ def register_kipy_tools(mcp: FastMCP) -> None:
                 "success": False,
                 "error": (
                     f"Cannot connect to KiCad IPC API: {exc}. "
-                    "Please enable IPC in KiCad: Preferences → Preferences → Plugins → 'Enable KiCad API' (KiCad 9+)."
+                    "Please enable IPC in KiCad: Preferences → Preferences → Plugins → 'Enable KiCad API' (KiCad 10+)."
                 ),
             }
         except Exception as exc:

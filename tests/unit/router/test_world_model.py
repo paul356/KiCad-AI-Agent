@@ -211,19 +211,6 @@ class TestTrackObstacle:
         minx, miny, maxx, maxy = o.shape.bounds
         assert (maxx - minx) == pytest.approx(10.707, abs=1e-2)
 
-    def test_track_with_kicad9_net_format(self, tmp_path):
-        seg = [
-            _sym("segment"),
-            [_sym("start"), 10.0, 20.0],
-            [_sym("end"), 20.0, 20.0],
-            [_sym("width"), 0.25],
-            [_sym("layer"), "F.Cu"],
-            [_sym("net"), 1, "VCC"],
-        ]
-        path = _write_pcb(tmp_path, _make_pcb(segments=[seg]))
-        m = build_world_model(path)
-        assert m.obstacles[0].net == "VCC"
-
     def test_net_filter_excludes_same_net_tracks(self, tmp_path):
         seg = [
             _sym("segment"),
@@ -528,3 +515,48 @@ class TestRoutingFixture:
         m = build_world_model(self.FIXTURE, net_filter="VCC")
         tracks = [o for o in m.obstacles if o.kind == "track"]
         assert tracks == []
+
+
+def test_pad_identity_name_matches_router_for_missing_and_present_numbers() -> None:
+    """``world_model._pad_obstacle`` and the router's ``_get_pad_name``
+    must agree on a pad's ``(ref, name)`` identity, including the absent
+    number case: the audit compares terminal identities as tuples, so a
+    ``None``/``""`` mismatch would make the route's own terminal pad look
+    foreign."""
+    from kcaa.router.router import _get_pad_name
+    from kcaa.router.world_model import _footprint_ref, _pad_name, _pad_obstacle
+
+    fp = sexpdata.loads(
+        """
+(footprint "Test:Part"
+  (layer "F.Cu")
+  (at 10 20 0)
+  (property "Reference" "U1")
+  (pad "20" smd rect
+    (at 0 0)
+    (size 0.5 0.5)
+    (layers "F.Cu")
+    (net "N")
+  )
+  (pad "" smd rect
+    (at 1 0)
+    (size 0.5 0.5)
+    (layers "F.Cu")
+    (net "M")
+  )
+)
+"""
+    )
+    assert _footprint_ref(fp) == "U1"
+    pads = [sub for sub in fp if isinstance(sub, list) and str(sub[0]) == "pad"]
+    assert len(pads) == 2
+    names: list[str] = []
+    for pad in pads:
+        world_name = _pad_name(pad)
+        router_name = _get_pad_name(pad)
+        assert world_name == router_name
+        obs = _pad_obstacle(pad, 10.0, 20.0, 0.0, None, ref="U1", name=router_name)
+        assert obs is not None
+        assert (obs.ref, obs.name) == ("U1", router_name)
+        names.append(router_name)
+    assert names == ["20", ""]

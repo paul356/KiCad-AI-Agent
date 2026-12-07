@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kcaa"
-version = "0.2.15"
+version = "0.2.16"
 description = "Model Context Protocol (MCP) server for KiCad electronic design automation (EDA) files"
 readme = "README.md"
 license = { text = "MIT" }
@@ -49,9 +49,9 @@ dependencies = [
     "defusedxml>=0.7.0",  # Secure XML parsing
     "kicad-skip>=0.2.5",  # KiCad S-expression file parser (imports as `skip`)
     "sqlalchemy>=2.0.0",  # Symbol database ORM
-    "kicad-python>=0.7.1",  # KiCad IPC API bindings (requires KiCad 9+ GUI running)
-    "shapely>=2.0.0",      # Geometric operations for PNS router (polygon ops, buffering, visibility)
-    "rtree>=1.3.0",        # Spatial index for fast obstacle queries in PNS router
+    "kicad-python>=0.7.1",  # KiCad IPC API bindings (requires KiCad 10+ GUI running)
+    "shapely>=2.1.0",      # Geometric ops for PNS router (prepared predicates, bulk STRtree queries)
+    "numpy>=1.21",         # Bulk visibility-graph construction (shapely ufunc arrays)
     "certifi>=2026.2.25",
     "matplotlib>=3.8.0",
 ] 
@@ -202,6 +202,7 @@ markers = [
     "integration: Integration tests",
     "slow: Tests that take more than a few seconds",
     "requires_kicad: Tests that require KiCad CLI to be installed",
+    "real_netlist_export: Tests that install their own fake or real kicad-cli export",
     "performance: Performance benchmarking tests",
 ]
 asyncio_mode = "auto"

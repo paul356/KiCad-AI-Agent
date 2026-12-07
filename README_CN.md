@@ -162,25 +162,44 @@ PCM 安装时，请在 `...\3rdparty\plugins\com_github_paul356_kicad-ai-assista
 3. 进入 **Preferences → Plugins**，启用 **Enable KiCad API**。面板需要该 IPC 套接字来执行 **Reload PCB** 和 `update_pcb_from_schematic` 工具；未启用时这两项会失败，但直接编辑文件的功能仍然可用。本安装包未声明 IPC 运行时，因此 KiCad 不会提示启用，请手动开启。
 4. 依次点击 **Tools → External Plugins → Refresh Plugins**。
 5. 在插件列表中点击 **KiCad AI Assistant**，打开聊天面板。
-6. 进入 **Options → Settings**，输入你的 LLM API Key。
+6. 进入 **Server → Settings**，输入你的 LLM API Key。
 
 ## 插件配置
 
-插件配置文件路径：`~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+插件配置文件保存在 KiCad 用户配置目录下的 `kicad/<版本>/kcaa/` 中：
 
-所有设置均可通过插件面板的 **Options → Settings** 修改：
+- Linux：`~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- macOS：`~/Library/Preferences/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Windows：`%APPDATA%\kicad\10.0\kcaa\kicad_ai_assistant.json`
+
+该文件在首次保存设置对话框时才会创建，在此之前不存在属于正常现象。
+
+所有设置均可通过插件面板的 **Server → Settings** 修改：
 
 | 设置项 | 说明 | 默认值 |
 |--------|------|--------|
-| `llm_provider` | LLM 提供商：`openai`、`anthropic` 或 `custom` | `openai` |
-| `llm_api_key` | LLM API Key（以仅所有者可读权限存储） | *(空)* |
-| `llm_model` | 模型名称 | `gpt-4o` |
-| `llm_base_url` | 自定义接口地址（`llm_provider` 为 `custom` 时使用） | *(使用提供商默认值)* |
+| `llm_provider` | LLM 提供商：`openai`、`anthropic`、`ollama` 或 `bedrock` | `openai` |
+| `llm_api_key` | LLM API Key（以仅所有者可读权限存储）。`llm_provider` 为 `bedrock` 时，这里是作为 bearer token 使用的 Bedrock API key | *(空)* |
+| `llm_model` | 模型名称。`llm_provider` 为 `bedrock` 时填模型或 inference-profile id —— 较新的 Claude 模型要用跨区域 profile 形式，例如 `us.anthropic.claude-opus-5-5`（把 `us.` 换成你所在的区域） | `gpt-4o` |
+| `llm_base_url` | 自定义接口地址（覆盖提供商默认地址） | *(使用提供商默认值)* |
+| `llm_aws_region` | Bedrock 端点使用的 AWS region（同时用于 SigV4 签名） | `us-east-1` |
+| `llm_aws_access_key_id` | AWS access key id —— 同时设置它和 secret 即改用 SigV4，不再使用 Bedrock API key | *(空)* |
+| `llm_aws_secret_access_key` | SigV4 鉴权用的 AWS secret access key | *(空)* |
+| `llm_aws_session_token` | 临时 AWS 凭证的可选 STS session token | *(空)* |
 | `server_port` | 内置 MCP 服务器固定端口（`0` = 自动选择） | `0` |
 | `mcp_tool_timeout_seconds` | MCP 工具调用的单次超时（秒）；超过后本轮对话以明确的超时错误结束。重启插件后生效 | `300` |
 | `show_tool_log` | 默认显示工具调用日志面板 | `true` |
 | `llm_context_tokens` | LLM 上下文窗口总 token 数 | `128000` |
 | `llm_compact_threshold` | 上下文使用率超过此比例时触发压缩 | `0.70` |
+
+### Amazon Bedrock
+
+Bedrock 请求走原生 Bedrock Runtime 的 `InvokeModel` API（而不是 OpenAI 兼容端点——后者只服务非 Claude 模型），使用 Anthropic Messages 格式。鉴权方式自动选择：
+
+- **Bedrock API key** —— AWS 凭证字段留空，把 key 填入 `llm_api_key`；它作为 bearer token 发送。
+- **AWS SigV4** —— 设置 `llm_aws_access_key_id` + `llm_aws_secret_access_key`（可选 `llm_aws_session_token`）；请求将按配置的 `llm_aws_region` 进行 SigV4 签名。
+
+请使用账号/区域中已启用的模型 id —— 跨区域 inference-profile id 通常最省心，例如 `us.anthropic.claude-opus-5-5`，或带版本号的 id 如 `us.anthropic.claude-sonnet-4-5-20250929-v1:0`。可用 `aws bedrock list-inference-profiles --region <region>` 列出可用项。响应会以单块形式流式显示在聊天面板中，因为 Bedrock 的流式传输采用二进制分帧，插件的传输层不会解码。
 
 ## 独立 MCP 服务器
 
@@ -211,7 +230,7 @@ kcaa
 - **PCB 同步** — 通过 KiCad IPC 接口触发"从原理图更新 PCB"操作
 - **PCB 摆放** — 查询、移动、旋转、翻转、对齐、等间距分布封装；定义或清除板框
 - **设计规则** — 查看和修改板级设计规则、网络类以及自定义 DRC 规则
-- **DRC** — 直接从插件运行设计规则检查
+- **DRC** — 从插件打开 KiCad 的 DRC 对话框；检查结果显示在 KiCad 中
 - **上下文管理** — 当 LLM 上下文接近上限时自动压缩历史消息
 - **会话管理** — 保存、恢复、重置当前会话；保存快照以便回退修改
 - **技能系统** — 通过用户可定义的 Markdown 技能文件，为 LLM 提供按需工作流指导
@@ -262,7 +281,7 @@ kcaa
 | `place_symbol_relative` | 相对于已有元件放置符号 |
 | `remove_symbol_from_schematic` | 按位号删除已放置的符号 |
 | `move_component` | 移动/旋转已放置的元件 |
-| `set_symbol_property` | 设置已放置符号的属性字段 |
+| `set_symbol_property` | 设置已放置符号的属性字段和 DNP/BOM/板级/仿真标志 |
 | `update_schematic_symbol_pin` | 修改原理图缓存 `lib_symbols` 中的引脚编号和/或引脚名称 |
 | `update_schematic_symbol_from_library` | 从符号库刷新原理图缓存 `lib_symbols` 中的符号定义（图形、引脚、单元子符号和定义属性；已放置元件保留自身字段） |
 | `rename_symbol` | 重命名已放置符号的位号 |
@@ -272,7 +291,9 @@ kcaa
 | `connect_points_with_wire` | 在两点之间智能正交布线 |
 | `connect_pins_with_wire` | 用导线连接两个引脚 |
 | `delete_wire_from_schematic` | 按端点删除导线段 |
-| `add_label_to_schematic` | 添加局部网络标签 |
+| `delete_junctions_from_schematic` | 按坐标删除连接点（junction） |
+| `prune_orphan_junctions` | 删除没有引脚或标签连接、且最多只有一条导线或总线经过的孤立连接点 |
+| `add_label_to_schematic` | 在指定位置添加局部、全局或层次网络标签；justify 随角度自动设置 |
 | `list_labels_in_schematic` | 列出所有局部网络标签 |
 | `delete_label_from_schematic` | 删除网络标签 |
 | `add_no_connect` | 在引脚坐标处添加不连接（no-connect）标志 |
@@ -357,6 +378,8 @@ kcaa
 | `add_board_outline_arc` | 向板框添加圆弧 |
 | `set_board_outline_rect` | 设置矩形板框（支持圆角） |
 | `set_footprint_property` | 设置封装的属性字段 |
+| `get_footprint_text` | 读取封装文本字段的字号、笔画宽、位置、角度、对齐、层和可见性 |
+| `set_footprint_text` | 设置封装文本字段的字号、笔画宽、位置、角度、对齐或可见性 |
 | `add_footprints_to_pcb` | 从封装库批量导入封装并按焊盘逐一指定网络后放到板上 |
 | `remove_footprints_from_pcb` | 按位号从板上删除封装（支持批量） |
 | `update_pcb_from_schematic` | 通过 KiCad IPC 触发"从原理图更新 PCB" |
@@ -455,12 +478,9 @@ kcaa/
 ├── run_tests.py             # 测试运行脚本
 ├── kcaa/                    # MCP 服务器包
 │   ├── server.py            # 服务器初始化和工具注册
-│   ├── config.py            # 配置和 KiCad 路径检测
 │   ├── context.py           # 请求上下文管理
 │   ├── tools/               # 所有 MCP 工具实现
-│   ├── resources/           # MCP 资源处理器
-│   ├── prompts/             # MCP 提示词模板
-│   └── utils/               # 工具函数
+│   └── utils/               # 工具函数（config.py：Config 单例与 KiCad 路径）
 ├── kicad_plugin/            # KiCad 动作插件
 │   ├── __init__.py          # 插件入口（KiCadAIPlugin）
 │   ├── server_manager.py    # 启动/停止 kcaa 子进程
@@ -495,7 +515,7 @@ kcaa/
 - 这是当前 KiCad IPC 接口的已知限制。请使用 **File → Reload** 或按 **Ctrl+Z / Ctrl+Y** 触发原理图编辑器刷新。
 
 **LLM API 报错：**
-- 在 **Options → Settings** 中确认 API Key 填写正确。
+- 在 **Server → Settings** 中确认 API Key 填写正确。
 - 检查 `llm_model` 是否为所选提供商支持的有效模型名称。
 
 ## 贡献指南

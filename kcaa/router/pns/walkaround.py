@@ -27,6 +27,8 @@ import math
 
 from shapely.geometry import LineString, Point, Polygon
 
+from kcaa.utils.cancellation import CancelToken, check_cancel
+
 _EPS = 1e-9
 
 
@@ -72,6 +74,20 @@ def _classify(pos: tuple[float, float], polygon: Polygon) -> int:
     return 1
 
 
+def _strictly_inside(pos: tuple[float, float], polygon: Polygon) -> bool:
+    """True only when ``pos`` is inside the hull and not on its edge.
+
+    ``Polygon.contains`` already excludes exact boundary points, but a
+    point that is *meant* to sit on the edge can land a few ulps inside
+    after the hull is buffered (the route's own terminal pad sits exactly
+    on the neighbourhood clearance envelope).  Treating that as inside
+    would send ``walkaround_line`` down the end-projection path and make
+    it return a polyline that never reaches the requested endpoint.
+    """
+    pt = Point(pos[0], pos[1])
+    return polygon.contains(pt) and polygon.boundary.distance(pt) >= _EPS
+
+
 def _ring_points(polygon: Polygon, cw: bool) -> list[tuple[float, float]]:
     """Hull vertices in traversal order (KiCad stores hulls CW; ``cw``
     selects the traversal direction: True = clockwise, False = CCW).
@@ -94,6 +110,7 @@ def walkaround_line(
     path: Sequence[tuple[float, float]],
     hull: Polygon,
     cw: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Walk ``path`` around ``hull``, returning the new polyline.
 
@@ -105,7 +122,7 @@ def walkaround_line(
         raise WalkFailure("path has fewer than two points")
 
     p_first = path[0]
-    if hull.contains(Point(*p_first)):
+    if _strictly_inside(p_first, hull):
         raise WalkFailure("start point lies inside the obstacle hull")
 
     # Intersections of the path with the hull boundary, in path order.
@@ -154,8 +171,20 @@ def walkaround_line(
     else:
         raise WalkFailure(f"unsupported intersection type {inter.geom_type!r}")
 
+    # Shapely can miss the boundary crossing when a path terminal lies on
+    # the hull edge within float noise (a buffered edge lands a few ulps
+    # short, so a point meant to be ON_EDGE is classified just outside
+    # and the crossing is not reported).  The traversal then walks the
+    # ring without an exit and reports "looped back".  Snap a terminal
+    # that is within tolerance of the boundary onto it as an intersection
+    # so the ring is split and the shared vertex is ON_EDGE.
+    for _pe in (path[0], path[-1]):
+        if boundary.distance(Point(*_pe)) <= 1e-7 and not any(_near(_pe, ip) for ip in ips):
+            ips.append(_pe)
+
     # Split the path at every intersection so hull/path vertices coincide
     # there (KiCad: pnew.Split / hnew.Split).  We rebuild the polyline.
+    check_cancel(cancel, "walkaround")
     pnew: list[tuple[float, float]] = []
     for p in path:
         pnew.append(p)
@@ -186,6 +215,8 @@ def walkaround_line(
 
     # Path adjacency (both directions).
     for i in range(len(vertices) - 1):
+        if i % 256 == 0:
+            check_cancel(cancel, "walkaround")
         vertices[i].neighbours.append(vertices[i + 1])
     for i in range(1, len(vertices)):
         vertices[i].neighbours.append(vertices[i - 1])
@@ -219,7 +250,7 @@ def walkaround_line(
         if v._type is None:
             v._type = _classify(v.pos, hull)
 
-    in_last = hull.contains(Point(*path[-1]))
+    in_last = _strictly_inside(path[-1], hull)
     last_point = path[-1]
 
     start = vertices[0]

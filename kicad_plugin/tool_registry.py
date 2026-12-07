@@ -21,6 +21,11 @@ class ToolPolicy:
     auto_snapshot: bool = False
     track_snapshot: bool = False
     mark_dirty: bool = False
+    # Argument name that, when truthy, makes the call read-only in effect:
+    # snapshotting, dirty marking and stale-result annotation are skipped.
+    # An absent argument counts as truthy — the tool's own default is a
+    # dry run; only an explicit false enables the side effects.
+    dry_run_arg: str | None = None
     clear_dirty_paths_arg: str | None = None
     # Optional hook run *after* the MCP tool returns, on the plugin side.
     # Receives the MCP result dict; returns the (possibly modified) result.
@@ -187,6 +192,19 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
+    "delete_junctions_from_schematic": ToolPolicy(
+        kind="file_mutation",
+        path_arg="schematic_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "prune_orphan_junctions": ToolPolicy(
+        kind="file_mutation",
+        path_arg="schematic_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
     # PCB library/index tools
     "add_footprints_to_pcb": ToolPolicy(
         kind="file_mutation",
@@ -220,6 +238,7 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "get_board_info": ToolPolicy(kind="query"),
     "list_footprints": ToolPolicy(kind="query"),
     "get_footprint": ToolPolicy(kind="query"),
+    "get_footprint_text": ToolPolicy(kind="query"),
     "list_nets": ToolPolicy(kind="query"),
     "get_ratsnest": ToolPolicy(kind="query"),
     "score_placement": ToolPolicy(kind="query"),
@@ -239,6 +258,12 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         mark_dirty=True,
     ),
     "set_footprint_property": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "set_footprint_text": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
         auto_snapshot=True,

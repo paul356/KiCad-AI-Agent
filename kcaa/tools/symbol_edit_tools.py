@@ -38,6 +38,7 @@ from kcaa.utils.symbol_geometry import (
     BBox,
     compute_unit_bboxes,
     lib_bbox_to_world,
+    lib_point_to_world,
     union_bboxes,
 )
 from kcaa.utils.symbol_index_manager import SymbolIndexManager, _project_dir_of
@@ -1121,16 +1122,18 @@ def _do_add_symbol(
 def _placed_world_bbox(
     lib_sym_raw: list,
     placements: list[tuple[int, float, float, int, str | None]],
+    style: int = 1,
 ) -> dict | None:
     """Compute the world-space body bbox covering one or more placed units.
 
     Each placement is ``(unit, x, y, rotation_deg, mirror)`` where mirror is
-    ``"x"``, ``"y"`` or ``None``. Returns a ``{min_x, min_y, max_x, max_y,
-    width, height}`` dict in mm with +Y down, or ``None`` if the lib symbol
-    has no drawable geometry.
+    ``"x"``, ``"y"`` or ``None``. *style* selects the library body style
+    (``1`` = normal, ``2`` = De Morgan). Returns a
+    ``{min_x, min_y, max_x, max_y, width, height}`` dict in mm with +Y down,
+    or ``None`` if the lib symbol has no drawable geometry.
     """
     try:
-        unit_bbs = compute_unit_bboxes(lib_sym_raw)
+        unit_bbs = compute_unit_bboxes(lib_sym_raw, style=style)
     except Exception:
         return None
     if not unit_bbs:
@@ -1569,10 +1572,13 @@ def _get_property_at(prop_children: list) -> tuple[float, float, int]:
     return 0.0, 0.0, 0
 
 
-# Base field offsets at rotation=0, derived from KiCad's native auto-placement
-# output (R1 example: ref at +2.54,-1.27 and value at +2.54,+1.27 from center).
-_BASE_REF_OFFSET: tuple[float, float] = (2.54, -1.27)
-_BASE_VAL_OFFSET: tuple[float, float] = (2.54, 1.27)
+# KiCad keeps Reference/Value horizontal and places them above the symbol
+# body at every placement rotation.  FIELD_GAP is calibrated against KiCad 10's
+# field auto-placer on a real 78-symbol project: Reference sits 2.6 mm above
+# the top edge of the pin-inclusive world bbox, and Value sits 2.4 mm below
+# Reference.  Both constants live here so future calibration stays in one place.
+FIELD_GAP: float = 2.6
+_FIELD_VALUE_PITCH: float = 2.4
 
 # Properties that are conventionally visible on the schematic canvas.
 # Footprint, Datasheet, Description, and all custom properties (MPN,
@@ -1582,10 +1588,31 @@ _STANDARD_VISIBLE_PROPERTIES: frozenset[str] = frozenset({"Reference", "Value"})
 
 
 def _rotate_offset(dx: float, dy: float, angle_deg: int) -> tuple[float, float]:
-    """Rotate a 2-D offset by angle_deg degrees (CCW positive, KiCad convention)."""
+    """Rotate a 2-D offset in the lib/mathematical frame (Y-up, CCW positive).
+
+    This is *not* the schematic world frame: world coordinates are Y-down, so
+    callers rotating a world-space offset must use :func:`_rotate_world_offset`.
+    """
     rad = math.radians(angle_deg)
     c, s = math.cos(rad), math.sin(rad)
     return round(dx * c - dy * s, 4), round(dx * s + dy * c, 4)
+
+
+def _rotate_world_offset(dx: float, dy: float, angle_deg: int) -> tuple[float, float]:
+    """Rotate a world/schematic offset (Y-down) CCW on screen by *angle_deg*."""
+    return _rotate_offset(dx, dy, -angle_deg)
+
+
+def _placement_at_value(old_at: list, new_x: float, new_y: float, new_rot: float) -> list:
+    """Build a placed symbol's ``at`` value, preserving an unchanged angle atom.
+
+    Keeping ``old_at[2]`` verbatim avoids rewriting ``90`` as ``90.0`` (or
+    re-adding an omitted zero angle) when the rotation did not change.
+    """
+    old_rot = float(old_at[2]) if len(old_at) > 2 else 0.0
+    if float(new_rot) == old_rot:
+        return [new_x, new_y, *old_at[2:]]
+    return [new_x, new_y, new_rot]
 
 
 def _build_property(
@@ -1642,6 +1669,210 @@ def _build_property(
     return node
 
 
+def _property_name(prop_node: list) -> str | None:
+    """Return a property node's name atom as text (handles ``private``)."""
+    index = 1
+    if (
+        len(prop_node) > 1
+        and isinstance(prop_node[1], sexpdata.Symbol)
+        and prop_node[1].value() == "private"
+    ):
+        index = 2
+    if index >= len(prop_node):
+        return None
+    atom = prop_node[index]
+    return atom.value() if isinstance(atom, sexpdata.Symbol) else str(atom)
+
+
+def _property_node_by_name(sym_raw: list, name: str) -> list | None:
+    """Return the direct ``(property ...)`` child of *sym_raw* named *name*.
+
+    Placed symbols always store the name as the first atom after the tag;
+    library properties may carry a literal ``private`` marker before it.
+    """
+    for child in sym_raw:
+        if not (
+            isinstance(child, list)
+            and len(child) >= 2
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "property"
+        ):
+            continue
+        if _property_name(child) == name:
+            return child
+    return None
+
+
+def _set_property_at(prop_node: list, x: float, y: float, rotation: int = 0) -> None:
+    """Set a property node's ``(at x y rotation)`` child in place."""
+    for sub in prop_node[2:]:
+        if (
+            isinstance(sub, list)
+            and len(sub) >= 3
+            and isinstance(sub[0], sexpdata.Symbol)
+            and sub[0].value() == "at"
+        ):
+            sub[1] = round(float(x), 4)
+            sub[2] = round(float(y), 4)
+            if len(sub) > 3:
+                sub[3] = rotation
+            else:
+                sub.append(rotation)
+            return
+    # No `(at ...)` node: field grammar puts it before effects, after the
+    # name/value atoms (and the optional `private` marker).
+    prefix = 2
+    if isinstance(prop_node[1], sexpdata.Symbol) and prop_node[1].value() == "private":
+        prefix = 3
+    prop_node.insert(
+        prefix, [sexpdata.Symbol("at"), round(float(x), 4), round(float(y), 4), rotation]
+    )
+
+
+def _clear_property_horizontal_justify(prop_node: list) -> None:
+    """Drop ``left``/``right`` from a property's ``(justify ...)`` flags.
+
+    KiCad's auto-placed Reference/Value are horizontally centred, which the
+    file expresses by omitting the horizontal flag.  Vertical flags (and
+    ``mirror``) are preserved.
+    """
+    for sub in prop_node:
+        if not (
+            isinstance(sub, list)
+            and len(sub) >= 2
+            and isinstance(sub[0], sexpdata.Symbol)
+            and sub[0].value() == "effects"
+        ):
+            continue
+        for index, effect in enumerate(sub):
+            if not (
+                isinstance(effect, list)
+                and len(effect) >= 1
+                and isinstance(effect[0], sexpdata.Symbol)
+                and effect[0].value() == "justify"
+            ):
+                continue
+            kept = [
+                token
+                for token in effect[1:]
+                if not (isinstance(token, sexpdata.Symbol) and token.value() in ("left", "right"))
+            ]
+            if kept:
+                effect[:] = [effect[0], *kept]
+            else:
+                del sub[index]
+            return
+
+
+def _place_symbol_fields(
+    sym_node: list,
+    lib_sym_raw: list,
+    rotation: int,
+    anchor: tuple[float, float],
+    unit: int = 1,
+    mirror: str | None = None,
+    body_style: int = 1,
+) -> None:
+    """Reposition Reference/Value above the rotated body, KiCad style.
+
+    The fields stay horizontal (angle ``0``) at every rotation.  Reference is
+    centred on the body's world-space X centre and sits ``FIELD_GAP`` above
+    the body's top edge; Value is ``_FIELD_VALUE_PITCH`` below Reference.
+    Both lose any horizontal ``justify`` flag so KiCad renders them centred.
+
+    *lib_sym_raw* is the library ``(symbol ...)`` node for *sym_node*'s
+    ``lib_id``; *anchor* is the member's world position, *unit* selects the
+    body to measure (multi-unit symbols place one body per unit), and
+    *body_style* selects the normal (1) or De Morgan (2) body.
+    """
+    anchor_x, anchor_y = float(anchor[0]), float(anchor[1])
+    bbox = _placed_world_bbox(
+        lib_sym_raw,
+        [(int(unit), anchor_x, anchor_y, int(round(rotation)), mirror)],
+        style=body_style,
+    )
+    if bbox is not None:
+        center_x = (float(bbox["min_x"]) + float(bbox["max_x"])) / 2.0
+        body_top = float(bbox["min_y"])
+    else:
+        # No drawable geometry: fall back to the anchor so the labels still
+        # sit above rather than at the old stale offset.
+        center_x = anchor_x
+        body_top = anchor_y
+    ref_y = body_top - FIELD_GAP
+    val_y = ref_y + _FIELD_VALUE_PITCH
+    for name, field_y in (("Reference", ref_y), ("Value", val_y)):
+        node = _property_node_by_name(sym_node, name)
+        if node is None:
+            continue
+        _set_property_at(node, center_x, field_y, 0)
+        _clear_property_horizontal_justify(node)
+
+
+def _reposition_symbol_fields(
+    raw_tree: list,
+    *,
+    old_x: float,
+    old_y: float,
+    old_rot: float,
+    new_x: float,
+    new_y: float,
+    new_rot: float,
+    lib_sym_raw: list,
+    unit: int,
+    body_style: int,
+    mirror: str | None = None,
+    reflow_fields: bool = True,
+) -> None:
+    """Move a placed symbol's fields to its new anchor and rotation.
+
+    Non-Reference/Value fields keep their offset from the anchor: they are
+    translated by ``(new - old)`` and, when the rotation changes, rotated in
+    the world frame by ``(new_rot - old_rot)``.  Reference/Value are re-placed
+    from the new body bbox when *reflow_fields* is true (the default);
+    otherwise they are translated like the other fields (pure moves keep the
+    old translate-only behaviour).
+    """
+    rotation_delta = (float(new_rot) - float(old_rot)) % 360.0
+    for child in raw_tree:
+        if not (
+            isinstance(child, list)
+            and len(child) >= 2
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "property"
+        ):
+            continue
+        prop_name = _property_name(child)
+        if reflow_fields and prop_name in ("Reference", "Value"):
+            continue
+        for sub in child[2:]:
+            if (
+                isinstance(sub, list)
+                and len(sub) >= 3
+                and isinstance(sub[0], sexpdata.Symbol)
+                and sub[0].value() == "at"
+            ):
+                rel_x = float(sub[1]) - float(old_x)
+                rel_y = float(sub[2]) - float(old_y)
+                if rotation_delta:
+                    rx, ry = _rotate_world_offset(rel_x, rel_y, rotation_delta)
+                else:
+                    rx, ry = rel_x, rel_y
+                sub[1] = round(float(new_x) + rx, 4)
+                sub[2] = round(float(new_y) + ry, 4)
+                break
+    if reflow_fields:
+        _place_symbol_fields(
+            raw_tree,
+            lib_sym_raw,
+            int(round(float(new_rot))),
+            (float(new_x), float(new_y)),
+            unit,
+            mirror,
+            body_style,
+        )
+
+
 def _build_placed_symbol(
     lib_id_str: str,
     x: float,
@@ -1654,6 +1885,7 @@ def _build_placed_symbol(
     project_name: str,
     lib_sym_raw: list,
     fields_autoplaced: bool = True,
+    body_style: int = 1,
 ) -> list:
     """
     Build the raw sexpdata list for one placed (symbol ...) entry.
@@ -1669,18 +1901,13 @@ def _build_placed_symbol(
     sch_uuid     : schematic top-level UUID (without leading "/")
     project_name : project name from .kicad_pro stem
     lib_sym_raw  : raw lib symbol list from extract_lib_symbol_raw()
+    body_style   : library body style (1 = normal, 2 = De Morgan)
     """
     sym_uuid = str(uuid.uuid4())
 
     # Collect library properties and build the Reference / Value entries first,
     # then the remaining properties.
     lib_props = _collect_lib_properties(lib_sym_raw)
-
-    # Compute Reference / Value positions using rotation-based base offsets.
-    # These match KiCad's native auto-placement style: fields appear beside the
-    # symbol body rather than overlapping it, regardless of placement rotation.
-    ref_dx, ref_dy = _rotate_offset(*_BASE_REF_OFFSET, rotation)
-    val_dx, val_dy = _rotate_offset(*_BASE_VAL_OFFSET, rotation)
 
     # Collect extra properties (Footprint, Datasheet, Description …),
     # rotating their library-relative offsets by the placement rotation.
@@ -1697,13 +1924,13 @@ def _build_placed_symbol(
         ):
             continue
         prop_x, prop_y, prop_rot = _get_property_at(parsed.tail)
-        pdx, pdy = _rotate_offset(prop_x, prop_y, rotation)
+        world_x, world_y = lib_point_to_world(prop_x, prop_y, x, y, rotation)
         extra_props.append(
             _build_property(
                 pname,
                 parsed.value,
-                x + pdx,
-                y + pdy,
+                world_x,
+                world_y,
                 prop_rot,
                 hide=parsed.is_private or (pname not in _STANDARD_VISIBLE_PROPERTIES),
                 do_not_autoplace=not fields_autoplaced,
@@ -1720,6 +1947,7 @@ def _build_placed_symbol(
         [sexpdata.Symbol("lib_id"), lib_id_str],
         [sexpdata.Symbol("at"), x, y, rotation],
         [sexpdata.Symbol("unit"), unit],
+        *([[sexpdata.Symbol("body_style"), body_style]] if body_style != 1 else []),
         [sexpdata.Symbol("exclude_from_sim"), sexpdata.Symbol("no")],
         [sexpdata.Symbol("in_bom"), sexpdata.Symbol("yes")],
         [sexpdata.Symbol("on_board"), sexpdata.Symbol("yes")],
@@ -1733,10 +1961,9 @@ def _build_placed_symbol(
         _build_property(
             "Reference",
             reference,
-            x + ref_dx,
-            y + ref_dy,
+            x,
+            y,
             0,
-            justify="left",
             do_not_autoplace=not fields_autoplaced,
             hide=reference.startswith("#"),
             private=False,
@@ -1744,10 +1971,9 @@ def _build_placed_symbol(
         _build_property(
             "Value",
             value,
-            x + val_dx,
-            y + val_dy,
+            x,
+            y,
             0,
-            justify="left",
             do_not_autoplace=not fields_autoplaced,
             private=False,
         ),
@@ -1782,6 +2008,11 @@ def _build_placed_symbol(
         ]
     )
 
+    # Position Reference/Value from the rotated body bbox rather than a
+    # constant offset; KiCad keeps the text horizontal and centred above the
+    # body at every placement rotation.
+    _place_symbol_fields(entry, lib_sym_raw, rotation, (x, y), unit, body_style=body_style)
+
     return entry
 
 
@@ -1803,6 +2034,144 @@ def _find_property_by_name(sym: Any, name: str) -> Any | None:
     except AttributeError:
         pass
     return None
+
+
+# Boolean flags KiCad stores as direct ``(flag yes|no)`` children of a placed
+# ``(symbol ...)``.  kicad-skip does not model them as properties, so they are
+# read and written through the raw s-expression tree.  ``_SYMBOL_FLAG_ORDER``
+# is the order KiCad itself emits (``in_pos_files`` is a position-only
+# neighbour used to place new flags, never inserted or rewritten).
+_SYMBOL_FLAG_NAMES: tuple[str, ...] = ("exclude_from_sim", "in_bom", "on_board", "dnp")
+_SYMBOL_FLAG_NAME_SET: frozenset[str] = frozenset(_SYMBOL_FLAG_NAMES)
+_SYMBOL_FLAG_ORDER: tuple[str, ...] = (
+    "exclude_from_sim",
+    "in_bom",
+    "on_board",
+    "in_pos_files",
+    "dnp",
+)
+_FLAG_TRUE_VALUES: frozenset[str] = frozenset({"yes", "true", "1"})
+_FLAG_FALSE_VALUES: frozenset[str] = frozenset({"no", "false", "0"})
+
+
+def _find_symbol_flag_nodes(raw_tree: list, name: str) -> list[list]:
+    """Return every direct ``(name ...)`` child of *raw_tree*."""
+    return [
+        child
+        for child in raw_tree
+        if (
+            isinstance(child, list)
+            and child
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == name
+        )
+    ]
+
+
+def _find_symbol_flag_node(raw_tree: list, name: str) -> list | None:
+    """Return the first direct ``(name ...)`` child of *raw_tree*, if present."""
+    nodes = _find_symbol_flag_nodes(raw_tree, name)
+    return nodes[0] if nodes else None
+
+
+def _read_symbol_flag(sym: Any, name: str) -> bool | None:
+    """Read a placed symbol's boolean flag from its raw tree.
+
+    Returns ``None`` when the node is absent or its value is not one of
+    KiCad's recognised true/false atoms.
+    """
+    try:
+        raw_tree = sym._pv._tree
+    except AttributeError:
+        return None
+    node = _find_symbol_flag_node(raw_tree, name)
+    if node is None or len(node) < 2:
+        return None
+    atom = node[1]
+    text = atom.value() if isinstance(atom, sexpdata.Symbol) else str(atom)
+    text = text.strip().lower()
+    if text in _FLAG_TRUE_VALUES:
+        return True
+    if text in _FLAG_FALSE_VALUES:
+        return False
+    return None
+
+
+def _flag_anchor_index(raw_tree: list) -> int:
+    """Fallback index for a new flag with no flag neighbour to order against.
+
+    Prefers directly before ``fields_autoplaced`` / ``uuid``, then before the
+    first ``property`` / ``pin`` / ``instances`` child, and finally appends.
+    """
+    for anchors in (("fields_autoplaced", "uuid"), ("property", "pin", "instances")):
+        for index, child in enumerate(raw_tree):
+            if (
+                isinstance(child, list)
+                and child
+                and isinstance(child[0], sexpdata.Symbol)
+                and child[0].value() in anchors
+            ):
+                return index
+    return len(raw_tree)
+
+
+def _flag_insert_index(raw_tree: list, name: str) -> int:
+    """Return the index at which a missing *name* flag belongs.
+
+    Uses the canonical flag order so a new flag lands before the first flag
+    that sorts after it (or directly after the last flag that sorts before
+    it), regardless of where the other flags currently sit.
+    """
+    rank = _SYMBOL_FLAG_ORDER.index(name)
+    ranks: list[tuple[int, int]] = []
+    for index, child in enumerate(raw_tree):
+        if isinstance(child, list) and child and isinstance(child[0], sexpdata.Symbol):
+            tag = child[0].value()
+            if tag in _SYMBOL_FLAG_ORDER:
+                ranks.append((index, _SYMBOL_FLAG_ORDER.index(tag)))
+    for index, child_rank in ranks:
+        if child_rank > rank:
+            return index
+    for index, child_rank in reversed(ranks):
+        if child_rank <= rank:
+            return index + 1
+    return _flag_anchor_index(raw_tree)
+
+
+def _apply_symbol_flags(sym: Any, attributes: dict[str, bool]) -> None:
+    """Set boolean flags on *sym*'s raw tree, updating or inserting nodes.
+
+    Duplicate nodes with the same flag name are collapsed before anything is
+    written, regardless of whether that flag is requested here.  The last
+    node is kept (and its value left untouched) because KiCad resolves
+    duplicates last-wins: keeping the last one preserves the value that was
+    effective before this tool touched the file.  Requested flags are then
+    normalised to exactly ``(name yes|no)`` and missing flags are inserted in
+    canonical order.
+    """
+    raw_tree = sym._pv._tree
+    for name in _SYMBOL_FLAG_NAMES:
+        nodes = _find_symbol_flag_nodes(raw_tree, name)
+        if len(nodes) > 1:
+            removed = nodes[:-1]
+            raw_tree[:] = [
+                child for child in raw_tree if not any(child is extra for extra in removed)
+            ]
+    missing: list[str] = []
+    for name in _SYMBOL_FLAG_NAMES:
+        if name not in attributes:
+            continue
+        nodes = _find_symbol_flag_nodes(raw_tree, name)
+        if not nodes:
+            missing.append(name)
+            continue
+        atom = sexpdata.Symbol("yes" if attributes[name] else "no")
+        nodes[0][:] = [sexpdata.Symbol(name), atom]
+    for name in missing:
+        raw_tree.insert(
+            _flag_insert_index(raw_tree, name),
+            [sexpdata.Symbol(name), sexpdata.Symbol("yes" if attributes[name] else "no")],
+        )
 
 
 def _get_extends_base_name(lib_sym_raw: list) -> str | None:
@@ -3768,12 +4137,18 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             y: Y placement coordinate in mm (will be aligned to 1.27 mm / 50-mil grid).
             rotation: Rotation in degrees; must be 0, 90, 180, or 270.
             value: Override for the Value property. Defaults to symbol_name.
-            fields_autoplaced: When True (default) the placed symbol is marked
-                ``(fields_autoplaced yes)`` so KiCad will automatically
-                re-flow the Reference/Value field positions when the
-                schematic is opened.  Set to False to suppress the flag,
-                keeping the field positions fixed at the coordinates
-                computed by this tool.
+            fields_autoplaced: When True (default) the placed symbol node is
+                written with ``(fields_autoplaced yes)``, recording that the
+                Reference/Value positions came from an autoplace pass.  When
+                False the node is omitted and every property of the placed
+                symbol carries ``(do_not_autoplace yes)``.  Either way the
+                field coordinates are computed and written here (Reference
+                ``FIELD_GAP`` = 2.6 mm above the pin-inclusive world bbox,
+                Value a further 2.4 mm below the Reference, i.e. 0.2 mm
+                above the bbox top); opening the schematic in KiCad does
+                not reposition them — positions are recomputed only when the
+                symbol is moved/rotated or autoplace is triggered again, and
+                ``do_not_autoplace`` opts a field out of that pass.
 
         Returns:
             dict with keys: success (bool), reference_assigned, lib_id,
@@ -3921,12 +4296,12 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         # Look up anchor's world bbox via netlist extraction. The netlist keeps
         # bboxes per unit; fuse them for the anchor's occupied region.
         try:
-            from kcaa.utils.netlist_parser import component_body_bbox, extract_netlist
+            from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
 
-            netlist = extract_netlist(schematic_path)
+            # Geometry only: the anchor bbox never reads net membership.
+            comps = SchematicParser(schematic_path).parse_geometry().get("components", {}) or {}
         except Exception as exc:
-            return {"error": f"Failed to read schematic netlist: {exc}"}
-        comps = netlist.get("components", {}) or {}
+            return {"error": f"Failed to read schematic geometry: {exc}"}
         anchor = comps.get(anchor_reference)
         if anchor is None:
             return {"error": f"Anchor reference {anchor_reference!r} not found"}
@@ -4548,49 +4923,70 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         items: list[dict[str, Any]],
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Set or add a property on placed schematic components.
+        """Set or add a property and/or the KiCad boolean flags on placed
+        schematic components.
 
-        Each *items* entry carries its own ``(property_name,
-        property_value)`` pair; all entries are applied in one parse + one
-        save (single ``.bak``).  If the property already exists on a
-        component it is updated in-place; otherwise a new property is
-        created by cloning the existing ``Value`` property entry and
-        renaming it.  The operation is applied to every unit that shares
-        the given reference designator.
+        Each *items* entry carries either a ``(property_name,
+        property_value)`` pair, an ``attributes`` mapping, or both; all
+        entries are applied in one parse + one save (single ``.bak``).  If
+        the property already exists on a component it is updated in-place;
+        otherwise a new property is created by cloning the existing
+        ``Value`` property entry and renaming it.  ``attributes`` sets the
+        placed symbol's ``exclude_from_sim``, ``in_bom``, ``on_board`` and
+        ``dnp`` flags, updating an existing flag node or inserting a missing
+        one (flags not named in ``attributes`` are left untouched).  The
+        operation is applied to every unit that shares the given reference
+        designator.
 
         Partial-apply: an item whose reference cannot be found keeps its
         own error in ``results`` while the remaining items are still
         applied and saved.  Duplicate references, empty items, or unknown
-        item fields are rejected up front.
+        item fields are rejected up front.  ``attributes`` must be a
+        non-empty dict whose keys come from the four flag names and whose
+        values are real Python bools; a ``property_name`` equal to a flag
+        name is rejected (flags are not properties).
 
         Args:
             schematic_path: Absolute path to the target .kicad_sch file.
             items: List of per-component specs, e.g. ``[{"reference":
                 "R1", "property_name": "Value", "property_value": "22k"},
                 {"reference": "U3", "property_name": "MPN",
-                "property_value": "RC0402FR-0710KL"}]``.  Keys:
+                "property_value": "RC0402FR-0710KL"},
+                {"reference": "R2", "attributes": {"dnp": True,
+                "in_bom": False}}]``.  Keys:
                 ``reference`` (str, required, unique), ``property_name``
-                (str, required), ``property_value`` (str, required; an
-                empty string is a valid value and is permitted).
+                (str, required with ``property_value``), ``property_value``
+                (str, required with ``property_name``; an empty string is a
+                valid value), ``attributes`` (optional non-empty dict with
+                any subset of the four flag names as keys and bools as
+                values).  An entry must carry at least one of the property
+                pair or ``attributes``.
 
         Returns:
             dict with keys: success (bool — every target applied),
             results (list of per-reference dicts: {reference, success,
             units_updated, units_where_updated, units_where_added,
-            action} or {reference, error}), count, applied_count,
-            failure_count, file_modified, backup_path.
+            attributes_applied, action} or {reference, error}), count,
+            applied_count, failure_count, file_modified, backup_path.
+            ``units_where_updated`` / ``units_where_added`` count property
+            writes only; ``attributes_applied`` lists the flags written
+            (sorted) and ``action`` is ``"attributes"`` when only flags were
+            requested.
         """
         if not schematic_path.endswith(".kicad_sch"):
             return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
         if not os.path.isfile(schematic_path):
             return {"error": f"Schematic file not found: {schematic_path!r}"}
-        _ITEM_KEYS = {"reference", "property_name", "property_value"}
+        _ITEM_KEYS = {"reference", "property_name", "property_value", "attributes"}
         if not items:
             return {"error": "items must not be empty"}
         for item in items:
             if not isinstance(item, dict):
                 return {
-                    "error": "each item must be a dict with reference, property_name, property_value"
+                    "error": (
+                        "each item must be a dict with reference and either "
+                        "property_name/property_value or attributes"
+                    )
                 }
             unknown = set(item) - _ITEM_KEYS
             if unknown:
@@ -4600,10 +4996,53 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             ref = item.get("reference")
             if not isinstance(ref, str) or not ref:
                 return {"error": "items must not contain empty or missing references"}
-            if not isinstance(item.get("property_name"), str) or not item["property_name"]:
-                return {"error": "items must contain a non-empty property_name"}
-            if not isinstance(item.get("property_value"), str):
-                return {"error": "items must contain a string property_value"}
+
+            has_name = "property_name" in item
+            has_value = "property_value" in item
+            if has_name != has_value:
+                return {"error": "items must provide property_name and property_value together"}
+            has_property = has_name and has_value
+            if has_property:
+                if not isinstance(item["property_name"], str) or not item["property_name"]:
+                    return {"error": "items must contain a non-empty property_name"}
+                if not isinstance(item["property_value"], str):
+                    return {"error": "items must contain a string property_value"}
+                if item["property_name"] in _SYMBOL_FLAG_NAME_SET:
+                    return {
+                        "error": (
+                            f"property_name {item['property_name']!r} is a symbol flag, "
+                            "not a property; use the attributes field instead"
+                        )
+                    }
+
+            has_attributes = "attributes" in item
+            if has_attributes:
+                attributes = item["attributes"]
+                if not isinstance(attributes, dict):
+                    return {"error": "attributes must be a dict"}
+                if not attributes:
+                    return {"error": "attributes must not be empty"}
+                unknown_attributes = set(attributes) - _SYMBOL_FLAG_NAME_SET
+                if unknown_attributes:
+                    return {
+                        "error": (
+                            f"Unknown attributes: {sorted(unknown_attributes)}. "
+                            f"Valid: {sorted(_SYMBOL_FLAG_NAME_SET)}"
+                        )
+                    }
+                for attr_name, attr_value in attributes.items():
+                    if not isinstance(attr_value, bool):
+                        return {
+                            "error": (
+                                f"attributes[{attr_name!r}] must be a bool, "
+                                f"got {type(attr_value).__name__}"
+                            )
+                        }
+
+            if not has_property and not has_attributes:
+                return {
+                    "error": "each item must contain property_name/property_value or attributes"
+                }
         refs = [item["reference"] for item in items]
         if len(set(refs)) != len(refs):
             return {"error": "items must not contain duplicate references"}
@@ -4615,8 +5054,13 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
 
         try:
 
-            def apply_one(ref: str, name: str, value: str) -> dict[str, Any]:
-                """Apply the property to every unit sharing *ref*."""
+            def apply_one(
+                ref: str,
+                name: str | None,
+                value: str | None,
+                attributes: dict[str, bool] | None,
+            ) -> dict[str, Any]:
+                """Apply the property and/or flags to every unit sharing *ref*."""
                 units: list[Any] = []
                 try:
                     for sym in sch.symbol:
@@ -4634,40 +5078,48 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 updated_count = 0
                 added_count = 0
                 for sym in units:
-                    existing = _find_property_by_name(sym, name)
-                    if existing is not None:
-                        existing.value = value
-                        updated_count += 1
-                    else:
-                        # Clone the Value property to create a new entry with
-                        # the correct structure (at, effects), then rename
-                        # and set it.
-                        new_prop = sym.property.Value.clone()
-                        new_prop.name = name
-                        new_prop.value = value
-                        # Non-standard properties are hidden by default in
-                        # KiCad (only Reference and Value are visible on the
-                        # canvas).  Inject (hide yes) into the effects node of
-                        # the cloned property when needed.
-                        if name not in _STANDARD_VISIBLE_PROPERTIES:
-                            raw_tree = new_prop._pv._tree
-                            for child in raw_tree:
-                                if (
-                                    isinstance(child, list)
-                                    and len(child) >= 1
-                                    and isinstance(child[0], sexpdata.Symbol)
-                                    and child[0].value() == "effects"
-                                ):
-                                    child.append([sexpdata.Symbol("hide"), sexpdata.Symbol("yes")])
-                                    break
-                        added_count += 1
+                    if name is not None:
+                        existing = _find_property_by_name(sym, name)
+                        if existing is not None:
+                            existing.value = value
+                            updated_count += 1
+                        else:
+                            # Clone the Value property to create a new entry with
+                            # the correct structure (at, effects), then rename
+                            # and set it.
+                            new_prop = sym.property.Value.clone()
+                            new_prop.name = name
+                            new_prop.value = value
+                            # Non-standard properties are hidden by default in
+                            # KiCad (only Reference and Value are visible on the
+                            # canvas).  Inject (hide yes) into the effects node of
+                            # the cloned property when needed.
+                            if name not in _STANDARD_VISIBLE_PROPERTIES:
+                                raw_tree = new_prop._pv._tree
+                                for child in raw_tree:
+                                    if (
+                                        isinstance(child, list)
+                                        and len(child) >= 1
+                                        and isinstance(child[0], sexpdata.Symbol)
+                                        and child[0].value() == "effects"
+                                    ):
+                                        child.append(
+                                            [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]
+                                        )
+                                        break
+                            added_count += 1
+                    if attributes:
+                        _apply_symbol_flags(sym, attributes)
 
-                if added_count > 0 and updated_count > 0:
-                    action = "mixed"
-                elif added_count > 0:
-                    action = "added"
+                if name is not None:
+                    if added_count > 0 and updated_count > 0:
+                        action = "mixed"
+                    elif added_count > 0:
+                        action = "added"
+                    else:
+                        action = "updated"
                 else:
-                    action = "updated"
+                    action = "attributes"
 
                 return {
                     "success": True,
@@ -4675,6 +5127,7 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                     "units_updated": len(units),
                     "units_where_updated": updated_count,
                     "units_where_added": added_count,
+                    "attributes_applied": sorted(attributes) if attributes else [],
                     "action": action,
                 }
 
@@ -4682,7 +5135,14 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             for item in items:
                 ref = item["reference"]
                 try:
-                    results.append(apply_one(ref, item["property_name"], item["property_value"]))
+                    results.append(
+                        apply_one(
+                            ref,
+                            item.get("property_name"),
+                            item.get("property_value"),
+                            item.get("attributes"),
+                        )
+                    )
                 except Exception as exc:
                     log.warning("set_symbol_property: reference %r failed: %s", ref, exc)
                     results.append({"error": f"{ref}: {exc}", "reference": ref})
@@ -4698,7 +5158,12 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 sch = safe_schematic(schematic_path)
                 for r, item in zip(results, items):
                     if r.get("success"):
-                        apply_one(item["reference"], item["property_name"], item["property_value"])
+                        apply_one(
+                            item["reference"],
+                            item.get("property_name"),
+                            item.get("property_value"),
+                            item.get("attributes"),
+                        )
 
             if applied_count > 0:
                 try:
@@ -4876,7 +5341,13 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         Returns every ``(property ...)`` entry found on the first unit of the
         component identified by *reference*.  All units of a multi-unit
         symbol share the same property list, so reading from the first unit
-        is sufficient.
+        is sufficient.  The placed symbol's boolean flags are reported
+        separately in ``attributes`` (``exclude_from_sim``, ``in_bom``,
+        ``on_board``, ``dnp``; ``true``/``false``, or ``null`` when the node
+        is missing or its value is not recognised).  They are not
+        ``(property ...)`` entries, so they never appear in ``properties``;
+        like the property list they are read from the first unit, and all
+        units of a multi-unit symbol should agree on them.
 
         Args:
             schematic_path: Absolute path to the target .kicad_sch file.
@@ -4886,7 +5357,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         Returns:
             dict with keys: success (bool — every component found),
             results (list of per-component dicts: {success, reference,
-            properties (list of {name (str), value (str)})}, or
+            properties (list of {name (str), value (str)}), attributes
+            (dict of the four flag names → bool or None)}, or
             {reference, error} for components not found), count,
             failure_count.
         """
@@ -4942,6 +5414,10 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 "success": True,
                 "reference": ref,
                 "properties": properties,
+                "attributes": {
+                    flag_name: _read_symbol_flag(first_unit, flag_name)
+                    for flag_name in _SYMBOL_FLAG_NAMES
+                },
             }
 
         try:
@@ -5236,10 +5712,12 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 try:
                     from kcaa.tools.placement_helpers import _find_free_area_impl
                     from kcaa.tools.sheet_tools import _has_position_conflict
-                    from kcaa.utils.netlist_parser import component_body_bbox, extract_netlist
+                    from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
 
-                    netlist = extract_netlist(schematic_path)
-                    comp_info = (netlist.get("components") or {}).get(reference)
+                    # Geometry only: the overlap guard never reads net membership.
+                    comp_info = (
+                        SchematicParser(schematic_path).parse_geometry().get("components") or {}
+                    ).get(reference)
                     bb_d = component_body_bbox(comp_info) if comp_info else None
                     if bb_d:
                         bbox_w = float(bb_d["max_x"]) - float(bb_d["min_x"])
@@ -5338,19 +5816,22 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
 
             for sym in units:
                 at = sym.at.value
-                old_x = at[0]
-                old_y = at[1]
+                old_x = float(at[0])
+                old_y = float(at[1])
                 new_x = old_x + delta_x
                 new_y = old_y + delta_y
                 old_rot = at[2] if len(at) > 2 else 0
                 new_rot = (old_rot + rotation) % 360 if rotation is not None else old_rot
-                dx = new_x - old_x
-                dy = new_y - old_y
-                sym.at.value = [new_x, new_y, new_rot]
-                # Shift every property's (at x y rot) by the same delta so
-                # Reference/Value and other field labels move with the symbol.
-                # Also ensure fields_autoplaced is set so KiCad's GUI knows
-                # to reflow fields if the user manually opens the file.
+                rotation_delta = float(rotation) if rotation is not None else 0.0
+                sym.at.value = _placement_at_value(at, new_x, new_y, new_rot)
+                # Translate every property, and when the symbol rotates,
+                # rotate the non-Reference/Value offsets around the anchor so
+                # those fields stay attached to their side of the body.
+                # Reference/Value are repositioned from the rotated body bbox
+                # below, matching KiCad's horizontal, centred-above placement.
+                # Also ensure fields_autoplaced is set so KiCad keeps the
+                # fields flagged as auto-placed for later move/rotate
+                # autoplace.
                 try:
                     raw_tree = sym._pv._tree
                     fa_found = False
@@ -5359,23 +5840,10 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                             isinstance(child, list)
                             and len(child) >= 2
                             and isinstance(child[0], sexpdata.Symbol)
+                            and child[0].value() == "fields_autoplaced"
                         ):
-                            tag = child[0].value()
-                            if tag == "fields_autoplaced":
-                                child[1] = sexpdata.Symbol("yes")
-                                fa_found = True
-                            elif tag == "property":
-                                # Shift the (at px py rot) sub-node
-                                for sub in child[2:]:
-                                    if (
-                                        isinstance(sub, list)
-                                        and len(sub) >= 3
-                                        and isinstance(sub[0], sexpdata.Symbol)
-                                        and sub[0].value() == "at"
-                                    ):
-                                        sub[1] = round(float(sub[1]) + dx, 4)
-                                        sub[2] = round(float(sub[2]) + dy, 4)
-                                        break
+                            child[1] = sexpdata.Symbol("yes")
+                            fa_found = True
                     if not fa_found:
                         fa_node = [sexpdata.Symbol("fields_autoplaced"), sexpdata.Symbol("yes")]
                         uuid_idx = next(
@@ -5390,6 +5858,30 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                             len(raw_tree),
                         )
                         raw_tree.insert(uuid_idx, fa_node)
+
+                    unit_no, body_style = _raw_placement_unit_style(raw_tree)
+                    try:
+                        mv = sym.mirror.value
+                        mirror_val = mv.value() if hasattr(mv, "value") else mv
+                    except AttributeError:
+                        mirror_val = None
+                    lib_raw = (
+                        _cached_lib_symbol_raw(sch, sym.lib_id.value) if rotation_delta else None
+                    )
+                    _reposition_symbol_fields(
+                        raw_tree,
+                        old_x=old_x,
+                        old_y=old_y,
+                        old_rot=old_rot,
+                        new_x=new_x,
+                        new_y=new_y,
+                        new_rot=new_rot,
+                        lib_sym_raw=lib_raw if lib_raw is not None else [],
+                        unit=unit_no,
+                        body_style=body_style,
+                        mirror=mirror_val,
+                        reflow_fields=bool(rotation_delta),
+                    )
                 except Exception:
                     log.debug(
                         "Failed to insert field_autoplace node, symbol position still applied"
@@ -5429,7 +5921,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                         except AttributeError:
                             mirror_val = None
                         placements.append((unit_no, float(at[0]), float(at[1]), rot, mirror_val))
-                    body_bbox = _placed_world_bbox(lib_raw, placements)
+                    body_style = _raw_placement_unit_style(units[0]._pv._tree)[1]
+                    body_bbox = _placed_world_bbox(lib_raw, placements, style=body_style)
             except Exception:
                 body_bbox = None
             position_adjusted = overlap_adjusted or grid_snapped
@@ -5511,12 +6004,19 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         except Exception as exc:
             return {"error": f"Failed to open schematic: {exc}"}
 
+        # KiCad draws label text to the right of the anchor at 0/90 and to the
+        # left at 180/270; local labels additionally carry "bottom".
+        justify = "right" if angle in (180, 270) else "left"
         shape_value: str | None = None
         try:
             if label_type == "local":
                 lbl = sch.label.new()
                 lbl.value = text
                 lbl.at.value = [x, y, angle]
+                lbl.effects.justify.value = [
+                    sexpdata.Symbol(justify),
+                    sexpdata.Symbol("bottom"),
+                ]
             elif label_type == "global":
                 try:
                     lbl = sch.global_label.new()
@@ -5527,6 +6027,7 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 lbl.value = text
                 lbl.at.value = [x, y, angle]
                 lbl.shape.value = shape
+                lbl.effects.justify.value = sexpdata.Symbol(justify)
                 shape_value = shape
             else:
                 hier_tmpl = [
@@ -5537,7 +6038,7 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                     [
                         sexpdata.Symbol("effects"),
                         [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
-                        [sexpdata.Symbol("justify"), sexpdata.Symbol("left")],
+                        [sexpdata.Symbol("justify"), sexpdata.Symbol(justify)],
                     ],
                     [sexpdata.Symbol("uuid"), sexpdata.Symbol(str(uuid.uuid4()))],
                 ]

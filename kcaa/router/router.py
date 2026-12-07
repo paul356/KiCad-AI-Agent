@@ -92,7 +92,14 @@ from kcaa.router.route_engine import (
 )
 from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.router.visibility_graph import RouteNode
-from kcaa.router.world_model import Obstacle, _get_net, build_world_model
+from kcaa.router.world_model import (
+    Obstacle,
+    WorldModel,
+    _footprint_ref,
+    _get_net,
+    build_world_model,
+)
+from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -100,7 +107,26 @@ logger = logging.getLogger(__name__)
 
 
 class RouteFailure(RuntimeError):
-    """Raised when no valid route can be found."""
+    """Raised when no valid route can be found.
+
+    ``last_path`` carries the polyline the engine/router had at the
+    failure point (the failed audit's geometry when the failure is a
+    post-adjustment DRC violation), so a caller can inspect *where* the
+    route died instead of only reading a message.  ``detail`` is an
+    optional free-form diagnostic bag (stage, displaced tracks, ...).
+    Nothing here is written to the board file on failure.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        last_path: Sequence[tuple[float, float]] | None = None,
+        detail: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.last_path = list(last_path) if last_path is not None else None
+        self.detail = detail
 
 
 class ProFileMissing(RuntimeError):
@@ -281,7 +307,12 @@ class RouteResult:
 # ---------------------------------------------------------------------------
 
 
-def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
+def auto_route_pair(
+    req: RouteRequest,
+    data: list | None = None,
+    *,
+    cancel: CancelToken | None = None,
+) -> RouteResult:
     """Connect pad ``req.pad_a`` on ``req.ref_a`` to pad ``req.pad_b`` on
     ``req.ref_b`` on the same net ``req.net``.
 
@@ -313,6 +344,13 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     first routing attempt that succeeds wins.  The per-candidate result
     is identical to what a single-pad request would produce.
 
+    *cancel* is an optional cooperative cancellation token.  When set,
+    the router raises :class:`~kcaa.utils.cancellation.RouteCancelled`
+    at the next checkpoint (candidate selection, world-model build,
+    A* expansion batches, walkaround iterations, shove rounds,
+    visibility-graph chunks).  ``None`` keeps the historical
+    behaviour and results unchanged.
+
     Returns:
         A :class:`RouteResult` containing the segments and (optionally) vias.
 
@@ -320,10 +358,12 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
         RouteFailure: If no path is found or inputs are invalid.  When
             every same-named candidate fails, the message aggregates
             each candidate's own failure.
+        RouteCancelled: If *cancel* was set at a checkpoint.
     """
     # A nested retry call carries the candidate resolved by the outer
     # frame; it must not re-enumerate (that would loop forever).
     if req.pad_b_override is None:
+        check_cancel(cancel, "candidate")
         data0 = data if data is not None else load_pcb(req.pcb_path)
         start_layer0, end_layer0 = _resolve_layers(data0, req)
         pad_a0 = _find_pad_center(data0, req.ref_a, req.pad_a, start_layer0)
@@ -333,13 +373,14 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
             failures: list[str] = []
             seen_msgs: set[str] = set()
             for cand in ranked:
+                check_cancel(cancel, "candidate")
                 center, size, net, layers, rot = cand
                 sub = replace(
                     req,
                     pad_b_override=(center, size, net, layers, rot),
                 )
                 try:
-                    return auto_route_pair(sub, data=data0)
+                    return auto_route_pair(sub, data=data0, cancel=cancel)
                 except RouteFailure as exc:
                     # One line per candidate: engine failure texts can
                     # run several sentences, and several candidates all
@@ -349,6 +390,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     if msg not in seen_msgs:
                         seen_msgs.add(msg)
                         failures.append(msg)
+                check_cancel(cancel, "candidate")
             raise RouteFailure(
                 f"None of the {len(ranked)} pads named {req.pad_b!r} on "
                 f"{req.ref_b} routed to {req.ref_a}/{req.pad_a}: " + " ; ".join(failures)
@@ -510,18 +552,45 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     # concept, not a hard copper boundary, and treating them as forbidden
     # forces pointless detours around parts.  Start/end footprints would be
     # excluded anyway, but we skip the whole footprint layer.
-    model = build_world_model(
-        req.pcb_path,
-        net_filter=req.net,
-        # Same tree the geometry lookups above use: identical content by
-        # construction (the file is not written during routing) and it
-        # keeps the multi-candidate retry at one board parse total.
-        data=data,
-    )
+    #
+    # World model.  PNS (walkaround + shove) needs two views:
+    # * ``model`` (route view) keeps the exact old ``net_filter=req.net``
+    #   semantics -- route-net copper is absent so the route may touch it;
+    # * ``same_net_fixed`` is that route-net copper.  A track *shoved* by
+    #   this route is foreign to it and must keep DRC clearance, so the PNS
+    #   stages receive it as fixed copper (see run_leg / the single-layer
+    #   branch).
+    # One unfiltered build supplies both (split in memory), avoiding a
+    # second full build per route and per multi-pad retry.  A* never shoves,
+    # so it skips the route-net view entirely and keeps the cheaper filtered
+    # build (no per-obstacle partition, no unfiltered geometry for route-net
+    # copper).
+    check_cancel(cancel, "world-model")
+    if req.algorithm == "pns":
+        model_all = build_world_model(
+            req.pcb_path,
+            # Same tree the geometry lookups above use: identical content by
+            # construction (the file is not written during routing) and it
+            # keeps the multi-candidate retry at one board parse total.
+            data=data,
+            cancel=cancel,
+        )
+        same_net_fixed: list[Obstacle] = [
+            o for o in model_all.obstacles if req.net is not None and o.net == req.net
+        ]
+        model = WorldModel(
+            obstacles=[o for o in model_all.obstacles if req.net is None or o.net != req.net],
+            board_bbox=model_all.board_bbox,
+            board_outline=model_all.board_outline,
+        )
+    else:
+        model = build_world_model(req.pcb_path, net_filter=req.net, data=data, cancel=cancel)
+        same_net_fixed = []
+    check_cancel(cancel, "world-model")
 
     # Shrink obstacles by half the trace width (so the track is centered on
     # the line) and inflate by clearance. Remaining: forbidden region.
-    buffered = _inflate_obstacles(model.obstacles, width / 2.0 + clearance)
+    buffered = _inflate_obstacles(model.obstacles, width / 2.0 + clearance, cancel=cancel)
 
     # Group inflated obstacles by layer for multi-layer routing.
     routing_layers = _routing_layers(req, start_layer, end_layer)
@@ -603,7 +672,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     # terminal layers so the track can start/end at their centres.
     pad_half = width / 2.0 + clearance
     _sn_shapes: list = []
-    _same_net = _same_net_pad_polygons(data, req.net)
+    _same_net = _same_net_pad_polygons(data, req.net, cancel=cancel)
     _end_a_bbox = _endpoint_union_bbox(_same_net, req.ref_a, req.pad_a, pad_a_xy)
     _end_b_bbox = _endpoint_union_bbox(_same_net, req.ref_b, req.pad_b, pad_b_xy)
     for poly, players, _ref, _pname, center in _same_net:
@@ -633,6 +702,8 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     layers=frozenset({layer}),
                     net=req.net,
                     kind="pad",
+                    ref=_ref,
+                    name=_pname,
                 )
             )
 
@@ -661,6 +732,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     _x0, _y0, _x1, _y1 = route_bbox
     _grew = True
     while _grew:
+        check_cancel(cancel, "world-model")
         _grew = False
         for _o in buffered:
             if not (_routing & _o.layers):
@@ -745,7 +817,9 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
             # pads), so without this the via search would happily drop a via
             # on a finger pad.
             via_forbidden: list = []
-            for poly, _players, _ref, _pname, _center in _same_net_pad_polygons(data, req.net):
+            for poly, _players, _ref, _pname, _center in _same_net_pad_polygons(
+                data, req.net, cancel=cancel
+            ):
                 via_forbidden.append(poly)
             ml_result = multi_layer_a_star(
                 obstacles_by_layer,
@@ -760,6 +834,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 via_forbidden_zones=via_forbidden or None,
                 turn_penalty=req.turn_penalty,
                 fence_bbox=model.board_bbox,
+                cancel=cancel,
             )
             if ml_result.path is None:
                 # Dump the failure state so the blockage can be inspected.
@@ -817,7 +892,9 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 _dump_viz(f"{prefix}-1-pad-replace", pts, _pad_viz, obs, route_bbox)
 
                 # Simplify -> shortcut -> snap45.
-                pts = _postprocess_layer_segment(pts, obs, route_bbox, grid_res, prefix, _pad_viz)
+                pts = _postprocess_layer_segment(
+                    pts, obs, route_bbox, grid_res, prefix, _pad_viz, cancel=cancel
+                )
 
                 # Align endpoint to pad centre (start/end segments only).
                 if is_first and pad_a_size is not None:
@@ -853,6 +930,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     _pad_viz,
                     obs,
                     route_bbox,
+                    cancel=cancel,
                 )
 
                 for x, y in pts:
@@ -868,6 +946,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 via_drill_mm=via_drill,
                 _obstacles=buffered,
                 _pad_rects=_pad_rects or None,
+                cancel=cancel,
             )
             segs = [s for s in segs if abs(s.x1 - s.x2) > 1e-6 or abs(s.y1 - s.y2) > 1e-6]
             _log_output_segments("final", segs)
@@ -896,6 +975,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 route_bbox=route_bbox,
                 turn_penalty=req.turn_penalty,
                 fence_bbox=model.board_bbox,
+                cancel=cancel,
             )
             if result.path is None:
                 _dump_viz("fail-astar", [], _pad_viz, layer_obstacles, route_bbox)
@@ -933,7 +1013,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
 
             # ---- Post-process: simplify -> shortcut -> snap45 ----
             best_path_pts = _postprocess_layer_segment(
-                best_path_pts, buffered, route_bbox, grid_res, "", _pad_viz
+                best_path_pts, buffered, route_bbox, grid_res, "", _pad_viz, cancel=cancel
             )
 
             # ---- Align path endpoints with exact pad centres ----
@@ -979,6 +1059,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 _pad_viz,
                 buffered,
                 route_bbox,
+                cancel=cancel,
             )
 
             path_nodes = path_to_nodes(best_path_pts, start_layer)
@@ -989,6 +1070,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 max_miter_mm=1.0,
                 _obstacles=buffered,
                 _pad_rects=_pad_rects or None,
+                cancel=cancel,
             )
             segs = [s for s in segs if abs(s.x1 - s.x2) > 1e-6 or abs(s.y1 - s.y2) > 1e-6]
             _log_output_segments("final", segs)
@@ -1050,6 +1132,12 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
         via_anchors: set[tuple[float, float]] = set()
         fillet_excluded: set[tuple[float, float]] = set()
 
+        # ``same_net_fixed`` (built once above, with the unfiltered world)
+        # is the route's own copper: same-net to the route, but hard copper
+        # for every *shoved* foreign track.  It covers pads -- including
+        # route endpoint pads, which are exempted from ``engine_obstacles``
+        # entirely -- plus route-net tracks and vias.
+
         def run_leg(
             start_pt: tuple[float, float],
             end_pt: tuple[float, float],
@@ -1079,6 +1167,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 layer,
                 pad_a_xy,
                 pad_b_xy,
+                cancel=cancel,
             )
             # Earlier legs' copper is fixed for the shove stage of this
             # leg (buffered by the route half-width, mirroring track
@@ -1104,6 +1193,12 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                         kind="via",
                     )
                 )
+            # Route-net copper (pads incl. endpoint pads, tracks, vias) is
+            # filtered out of ``engine_obstacles`` so the route may touch
+            # it; it is still real copper that every *shoved* foreign track
+            # must clear (the audit exempts same-net pairs, so the route
+            # line itself is unaffected).
+            extra_fixed.extend(o for o in same_net_fixed if layer in o.layers)
             try:
                 eng = route_engine(
                     start_pt,
@@ -1116,6 +1211,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     extra_fixed=extra_fixed,
                     net=req.net,
                     board_outline=model.board_outline,
+                    cancel=cancel,
                 )
             except PnsFailure as exc:
                 _dump_viz(
@@ -1136,7 +1232,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     f"{req.ref_b}/{req.pad_b} at {width}mm track width on layer "
                     f"{layer} (leg {li + 1}/{n_legs}): {exc}"
                 )
-                raise RouteFailure(msg) from exc
+                raise RouteFailure(msg, last_path=exc.last_path) from exc
             print(
                 f"  [route] PNS leg {li + 1}/{n_legs} on {layer}: "
                 f"{len(eng.path)} pts  shoved={len(eng.shoved_tracks)}"
@@ -1256,6 +1352,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 _pad_viz,
                 buffered,
                 route_bbox,
+                cancel=cancel,
             )
             # This leg's final geometry becomes fixed copper for the shove
             # stage of every later leg (see the extra_fixed block above).
@@ -1319,16 +1416,19 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                         layer,
                         pad_a_xy,
                         pad_b_xy,
+                        cancel=cancel,
                     )
 
                     # The hull set and audit are single-layer: only this
                     # layer's foreign-net displaced tracks may veto.
                     layer_moved = moved_pairs_for_layer(moved_pairs, layer, req.net)
+                    layer_extra = [o for o in same_net_fixed if layer in o.layers]
 
                     def audit_candidate(
                         cand: list[tuple[float, float]],
                         obstacles=run_obstacles,
                         moved=layer_moved,
+                        extra=layer_extra,
                     ) -> bool:
                         try:
                             _audit_final_copper(
@@ -1336,10 +1436,11 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                                 width=width,
                                 net=req.net,
                                 obstacles=obstacles,
-                                extra_fixed=(),
+                                extra_fixed=extra,
                                 moved_pairs=moved,
                                 orig_obstacle_ids=moved_origin_ids,
                                 clearance=clearance,
+                                cancel=cancel,
                             )
                         except PnsFailure:
                             return False
@@ -1352,10 +1453,12 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                             clearance,
                             width,
                             layer_moved,
+                            cancel=cancel,
                         ),
                         width,
                         board_limit=board_limit,
                         audit=audit_candidate,
+                        cancel=cancel,
                         anchors=anchors,
                         # A waypoint is an anchor, not just a tolerance
                         # circle: keep its projection as a vertex so the
@@ -1399,6 +1502,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 via_drill_mm=via_drill,
                 _obstacles=buffered,
                 _pad_rects=_pad_rects or None,
+                cancel=cancel,
             )
             segs = [s_ for s_ in segs if abs(s_.x1 - s_.x2) > 1e-6 or abs(s_.y1 - s_.y2) > 1e-6]
             # Per-leg assembly: legs with an intact rounded skeleton keep
@@ -1465,6 +1569,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                         layer,
                         pad_a_xy,
                         pad_b_xy,
+                        cancel=cancel,
                     )
                 return obstacles_cache[layer]
 
@@ -1655,7 +1760,10 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
             # DRC-validated through-via site.  The A* planner rejects
             # waypoints at entry.
             via_forbidden = [
-                poly for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(data, req.net)
+                poly
+                for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(
+                    data, req.net, cancel=cancel
+                )
             ]
             pending_pos = pad_a_xy
             pending_layer = start_layer
@@ -1721,6 +1829,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     start_layer,
                     pad_a_xy,
                     pad_b_xy,
+                    cancel=cancel,
                     # Cocircular chain = one continuous track; same-net
                     # pads (mid-chain pads included) are its connection
                     # targets, not obstacles.  Foreign net copper still
@@ -1810,6 +1919,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                                 pending_layer,
                                 pad_a_xy,
                                 pad_b_xy,
+                                cancel=cancel,
                             )
                             # Soft-anchor drift is a rounded-corner-mode
                             # feature: it frees the per-leg fillet arcs
@@ -1874,6 +1984,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                                 net=req.net,
                                 via_forbidden=via_forbidden,
                                 tol_mm=float(spec.get("tol_mm", 1.0)),
+                                cancel=cancel,
                             )
                         except RouteFailure as exc:
                             # No DRC-clean site: render the blocking copper
@@ -1938,7 +2049,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
             engine_obstacles: list[Obstacle] = [
                 o for o in model.obstacles if start_layer in o.layers
             ]
-            same_net_pads = _same_net_pad_polygons(data, req.net)
+            same_net_pads = _same_net_pad_polygons(data, req.net, cancel=cancel)
             end_a_bbox = _endpoint_union_bbox(same_net_pads, req.ref_a, req.pad_a, pad_a_xy)
             end_b_bbox = _endpoint_union_bbox(same_net_pads, req.ref_b, req.pad_b, pad_b_xy)
             for poly, players, _ref, _pname, _center in same_net_pads:
@@ -1956,9 +2067,15 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                             layers=frozenset({start_layer}),
                             net=req.net,
                             kind="pad",
+                            ref=_ref,
+                            name=_pname,
                         )
                     )
             # corner_mode fixed at entry: mitered45.
+            # Route-net copper (see ``same_net_fixed``): same-net to the
+            # route (the audit waives the route line against it) but hard
+            # copper for every shoved foreign track.
+            same_net_layer_fixed = [o for o in same_net_fixed if start_layer in o.layers]
             try:
                 eng = route_engine(
                     pad_a_xy,
@@ -1968,8 +2085,10 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     clearance=clearance,
                     corner_mode=corner_mode,
                     max_shove_depth=shove_depth,
+                    extra_fixed=same_net_layer_fixed,
                     net=req.net,
                     board_outline=model.board_outline,
+                    cancel=cancel,
                 )
             except PnsFailure as exc:
                 # Dump the failure PROCESS so the blockage can be
@@ -2016,7 +2135,8 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 raise RouteFailure(
                     f"No obstacle-avoiding path from {req.ref_a}/{req.pad_a} to "
                     f"{req.ref_b}/{req.pad_b} at {width}mm track width on layer "
-                    f"{start_layer}: {exc}"
+                    f"{start_layer}: {exc}",
+                    last_path=exc.last_path,
                 ) from exc
             print(
                 f"  [route] PNS: {len(eng.path)} pts"
@@ -2095,7 +2215,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 clearance,
                 req.net,
                 engine_obstacles,
-                [],
+                same_net_layer_fixed,
                 moved_pairs,
                 eng.orig_obstacle_ids,
                 req,
@@ -2103,6 +2223,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 _pad_viz,
                 buffered,
                 route_bbox,
+                cancel=cancel,
             )
 
             path_nodes = path_to_nodes(best_path_pts, start_layer)
@@ -2113,6 +2234,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 max_miter_mm=1.0,
                 _obstacles=buffered,
                 _pad_rects=_pad_rects or None,
+                cancel=cancel,
             )
             segs = [s for s in segs if abs(s.x1 - s.x2) > 1e-6 or abs(s.y1 - s.y2) > 1e-6]
 
@@ -2177,7 +2299,10 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
             layer_seq = _resolve_layer_sequence(start_layer, end_layer, req.via_pairs)
             n_trans = len(layer_seq) - 1
             via_forbidden = [
-                poly for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(data, req.net)
+                poly
+                for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(
+                    data, req.net, cancel=cancel
+                )
             ]
             via_positions = _pick_via_positions(
                 pcb_path=req.pcb_path,
@@ -2189,6 +2314,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 via_drill=via_drill,
                 clearance=clearance,
                 net=req.net,
+                cancel=cancel,
             )
             anchors = [pad_a_xy, *via_positions, pad_b_xy]
             via_anchors = set(anchors[1:-1])
@@ -2585,7 +2711,16 @@ def _subtract_pad_aabb(
     for o in obstacles:
         diff = o.shape.difference(pad_rect)
         if not diff.is_empty:
-            out.append(Obstacle(shape=diff, layers=o.layers, net=o.net, kind=o.kind, ref=o.ref))
+            out.append(
+                Obstacle(
+                    shape=diff,
+                    layers=o.layers,
+                    net=o.net,
+                    kind=o.kind,
+                    ref=o.ref,
+                    name=o.name,
+                )
+            )
     return out
 
 
@@ -2594,7 +2729,9 @@ def _subtract_pad_aabb(
 # ---------------------------------------------------------------------------
 
 
-def _inflate_obstacles(obstacles: list[Obstacle], delta: float) -> list[Obstacle]:
+def _inflate_obstacles(
+    obstacles: list[Obstacle], delta: float, *, cancel: CancelToken | None = None
+) -> list[Obstacle]:
     """Grow each obstacle's polygon by ``delta`` (negative shrinks it).
 
     Returns new Obstacle instances (shapely Polygon buffers are immutable).
@@ -2605,7 +2742,9 @@ def _inflate_obstacles(obstacles: list[Obstacle], delta: float) -> list[Obstacle
     if delta == 0:
         return list(obstacles)
     out: list[Obstacle] = []
-    for o in obstacles:
+    for i, o in enumerate(obstacles):
+        if i % 64 == 0:
+            check_cancel(cancel, "world-model")
         new_shape = o.shape.buffer(delta)
         if new_shape.is_empty:
             continue
@@ -2616,6 +2755,7 @@ def _inflate_obstacles(obstacles: list[Obstacle], delta: float) -> list[Obstacle
                 net=o.net,
                 kind=o.kind,
                 ref=o.ref,
+                name=o.name,
             )
         )
     return out
@@ -2633,6 +2773,7 @@ def _postprocess_layer_segment(
     grid_res: float,
     stage_prefix: str,
     pad_viz: list[tuple[str, tuple[float, float, float, float]]],
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Run simplify -> shortcut -> snap45 on a single layer's path.
 
@@ -2646,10 +2787,10 @@ def _postprocess_layer_segment(
     _log_path(f"{stage_prefix}simplify", pts)
     _dump_viz(f"{stage_prefix}2-simplify", pts, pad_viz, obstacles, route_bbox)
 
-    pts = shortcut_path(pts, obstacles, route_bbox, resolution=grid_res)
+    pts = shortcut_path(pts, obstacles, route_bbox, resolution=grid_res, cancel=cancel)
     _log_path(f"{stage_prefix}shortcut", pts)
     _dump_viz(f"{stage_prefix}3-shortcut", pts, pad_viz, obstacles, route_bbox)
-    pts = snap_to_45_path_safe(pts, obstacles, route_bbox, resolution=grid_res)
+    pts = snap_to_45_path_safe(pts, obstacles, route_bbox, resolution=grid_res, cancel=cancel)
     _log_path(f"{stage_prefix}snap45", pts)
     _dump_viz(f"{stage_prefix}4-snap45", pts, pad_viz, obstacles, route_bbox)
 
@@ -2788,6 +2929,8 @@ def _final_path_drc(
     pad_viz: list,
     buffered: list,
     route_bbox: tuple[float, float, float, float],
+    *,
+    cancel: CancelToken | None = None,
 ) -> None:
     """Audit the FINAL polyline — after every post-engine adjustment —
     against the world model.
@@ -2809,12 +2952,16 @@ def _final_path_drc(
             moved_pairs=moved_pairs,
             orig_obstacle_ids=orig_obstacle_ids,
             clearance=clearance,
+            terminal_pads=((req.ref_a, req.pad_a), (req.ref_b, req.pad_b)),
+            cancel=cancel,
         )
     except PnsFailure as exc:
         _dump_viz("fail-final-drc", pts, pad_viz, buffered, route_bbox)
         raise RouteFailure(
             f"Final DRC check failed for {req.ref_a}/{req.pad_a} -> "
-            f"{req.ref_b}/{req.pad_b} on {layer}: {exc}"
+            f"{req.ref_b}/{req.pad_b} on {layer}: {exc}",
+            last_path=list(pts),
+            detail={"stage": "final-drc", "layer": layer},
         ) from exc
 
 
@@ -3186,6 +3333,8 @@ def _pick_via_positions(
     via_drill: float,
     clearance: float,
     net: str,
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Pick one through-via position per layer transition.
 
@@ -3238,7 +3387,7 @@ def _pick_via_positions(
         for t in range(n_trans)
         for o in offsets
     ]
-    violations = check_vias(pcb_path, proposed)
+    violations = check_vias(pcb_path, proposed, cancel=cancel)
     hard = next((v for v in violations if v.index < 0), None)
     if hard is not None:
         # Project-level failure (missing/malformed .kicad_pro): check_vias
@@ -3284,6 +3433,7 @@ def _layer_engine_obstacles(
     pad_b_xy: tuple[float, float],
     *,
     include_same_net_pads: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[Obstacle]:
     """PNS obstacles for one leg: copper on ``layer`` plus same-net pads
     the route may transit on that layer (endpoint pads exempted on their
@@ -3298,7 +3448,7 @@ def _layer_engine_obstacles(
     engine_obstacles: list[Obstacle] = [o for o in model.obstacles if layer in o.layers]
     if not include_same_net_pads:
         return engine_obstacles
-    same_net_pads = _same_net_pad_polygons(data, req.net)
+    same_net_pads = _same_net_pad_polygons(data, req.net, cancel=cancel)
     end_a_bbox = _endpoint_union_bbox(same_net_pads, req.ref_a, req.pad_a, pad_a_xy)
     end_b_bbox = _endpoint_union_bbox(same_net_pads, req.ref_b, req.pad_b, pad_b_xy)
     for poly, players, p_ref, pname, center in same_net_pads:
@@ -3319,7 +3469,14 @@ def _layer_engine_obstacles(
         if is_end_a or is_end_b:
             continue  # the route terminates on this pad
         engine_obstacles.append(
-            Obstacle(shape=poly, layers=frozenset({layer}), net=req.net, kind="pad")
+            Obstacle(
+                shape=poly,
+                layers=frozenset({layer}),
+                net=req.net,
+                kind="pad",
+                ref=p_ref,
+                name=pname,
+            )
         )
     return engine_obstacles
 
@@ -3650,6 +3807,7 @@ def _pick_explicit_via_site(
     net: str,
     via_forbidden: list,
     tol_mm: float,
+    cancel: CancelToken | None = None,
 ) -> tuple[float, float]:
     """DRC-clean an explicit via anchor site.
 
@@ -3683,7 +3841,7 @@ def _pick_explicit_via_site(
         )
         for dx, dy in candidates
     ]
-    violations = check_vias(pcb_path, batch)
+    violations = check_vias(pcb_path, batch, cancel=cancel)
     bad = {v.index for v in violations}
     for idx, (dx, dy) in enumerate(candidates):
         if idx in bad:
@@ -4283,6 +4441,8 @@ def _rank_pad_candidates(
 def _same_net_pad_polygons(
     data: list,
     net: str,
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[object, frozenset[str], str, str, tuple[float, float]]]:
     """Return ``(world polygon, copper layers, ref, pad name, world center)``
     for every pad carrying ``net``.
@@ -4301,22 +4461,21 @@ def _same_net_pad_polygons(
     same-named pad.
     """
     out: list[tuple[object, frozenset[str], str, str, tuple[float, float]]] = []
+    pads = 0
     for item in data:
+        check_cancel(cancel, "world-model")
         if not _is_list(item) or str(item[0]) != "footprint":
             continue
         fp_x, fp_y, fp_rot = _node_at3(item)
-        ref = ""
-        for sub in item:
-            if (
-                _is_list(sub)
-                and str(sub[0]) == "property"
-                and len(sub) >= 3
-                and str(sub[1]) == "Reference"
-            ):
-                ref = _sym(sub[2])
+        # Footprint identity comes from the ``(property "Reference" ...)``
+        # node, the form KiCad 10 writes.
+        ref = _footprint_ref(item) or ""
         for sub in item:
             if not _is_list(sub) or str(sub[0]) != "pad":
                 continue
+            pads += 1
+            if pads % 64 == 0:
+                check_cancel(cancel, "world-model")
             if _get_net(sub) != net:
                 continue
             if len(sub) > 2 and str(sub[2]) == "np_thru_hole":

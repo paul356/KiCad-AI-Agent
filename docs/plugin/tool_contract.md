@@ -40,8 +40,8 @@
 | `remove_footprints_from_library` | `pcb_library_tools` | Remove named footprints from an existing footprint library |
 | `delete_footprint_library` | `pcb_library_tools` | Delete an **empty** footprint library (directory + table entry + index) |
 | `remove_symbol_from_schematic` | `symbol_edit_tools` | Remove one or more components by reference designator |
-| `set_symbol_property` | `symbol_edit_tools` | Set or create a named property (e.g. `Value`, `Footprint`) on a component |
-| `list_symbol_properties` | `symbol_edit_tools` | Return all properties for a component |
+| `set_symbol_property` | `symbol_edit_tools` | Set or create a named property and/or the DNP, BOM, board and simulation flags on one or more components (batch, partial-apply) |
+| `list_symbol_properties` | `symbol_edit_tools` | Return all properties and the DNP/BOM/board/simulation flags for one or more components (batch) |
 | `delete_symbol_property` | `symbol_edit_tools` | Delete a named property from a component |
 | `move_component` | `symbol_edit_tools` | Move a component to new coordinates, optionally changing rotation |
 | `add_label_to_schematic` | `symbol_edit_tools` | Place a net label at specific coordinates |
@@ -50,6 +50,8 @@
 | `connect_pins_with_wire` | `wire_edit_tools` | Connect two component pins automatically, resolving their schematic positions |
 | `connect_points_with_wire` | `wire_edit_tools` | Draw an orthogonal wire between two raw coordinates, placing a junction at an existing wire endpoint or on a wire's interior (splitting the wire there) |
 | `delete_wire_from_schematic` | `wire_edit_tools` | Remove a wire segment matching given start/end coordinates |
+| `delete_junctions_from_schematic` | `wire_edit_tools` | Remove junction dots matching given coordinates |
+| `prune_orphan_junctions` | `wire_edit_tools` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
 
 ---
 
@@ -108,11 +110,48 @@ A typical LLM editing session follows this pattern:
   },
   "power_nets": [{"name": "GND", "pin_count": 6}],
   "signal_nets": [{"name": "SDA", "pin_count": 3}],
-  "floating_nets": [{"net": "Net-(R2-Pad1)", "description": "..."}]
+  "floating_nets": [{"net": "unconnected-(R2-Pad1)", "description": "..."}]
 }
 ```
 
 `direction` is the wire-exit direction in screen coordinates: `"right"`, `"down"`, `"left"`, or `"up"`.
+
+**Net membership and names are KiCad's.** They come from
+`kicad-cli sch export netlist --format kicadsexpr`, joined on
+`(reference, pin number)` — never on coordinates. The s-expression pass in
+the same call supplies only geometry: unit placement, pin world `x`/`y` and
+`direction`, `body_bbox`, `wires`, `buses`, labels, junctions, and power
+symbols. Names are used verbatim, with no translation layer:
+`/MID` for a local label, `unconnected-(R1-Pad1)` for an unconnected pin,
+sheet-path-qualified names in hierarchical designs. Repeated calls on an
+unchanged design reuse a small in-process export cache keyed on the root
+sheet, every recursively referenced sub-sheet (found through the
+`Sheetfile`, `Sheet file` or `Sheet_File` property) and the owning project
+file. Each is stat'ed as `(mtime_ns, size, inode)`; only a stat-visible
+change to one of them invalidates the cache (an in-place rewrite that keeps
+size, `mtime_ns` and inode identical is not detected). `Sheetfile` values
+are decoded with the escape set KiCad's writer emits — `\"`, `\\`, `\n`,
+`\r` — so legal names containing quotes, newlines or carriage returns are
+included. Other sequences (`\t`, octal, `\xNN`) only appear in
+hand-edited or third-party files and are left untouched. A backslash is
+treated as a path separator, as it does in KiCad; a filename containing a
+literal backslash therefore cannot be referenced (KiCad itself cannot load
+it). `${...}` paths are not expanded, matching the KiCad 10.0.6 CLI. A
+working `kicad-cli` is required —
+without one the tool returns
+`{"success": false, "error": "kicad-cli not found; set KICAD_APP_PATH or install KiCad"}`
+and never falls back to a geometry-derived netlist. Only nets with at least
+one node on the requested sheet are returned; nets entirely inside
+sub-sheets are omitted, so `net_count` is sheet-local.
+
+**Power-name matching uses the sheet-local leaf.** `analysis.power_nets`
+compares the part after the last `/` with `startswith` over `VCC`, `VDD`,
+`GND`, `+5V`, `+3V3` and `+12V`, so `/GND`, `/Sheet1/GND`, `GND_SENSE` and
+`+3V3_FILTER` are power nets while `VSS` is not (it remains a signal net).
+`pattern_recognition.identify_filters` uses the same leaf with the exact
+set `GND`/`AGND`/`DGND`/`VSS` to decide a capacitor is grounded, so a
+sheet-local `/Sheet1/GND` counts as ground. The net names themselves are
+never rewritten.
 
 Components are nested per unit: `units` is keyed by unit number, and each
 unit carries its own `position` (anchor), `body_bbox` (world-space
@@ -126,11 +165,14 @@ Sub-sheets appear as ordinary components with `type: "sheet"`. Their
 sheet-pin shape `{num, number, name, x, y, net}`: there is no `electrical`
 or `direction` key (`pin["direction"]` raises `KeyError`), and
 `num == number == name ==` the sheet-pin name — sheet pins are addressed
-by name, never `REF.N`. `net` is added by this tool and follows the same
-untraced-pin rule (a `#`-prefixed sheet reference or a pin with an empty
-name gives `null`); otherwise it is a string: an attached label names the
-net, except that a power-net pin name (`GND`, `VCC`, `VDD`, `VSS`, `VEE`)
-takes precedence, and with nothing attached the sheet-pin name is used.
+by name, never `REF.N`. KiCad's netlist export contains component pins
+only — sheet symbols are not components — so a sub-sheet pin's `net` is
+`null` (unless its reference happens to name an exported component).
+
+Junction dots, wire crossings and bus geometry are still reported by the
+geometry pass, but they do not decide connectivity: KiCad does, and its
+`nets` are copied verbatim. `include_wire_topology` names wires from the
+geometric point table derived from those same KiCad nets.
 
 `move_component` takes **deltas** (x/y shifts in mm, rotation increment)
 and accepts a `unit` number to move/rotate one unit individually
@@ -250,11 +292,23 @@ All tools in this group write a backup to `<schematic_path>.bak` before saving.
 - `x`, `y` (`float`) — placement coordinates in mm; snapped to 1.27 mm grid.
 - `rotation` (`int`) — `0`, `90`, `180`, or `270`.
 - `value` (`str | None`) — overrides the `Value` property; defaults to `symbol_name`.
-- `fields_autoplaced` (`bool`) — when `True`, KiCad will reflow field positions on next open.
+- `fields_autoplaced` (`bool`) — when `True` (the default) the placed symbol node gets
+  `(fields_autoplaced yes)`; when `False` the node is omitted and every property of the
+  placed symbol carries `(do_not_autoplace yes)`.  The Reference/Value coordinates are
+  computed and written by the tool either way: `FIELD_GAP = 2.6` mm above the
+  pin-inclusive world bbox for Reference, and Value a further `2.4` mm below the
+  Reference (`_FIELD_VALUE_PITCH`), i.e. 0.2 mm above the bbox top.  The flag records
+  that those positions came from an autoplace pass; it does **not** make KiCad reflow
+  fields when the schematic is opened — a schematic with `(fields_autoplaced yes)` and a
+  Reference deliberately at `(at 200 200 90)` kept that position through a KiCad 10.0.6
+  load + save, which only added fields such as `(do_not_autoplace no)` and
+  `(body_style 1)`.  The editor recomputes field positions only when the symbol is
+  moved/rotated or autoplace is triggered again, and `do_not_autoplace` opts an
+  individual field out of that recomputation.
 
-**Success response:** `{"success": true, "reference": "R3", "units_placed": 1, "position": {"x": ..., "y": ...}}`
+**Success response:** `{"success": true, "reference_assigned": "R3", "units_added": 1, "position": {"x": ..., "y": ...}}`
 
-**Failure response:** `{"success": false, "error": "<message>"}`
+**Failure response:** validation failures return `{"error": "<message>"}`; an unexpected exception during the write returns `{"success": false, "error": "<message>"}`.
 
 ---
 
@@ -488,23 +542,27 @@ set_symbol_property(schematic_path="/abs/project/board.kicad_sch",
 
 #### `set_symbol_property(schematic_path, items)`
 
-**Purpose:** Sets or creates a named property on one or more placed components (e.g. `"Footprint"`, `"Value"`, `"MPN"`). Each `items` entry is `{"reference", "property_name", "property_value"}`. All entries are processed in one parse and one save (single `.bak`). Partial-apply: an entry that errors (e.g. unknown designator) keeps a per-reference error while the remaining properties are still written. Duplicate, empty, or unknown-field entries in `items` are rejected up front.
+**Purpose:** Sets or creates a named property and/or sets the placed symbol's KiCad boolean flags (`exclude_from_sim`, `in_bom`, `on_board`, `dnp`) on one or more placed components (e.g. `"Footprint"`, `"Value"`, `"MPN"`). Each `items` entry is `{"reference", "property_name", "property_value", "attributes"}`; an entry must carry the property pair, `attributes`, or both. All entries are processed in one parse and one save (single `.bak`). Partial-apply: an entry that errors (e.g. unknown designator) keeps a per-reference error while the remaining properties and flags are still written. Duplicate, empty, or unknown-field entries in `items` are rejected up front.
 
 **Key parameters:**
-- `items` (`list[dict]`) — one or more self-contained entries, e.g. `[{"reference": "R1", "property_name": "Value", "property_value": "22k"}, {"reference": "R2", "property_name": "MPN", "property_value": "RC0402FR-0710KL"}]`. `property_name` is case-sensitive and must match the KiCad field name exactly; each target may carry its own property/value.
+- `items` (`list[dict]`) — one or more self-contained entries, e.g. `[{"reference": "R1", "property_name": "Value", "property_value": "22k"}, {"reference": "R2", "attributes": {"dnp": true, "in_bom": false}}]`. `property_name` is case-sensitive and must match the KiCad field name exactly; each target may carry its own property/value. `attributes` is an optional non-empty object whose keys are any subset of `exclude_from_sim` / `in_bom` / `on_board` / `dnp` and whose values must be real booleans (`"yes"`, `1`, and `null` are rejected, not coerced). A `property_name` equal to one of those four flag names is rejected; use `attributes` for flags. Flags omitted from `attributes` keep their current value, and missing flag nodes are inserted rather than raising.
 
-**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "action": "updated", "units_where_updated": 1, "units_where_added": 0}], "count": 1, "applied_count": 1, "failure_count": 0, "file_modified": "...", "backup_path": "..."}`
+**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "action": "updated", "units_updated": 1, "units_where_updated": 1, "units_where_added": 0, "attributes_applied": ["dnp", "in_bom"]}], "count": 1, "applied_count": 1, "failure_count": 0, "file_modified": "...", "backup_path": "..."}`
+
+`action` is `"attributes"` when only flags were requested; `attributes_applied` is the sorted list of flags written (property-only entries return `[]`); `units_where_updated` / `units_where_added` count property writes only. `units_updated` is the number of placed units that share the reference and were written — it does not depend on whether a value actually changed, unlike `units_where_updated` / `units_where_added`.
 
 ---
 
 #### `list_symbol_properties(schematic_path, references)`
 
-**Purpose:** Returns all properties and their values for one or more components. Use before `set_symbol_property` to discover existing field names.
+**Purpose:** Returns all properties and their values for one or more components, plus the placed symbol's boolean flags (`exclude_from_sim`, `in_bom`, `on_board`, `dnp`). Use before `set_symbol_property` to discover existing field names and flag states.
 
 **Key parameters:**
 - `references` (`list[str]`) — one or more component designators, e.g. `["R1", "C2"]`. Must be non-empty and unique.
 
-**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "properties": [{"name": "Reference", "value": "R1"}, {"name": "Value", "value": "10k"}]}], "count": 1, "failure_count": 0}`
+**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "properties": [{"name": "Reference", "value": "R1"}, {"name": "Value", "value": "10k"}], "attributes": {"exclude_from_sim": false, "in_bom": true, "on_board": true, "dnp": false}}], "count": 1, "failure_count": 0}`
+
+All four `attributes` keys are always present; each is `true` / `false`, or `null` when the flag node is missing or its value is unrecognised. Both `properties` and `attributes` are read from the first unit of the reference; a well-formed multi-unit symbol should carry identical flags on every unit. Flags never appear in `properties`.
 
 ---
 
@@ -531,13 +589,27 @@ set_symbol_property(schematic_path="/abs/project/board.kicad_sch",
 
 All label tools write `.kicad_sch.bak` before saving.
 
-#### `add_label_to_schematic(schematic_path, label_text, x, y, rotation=0)`
+#### `add_label_to_schematic(schematic_path, text, x, y, angle=0, label_type="local", shape="input")`
 
-**Purpose:** Places a net label at the given coordinates. A label connects all pins that touch the same label text.
+**Purpose:** Places a local, global, or hierarchical net label at the given coordinates. A label connects all pins that touch the same label text.
 
-**Key parameters:** `label_text` (`str`), `x`/`y` (`float`, mm), `rotation` (`int`).
+**Key parameters:**
+- `text` (`str`) — label text; must not be empty.
+- `x`/`y` (`float`, mm) — connection point; must be on the 1.27 mm grid (the tool does not snap or validate grid alignment).
+- `angle` (`int`) — 0, 90, 180, or 270.
+- `label_type` (`str`) — `local`, `global`, or `hierarchical`.
+- `shape` (`str`) — shape for global/hierarchical labels (`input`, `output`, `bidirectional`, `tri_state`, `passive`).
 
-**Success response:** `{"success": true, "label": "SDA", "position": {"x": ..., "y": ...}}`
+**Justify:** `(justify ...)` is derived from `angle`; it is never left at the template default.
+
+| angle | local | global | hierarchical |
+|---|---|---|---|
+| 0 | `left bottom` | `left` | `left` |
+| 90 | `left bottom` | `left` | `left` |
+| 180 | `right bottom` | `right` | `right` |
+| 270 | `right bottom` | `right` | `right` |
+
+**Success response:** `{"success": true, "label": {"text": "SDA", "x": 100.0, "y": 50.0, "direction": "right", "label_type": "local", "shape": null}, "file_modified": "...", "backup_path": "...kicad_sch.bak"}` — `direction` describes the text orientation derived from `angle` (`0` → `right`, `90` → `up`, `180` → `left`, `270` → `down`); `shape` is `null` for local labels.
 
 ---
 
@@ -590,6 +662,24 @@ Routing is orthogonal (horizontal-vertical). If an endpoint lies on the interior
 
 ---
 
+#### `delete_junctions_from_schematic(schematic_path, points, tolerance=0.01)`
+
+**Purpose:** Removes every junction dot that coincides with one of `points` (a list of `{"x", "y"}` dicts in mm) within `tolerance`. A point reports as found when at least one junction matches it; all junctions at a matching coordinate are removed. Use it to clear dots left behind after `delete_wire_from_schematic`.
+
+**Success response:** `{"success": true, "deleted_count": n, "deleted": [{"x", "y"}, ...], "file_modified": "...", "backup_path": "..."}` — `"not_found": [indices]` is present only when at least one point matched nothing. When no point matches, the file is left untouched and the response is `{"error": "...", "not_found": [indices]}`.
+
+---
+
+#### `prune_orphan_junctions(schematic_path, dry_run=True)`
+
+**Purpose:** Scans every junction and deletes one only when **both** conditions hold (within 0.01 mm): no symbol pin, power-symbol pin, local/global/hierarchical net label, or hierarchical sheet pin lies at the point; and at most one wire or bus segment touches it, counting a segment once whether an endpoint is there or its interior passes through.
+
+Everything else is kept. The rule is deliberately conservative because KiCad can attach a conductor *mid-segment*, where the junction is the only thing making the connection: a pin landing on a wire's interior, two wires crossing with a junction, a bus T, and a wire ending on another wire's interior all have at most one endpoint at the point. Even two collinear wire ends are kept — a leftover dot is harmless, a broken net is not.
+
+`dry_run=True` (default) returns `candidates` (`{x, y, wires, buses, has_pin, has_label}`, only for junctions that would be deleted) and `junction_count` without writing the file or a backup. `dry_run=False` also returns `deleted_count`, `deleted`, `file_modified`, and `backup_path`, and writes only when at least one junction is removed.
+
+---
+
 ### 3.6 Version Tools
 
 #### `save_project_version(project_file, keep=None, include_files=None)`
@@ -623,8 +713,6 @@ Routing is orthogonal (horizontal-vertical). If an endpoint lies on the interior
 
 | Capability | Reason deferred | Target milestone |
 |---|---|---|
-| All MCP resources (`kicad://...`) | Resources are not part of the tool-only plugin profile | Post-milestone-1 |
-| All MCP prompts | Prompts assume a standalone MCP client (e.g. Claude Desktop) | Post-milestone-1 |
 | `list_projects` | Plugin provides active-project context directly; the profile exposes `get_project_structure` instead (see README) | Review after initial plugin is stable |
 | `open_project` | KiCad plugin manages project opening directly | Not applicable |
 | `get_drc_history` | Tool removed; DRC history is not exposed in the plugin profile | Not planned |

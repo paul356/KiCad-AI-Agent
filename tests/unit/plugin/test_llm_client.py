@@ -2687,6 +2687,101 @@ class TestToolPolicyRegistry:
                 assert policy.path_arg is not None, f"{name}: auto_snapshot requires path_arg"
 
 
+class TestDryRunPolicy:
+    """A truthy ``dry_run_arg`` makes a mutation policy side-effect free."""
+
+    @staticmethod
+    def _project(tmp_path, monkeypatch):
+        sch = tmp_path / "board.kicad_sch"
+        pro = tmp_path / "board.kicad_pro"
+        sch.write_text("(kicad_sch)\n")
+        pro.write_text("{}\n")
+        state_file = tmp_path / "project_state.json"
+        record = pstate.build_record(str(pro))
+        assert record is not None
+        assert pstate.write_state(str(state_file), record)
+        monkeypatch.setenv(pstate.PROJECT_STATE_ENV, str(state_file))
+        return str(sch), str(pro)
+
+    def test_default_dry_run_skips_snapshot_and_dirty(self, tmp_path, monkeypatch):
+        sch, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "dry_run": True, "candidates": []}
+            result = client._execute_tool_with_policy(
+                "prune_orphan_junctions", {"schematic_path": sch}, state, None
+            )
+
+        assert result["success"] is True
+        assert [c.args[1] for c in mock_call.call_args_list] == ["prune_orphan_junctions"]
+        assert state.dirty_paths == set()
+        assert state.snapshotted_paths == set()
+
+    def test_dry_run_false_still_snapshots_and_marks_dirty(self, tmp_path, monkeypatch):
+        sch, pro = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": True},  # save_document
+                {"success": True, "version_id": "v1"},  # save_project_version
+                {"success": True, "dry_run": False, "deleted_count": 0},
+            ]
+            result = client._execute_tool_with_policy(
+                "prune_orphan_junctions",
+                {"schematic_path": sch, "dry_run": False},
+                state,
+                None,
+            )
+
+        assert result["success"] is True
+        assert [c.args[1] for c in mock_call.call_args_list] == [
+            "save_document",
+            "save_project_version",
+            "prune_orphan_junctions",
+        ]
+        assert state.dirty_paths == {sch}
+        assert (pro, os.path.abspath(sch)) in state.snapshotted_paths
+
+    def test_string_false_dry_run_is_a_real_write(self, tmp_path, monkeypatch):
+        # pydantic coerces "false" to False at the MCP layer, so the client
+        # must not skip the snapshot for it.
+        sch, pro = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": True},  # save_document
+                {"success": True, "version_id": "v1"},  # save_project_version
+                {"success": True, "dry_run": False},
+            ]
+            client._execute_tool_with_policy(
+                "prune_orphan_junctions",
+                {"schematic_path": sch, "dry_run": "false"},
+                state,
+                None,
+            )
+
+        assert [c.args[1] for c in mock_call.call_args_list] == [
+            "save_document",
+            "save_project_version",
+            "prune_orphan_junctions",
+        ]
+        assert state.dirty_paths == {sch}
+        assert (pro, os.path.abspath(sch)) in state.snapshotted_paths
+
+    def test_only_exact_true_is_a_dry_run(self):
+        policy = TOOL_POLICIES["prune_orphan_junctions"]
+        assert llm_client.tool_call_is_dry_run(policy, {}) is True
+        assert llm_client.tool_call_is_dry_run(policy, {"dry_run": True}) is True
+        for value in ("true", "false", False, 0, 1, None):
+            assert llm_client.tool_call_is_dry_run(policy, {"dry_run": value}) is False
+
+
 # ---------------------------------------------------------------------------
 # OpenAI-compatible endpoint and HTTPS fallback tests
 # ---------------------------------------------------------------------------
@@ -2706,6 +2801,53 @@ class TestOpenAICompatibleRequests:
             client._call_openai("system", [])
 
         assert post.call_args.args[0] == "https://gateway.example/v1/chat/completions"
+
+    def test_call_openai_flattens_block_typed_content(self):
+        """A non-streaming reply can also carry typed content blocks (#386)."""
+        client = _make_client()
+        body = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": [{"type": "text", "text": "."}],
+                                "closed": True,
+                            },
+                            {"type": "text", "text": "OK"},
+                        ],
+                    },
+                }
+            ]
+        }
+        with patch(
+            "kicad_plugin.llm_client._https_post_json",
+            return_value=(200, json.dumps(body)),
+        ):
+            result = client._call_openai("sys", [])
+
+        assert "error" not in result, result.get("error")
+        assert result["message"]["content"] == "OK"
+
+    @pytest.mark.parametrize("content", ["plain", "", None])
+    def test_call_openai_keeps_string_and_none_content(self, content):
+        client = _make_client()
+        body = {
+            "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": content}}
+            ]
+        }
+        with patch(
+            "kicad_plugin.llm_client._https_post_json",
+            return_value=(200, json.dumps(body)),
+        ):
+            result = client._call_openai("sys", [])
+
+        assert "error" not in result, result.get("error")
+        assert result["message"]["content"] == content
 
     def test_custom_base_url_remains_available_on_anthropic_provider(self):
         client = _make_client()
@@ -3076,6 +3218,45 @@ class TestHttpsFallback:
 # ---------------------------------------------------------------------------
 
 
+class TestFlattenStreamContent:
+    """``_flatten_stream_content`` turns block-typed deltas into text (#386)."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (None, ""),
+            ("", ""),
+            ("plain", "plain"),
+            ({"type": "text", "text": "block"}, "block"),
+            ([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], "ab"),
+            (
+                [{"type": "thinking", "thinking": [{"type": "text", "text": "x"}], "closed": True}],
+                "",
+            ),
+            ([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}], ""),
+            (
+                [
+                    {
+                        "type": "text",
+                        "text": [{"type": "text", "text": "n"}, {"type": "text", "text": "m"}],
+                    }
+                ],
+                "nm",
+            ),
+            ({"type": "text", "text": 7}, ""),
+            ([{"type": "text", "text": "ok"}, "junk", None], "ok"),
+            (42, ""),
+            (["bare string"], ""),
+            ([], ""),
+        ],
+    )
+    def test_normalizes_without_raising(self, value, expected):
+        assert llm_client._flatten_stream_content(value) == expected
+
+    def test_arbitrary_object_returns_empty_string(self):
+        assert llm_client._flatten_stream_content(object()) == ""
+
+
 class TestStreaming:
     def _make_sse_response(self, lines):
         """Return a mock response object that yields SSE lines via readline()."""
@@ -3116,6 +3297,72 @@ class TestStreaming:
         assert chunks == ["Hello", " world"]
         assert result["message"]["content"] == "Hello world"
         assert result["finish_reason"] == "stop"
+
+    def test_stream_openai_flattens_block_typed_content_deltas(self):
+        """Mistral reasoning models stream delta.content as content blocks
+        (#386): thinking blocks are skipped and only text reaches the panel."""
+        client = _make_client()
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":""},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"The user just"}],"closed":true}]},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"."}],"closed":true},'
+            '{"type":"text","text":"OK"}]},"finish_reason":"stop"}],"usage":{}}',
+            "data: [DONE]",
+        ]
+        events = []
+        mock_resp = self._make_sse_response(sse_lines)
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            result = client._stream_openai("sys", [], on_stream_event=events.append)
+
+        assert "error" not in result, result.get("error")
+        assert result["message"]["content"] == "OK"
+        assert [e for e in events if e["type"] == "text_chunk"] == [
+            {"type": "text_chunk", "content": "OK"}
+        ]
+        assert result["finish_reason"] == "stop"
+
+    def test_stream_openai_mixes_string_and_block_deltas_in_order(self):
+        client = _make_client()
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":"A"},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"text","text":"B"}]},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":"C"},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"..."}],"closed":true},'
+            '{"type":"text","text":"D"}]},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        chunks = []
+        mock_resp = self._make_sse_response(sse_lines)
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            result = client._stream_openai("sys", [], on_stream_event=_on_event_collect(chunks))
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["A", "B", "C", "D"]
+        assert result["message"]["content"] == "ABCD"
+
+    def test_stream_openai_ignores_block_typed_reasoning_content(self):
+        """reasoning_content sent as blocks must not reach the join (#386)."""
+        client = _make_client()
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":"OK","reasoning_content":'
+            '[{"type":"thinking","thinking":[{"type":"text","text":"x"}],'
+            '"closed":true}]},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        chunks = []
+        mock_resp = self._make_sse_response(sse_lines)
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            result = client._stream_openai("sys", [], on_stream_event=_on_event_collect(chunks))
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["OK"]
+        assert result["message"]["content"] == "OK"
+        assert "reasoning_content" not in result["message"]
 
     def test_stream_openai_emits_text_boundary_events(self):
         """text_start precedes the chunks and text_end follows the last one —
@@ -5480,6 +5727,40 @@ class TestSubprocessSSEStream:
         assert result["message"]["content"] == "Hello world"
         assert result["finish_reason"] == "stop"
 
+    def test_openai_block_typed_content_is_flattened(self):
+        """The relay must flatten Mistral's block-typed deltas too (#386)."""
+        lines = [
+            'data: {"choices":[{"delta":{"content":""},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"The user just"}],"closed":true}]},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{"content":[{"type":"thinking",'
+            '"thinking":[{"type":"text","text":"."}],"closed":true},'
+            '{"type":"text","text":"OK"}]},"finish_reason":"stop"}],"usage":{}}',
+            "data: [DONE]",
+        ]
+        result, chunks = self._relay(lines, fmt="openai")
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["OK"]
+        assert result["message"]["content"] == "OK"
+        assert result["finish_reason"] == "stop"
+
+    def test_openai_block_typed_reasoning_content_is_ignored(self):
+        """The relay must not join block-typed reasoning_content (#386)."""
+        lines = [
+            'data: {"choices":[{"delta":{"content":"OK","reasoning_content":'
+            '[{"type":"thinking","thinking":[{"type":"text","text":"x"}],'
+            '"closed":true}]},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        result, chunks = self._relay(lines, fmt="openai")
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["OK"]
+        assert result["message"]["content"] == "OK"
+        assert "reasoning_content" not in result["message"]
+
     def test_openai_tool_calls_and_reasoning_aggregated(self):
         lines = [
             'data: {"choices":[{"delta":{"reasoning_content":"think "},"finish_reason":null}]}',
@@ -6643,6 +6924,50 @@ class TestAnnotateStaleQueries:
         client._annotate_stale_queries()
         tc1_result = [m for m in client._history if m.get("tool_call_id") == "tc1"][0]
         assert not tc1_result["content"].startswith(_STALE_MARKER)
+
+    def _prune_history(self, dry_run):
+        args = {"schematic_path": "f.kicad_sch"}
+        if dry_run is not None:
+            args["dry_run"] = dry_run
+        return [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "q1", "extract_schematic_netlist", args={"schematic_path": "f.kicad_sch"}
+                    )
+                ],
+            },
+            {"role": "tool", "tool_call_id": "q1", "content": '{"nets":{}}'},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("m1", "prune_orphan_junctions", args)],
+            },
+            {"role": "tool", "tool_call_id": "m1", "content": "{}"},
+        ]
+
+    def test_default_dry_run_prune_does_not_invalidate_netlist(self):
+        client = _make_client()
+        client._history = self._prune_history(None)  # default dry_run=True
+        client._annotate_stale_queries()
+        q1 = [m for m in client._history if m.get("tool_call_id") == "q1"][0]
+        assert not q1["content"].startswith(_STALE_MARKER)
+
+    def test_real_prune_still_invalidates_netlist(self):
+        client = _make_client()
+        client._history = self._prune_history(False)
+        client._annotate_stale_queries()
+        q1 = [m for m in client._history if m.get("tool_call_id") == "q1"][0]
+        assert q1["content"].startswith(_STALE_MARKER)
+
+    def test_string_false_prune_still_invalidates_netlist(self):
+        client = _make_client()
+        client._history = self._prune_history("false")
+        client._annotate_stale_queries()
+        q1 = [m for m in client._history if m.get("tool_call_id") == "q1"][0]
+        assert q1["content"].startswith(_STALE_MARKER)
 
 
 class TestToolDirectRequest:

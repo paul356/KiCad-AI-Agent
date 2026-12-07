@@ -13,12 +13,15 @@ and serializing/writing them without overwriting existing files.
 from collections.abc import Iterator
 import copy
 import logging
+import math
 import os
+import re
 from typing import Any
 
 import sexpdata
 
 from kcaa.utils.atomic_io import atomic_write_text
+from kcaa.utils.sexp_utils import normalize_number
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
@@ -28,11 +31,16 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 LAYER_FLIP_MAP: dict[str, str] = {
-    # KiCad 6 dot-separated names
+    # Dot-separated layer names
     "F.Cu": "B.Cu",
     "B.Cu": "F.Cu",
     "F.Adhes": "B.Adhes",
     "B.Adhes": "F.Adhes",
+    # KiCad writes the layer id as "F.Adhes" and the long spelling as the
+    # entry's user name ("F.Adhesive"); accept the long form too in case a
+    # file uses it as the id.
+    "F.Adhesive": "B.Adhesive",
+    "B.Adhesive": "F.Adhesive",
     "F.Paste": "B.Paste",
     "B.Paste": "F.Paste",
     "F.SilkS": "B.SilkS",
@@ -43,7 +51,11 @@ LAYER_FLIP_MAP: dict[str, str] = {
     "B.Fab": "F.Fab",
     "F.Courtyard": "B.Courtyard",
     "B.Courtyard": "F.Courtyard",
-    # KiCad 7+ underscore names
+    # Canonical courtyard name (the "F.Courtyard" aliases above are
+    # user names KiCad writes as secondary strings, not the layer id)
+    "F.CrtYd": "B.CrtYd",
+    "B.CrtYd": "F.CrtYd",
+    # Underscore aliases
     "F_Cu": "B_Cu",
     "B_Cu": "F_Cu",
     "F_Fab": "B_Fab",
@@ -74,14 +86,17 @@ def find_footprint(data: list[Any], reference: str) -> list[Any]:
             continue
         if _sym(item[0]) != "footprint":
             continue
-        ref = _get_fp_reference(item)
+        ref = get_fp_reference(item)
         if ref == reference:
             return item
     raise KeyError(f"Footprint '{reference}' not found in PCB")
 
 
-def _get_fp_reference(fp_node: list[Any]) -> str | None:
-    """Extract the Reference property value from a footprint node."""
+def get_fp_reference(fp_node: list[Any]) -> str | None:
+    """Extract the Reference value from a footprint node.
+
+    Reads the ``(property "Reference" ...)`` node KiCad 10 writes.
+    """
     for sub in fp_node:
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "property":
             name = _sym(sub[1])
@@ -104,29 +119,104 @@ def get_fp_at(fp_node: list[Any]) -> tuple[float, float, float]:
     return 0.0, 0.0, 0.0
 
 
+# Children that carry board-space geometry or per-instance data.  The
+# footprint-level ``uuid`` and ``at`` must precede every one of them (see
+# ``fp_header_insert_index``).
+_FP_AT_BODY_TYPES = frozenset(
+    {
+        "pad",
+        "fp_line",
+        "fp_rect",
+        "fp_circle",
+        "fp_arc",
+        "fp_poly",
+        "fp_curve",
+        "fp_text",
+        "fp_text_box",
+        "property",
+        "model",
+        "zone",
+        "group",
+    }
+)
+
+
+def fp_header_insert_index(fp_node: list[Any]) -> int:
+    """Return the index just past a footprint's ``layer``/``uuid`` header.
+
+    This is the canonical slot for the board-instance ``uuid`` and for the
+    footprint-level ``at`` node: KiCad writes ``layer``, ``uuid``, then
+    ``at``, always before any geometry.  The order matters because KiCad
+    applies the footprint rotation to pads while parsing, and pads store
+    absolute board-space angles; an ``at`` placed after the pads rotates
+    every pad a second time.
+
+    The header children may appear in either order and either may be
+    absent; the index is always just past whichever of them precede the
+    first geometry/property child.  Without any header child the slot is
+    immediately before that first geometry/property child, or at the end
+    of the node when it has none.
+    """
+    body_index = len(fp_node)
+    for index, sub in enumerate(fp_node):
+        if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) in _FP_AT_BODY_TYPES:
+            body_index = index
+            break
+
+    header_index = None
+    for index in range(body_index):
+        sub = fp_node[index]
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) in ("layer", "uuid"):
+            header_index = index
+
+    return body_index if header_index is None else header_index + 1
+
+
 def set_fp_at(fp_node: list[Any], x: float, y: float, rotation: float) -> None:
     """Update the ``at`` entry of a footprint node in-place.
+
+    The node is kept (or moved) in KiCad's canonical position — after the
+    footprint header (``layer`` and ``uuid``) and before any pad or other
+    geometry, since KiCad applies the footprint rotation to pads while
+    parsing and pads store absolute board-space angles.
+    An existing ``at`` in the wrong slot is relocated rather than copied, so
+    the call stays idempotent and repairs nodes written by older versions.
 
     Also propagates any rotation change to child ``pad``, ``property``, and
     ``fp_text`` nodes, which store their orientation as absolute board-space
     degrees (CCW-positive, same convention as the footprint) in KiCad 10
     PCB format.
     """
-    for sub in fp_node:
+    at_node = None
+    at_index = None
+    for index, sub in enumerate(fp_node):
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
-            old_rot = float(sub[3]) if len(sub) > 3 else 0.0
-            delta = rotation - old_rot
-            sub[1] = x
-            sub[2] = y
-            if len(sub) > 3:
-                sub[3] = rotation
-            elif rotation != 0.0:
-                sub.append(rotation)
-            _propagate_rotation_delta(fp_node, delta)
-            return
-    # No `at` found — create one; treat old rotation as 0
-    fp_node.append([sexpdata.Symbol("at"), x, y, rotation])
-    _propagate_rotation_delta(fp_node, rotation)
+            at_node = sub
+            at_index = index
+            break
+
+    if at_node is None:
+        at_node = [sexpdata.Symbol("at"), x, y, rotation]
+        old_rot = 0.0
+    else:
+        old_rot = float(at_node[3]) if len(at_node) > 3 else 0.0
+        at_node[1] = x
+        at_node[2] = y
+        if len(at_node) > 3:
+            at_node[3] = rotation
+        elif rotation != 0.0:
+            at_node.append(rotation)
+
+    target = fp_header_insert_index(fp_node)
+    if at_index is None:
+        fp_node.insert(target, at_node)
+    elif at_index != target:
+        fp_node.pop(at_index)
+        if at_index < target:
+            target -= 1
+        fp_node.insert(target, at_node)
+
+    _propagate_rotation_delta(fp_node, rotation - old_rot)
 
 
 def get_fp_property(fp_node: list[Any], name: str) -> str | None:
@@ -233,7 +323,7 @@ def upsert_fp_property(fp_node: list[Any], name: str, value: str, *, hidden: boo
     exist it is appended as a minimal ``(property name value)`` node.
 
     When *hidden* is true the node is marked invisible on the PCB canvas
-    with a node-level ``(hide yes)`` marker — the form KiCad 8/9/10 write
+    with a node-level ``(hide yes)`` marker — the form KiCad 10 writes
     for hidden properties.  A pre-existing node that is still visible gets
     the marker added as well, so markers written by older servers are
     healed on the next update.  Hidden is a presentation flag for
@@ -269,28 +359,24 @@ def get_fp_layer(fp_node: list[Any]) -> str | None:
 
 
 # Child node types whose `at` rotation must track footprint rotation.
-# In KiCad 10 PCB format the rotation convention differs by child type:
+# In KiCad 10 PCB format pads and property/fp_text nodes store absolute
+# board-space rotation.  When the footprint rotates by delta, their stored
+# angle advances by the same +delta (the sign KiCad uses for pads too).
 #
-#   pad       — stored rotation is *absolute board-space* (CCW+, same
-#               convention as the footprint's own file rotation).
-#               When footprint rotates by delta, pad rotation += delta.
-#
-#   property / fp_text — stored rotation is expressed so that the displayed
-#               text keeps the same absolute board orientation as the footprint
-#               moves.  When footprint rotates by delta, text rotation -= delta
-#               (this keeps text_stored + fp_rotation = constant, i.e. the
-#               label stays readable at the same angle in board space).
+# fp_text_box is deliberately NOT here: it has no `(at ...)` node, its
+# `(angle ...)` is already footprint-relative, so a rotation keeps it valid.
 _PAD_TYPES = {"pad"}
 _TEXT_TYPES = {"property", "fp_text"}
+_ROTATING_CHILD_TYPES = _PAD_TYPES | _TEXT_TYPES
 
 
 def _propagate_rotation_delta(fp_node: list[Any], delta: float) -> None:
-    """Add *delta* degrees to the ``at`` rotation of all oriented children.
+    """Add *delta* degrees to the ``at`` rotation of pads and text children.
 
-    Pads receive ``+delta`` (absolute board orientation tracks footprint).
-    Text children (property, fp_text) receive ``-delta`` (they compensate so
-    the displayed text keeps the same absolute orientation).
-    The result is normalised to [0, 360).
+    Only ``pad`` and ``property``/``fp_text`` nodes (which store an absolute
+    board-space angle in their ``at`` node) receive ``+delta``.  Text boxes
+    store a footprint-relative ``(angle ...)`` and are left untouched.  The
+    result is normalised to [0, 360).
     """
     if delta == 0.0:
         return
@@ -298,16 +384,12 @@ def _propagate_rotation_delta(fp_node: list[Any], delta: float) -> None:
         if not (isinstance(child, list) and len(child) >= 1):
             continue
         child_type = _sym(child[0])
-        if child_type in _PAD_TYPES:
-            sign = 1.0
-        elif child_type in _TEXT_TYPES:
-            sign = -1.0
-        else:
+        if child_type not in _ROTATING_CHILD_TYPES:
             continue
         for sub in child:
             if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
                 old_rot = float(sub[3]) if len(sub) > 3 else 0.0
-                new_rot = (old_rot + sign * delta) % 360
+                new_rot = normalize_number((old_rot + delta) % 360)
                 if len(sub) > 3:
                     sub[3] = new_rot
                 elif new_rot != 0.0:
@@ -315,32 +397,265 @@ def _propagate_rotation_delta(fp_node: list[Any], delta: float) -> None:
                 break
 
 
-def flip_fp_layers(fp_node: list[Any]) -> None:
-    """Flip all layer references in a footprint node from F.* to B.* and vice-versa."""
-    _flip_layers_recursive(fp_node)
+# ---------------------------------------------------------------------------
+# Text field geometry — board properties and fp_text user nodes
+# ---------------------------------------------------------------------------
+
+_DEFAULT_TEXT_SIZE_MM = 1.27
 
 
-def _flip_layers_recursive(node: Any) -> None:
-    """Recursively walk node and flip every layer string using LAYER_FLIP_MAP."""
+def _child(node: Any, key: str) -> list[Any] | None:
+    """Return the first direct child of *node* whose head is *key*."""
+    if not isinstance(node, list):
+        return None
+    for sub in node:
+        if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == key:
+            return sub
+    return None
+
+
+def _fp_text_field_name(node: list[Any]) -> str:
+    """Return the user-facing field name for a ``property``/``fp_text user`` node."""
+    if _sym(node[0]) == "property":
+        return _sym(node[1])
+    # ``fp_text user "NAME"`` carries the field name as its text value.
+    return _sym(node[2]) if len(node) > 2 else ""
+
+
+def iter_fp_text_fields(fp_node: list[Any]) -> Iterator[tuple[str, list[Any]]]:
+    """Yield ``(field_name, node)`` for every text field of a footprint.
+
+    Supports KiCad 10 ``property`` nodes and ``fp_text user`` nodes. Board-side
+    ``fp_text reference``/``fp_text value`` are the pre-KiCad-10 dialect and are
+    ignored. ``fp_text_box`` is intentionally
+    excluded: it has no ``(at ...)`` node and is handled by the flip path;
+    text boxes are out of scope for this change.
+    """
+    for sub in fp_node:
+        if not (isinstance(sub, list) and len(sub) >= 3):
+            continue
+        key = _sym(sub[0])
+        if key == "property":
+            yield _sym(sub[1]), sub
+        elif key == "fp_text" and _sym(sub[1]) == "user":
+            yield _fp_text_field_name(sub), sub
+
+
+def find_fp_text_field(fp_node: list[Any], field: str) -> tuple[str, list[Any]] | None:
+    """Return ``(canonical_field_name, node)`` matching *field* case-insensitively."""
+    target = field.casefold()
+    for name, node in iter_fp_text_fields(fp_node):
+        if name.casefold() == target:
+            return name, node
+    return None
+
+
+def fp_local_to_world(
+    fp_x: float, fp_y: float, fp_rotation: float, dx: float, dy: float
+) -> tuple[float, float]:
+    """Transform a footprint-local offset to board coordinates (mm, +Y down)."""
+    theta = math.radians(fp_rotation)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    return fp_x + dx * cos_t + dy * sin_t, fp_y - dx * sin_t + dy * cos_t
+
+
+def fp_world_to_local(
+    fp_x: float, fp_y: float, fp_rotation: float, x: float, y: float
+) -> tuple[float, float]:
+    """Transform board coordinates to a footprint-local offset (mm, +Y down)."""
+    theta = math.radians(fp_rotation)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    offset_x = x - fp_x
+    offset_y = y - fp_y
+    return offset_x * cos_t - offset_y * sin_t, offset_x * sin_t + offset_y * cos_t
+
+
+def get_fp_text_geometry(fp_node: list[Any], node: list[Any]) -> dict[str, Any]:
+    """Return the geometry/style of one footprint text field.
+
+    ``x``/``y`` are board coordinates derived from the node's local ``at``
+    offset and the footprint's placement/rotation.  ``rotation_deg`` and the
+    ``justify`` flags are returned exactly as stored in the file.
+    """
+    fp_x, fp_y, fp_rotation = get_fp_at(fp_node)
+
+    dx = dy = 0.0
+    rotation = 0.0
+    at_node = _child(node, "at")
+    if at_node is not None:
+        if len(at_node) > 1:
+            dx = float(at_node[1])
+        if len(at_node) > 2:
+            dy = float(at_node[2])
+        if len(at_node) > 3:
+            rotation = float(at_node[3])
+
+    effects = _child(node, "effects")
+    font = _child(effects, "font")
+    size_node = _child(font, "size")
+    if size_node is not None and len(size_node) > 1:
+        size_h = float(size_node[1])
+        size_w = float(size_node[2]) if len(size_node) > 2 else size_h
+    else:
+        size_h = size_w = _DEFAULT_TEXT_SIZE_MM
+
+    thickness_node = _child(font, "thickness")
+    thickness = float(thickness_node[1]) if thickness_node is not None else 0.0
+
+    justify: list[str] = []
+    justify_node = _child(effects, "justify")
+    if justify_node is not None:
+        justify = [_sym(value) for value in justify_node[1:]]
+
+    layer_node = _child(node, "layer")
+    layer = _sym(layer_node[1]) if layer_node is not None and len(layer_node) > 1 else ""
+
+    x, y = fp_local_to_world(fp_x, fp_y, fp_rotation, dx, dy)
+    return {
+        "size_mm": size_h,
+        "size_width_mm": size_w,
+        "thickness_mm": thickness,
+        "x": x,
+        "y": y,
+        "relative_x": dx,
+        "relative_y": dy,
+        "rotation_deg": rotation,
+        "justify": justify,
+        "mirrored": "mirror" in justify,
+        "layer": layer,
+        "visible": not _fp_property_is_hidden(node),
+    }
+
+
+def flip_fp_layers(
+    fp_node: list[Any],
+    copper_layer_count: int | None = None,
+    copper_layer_names: list[str] | None = None,
+) -> None:
+    """Flip all layer references in a footprint node from F.* to B.* and vice-versa.
+
+    :param copper_layer_count: Total copper layer count of the board (2 for a
+        plain two-layer board, 4 for F.Cu + In1.Cu + In2.Cu + B.Cu, …).  When
+        given, canonical inner copper layers are mirrored across the stackup
+        (``In1.Cu`` ↔ ``In2.Cu`` on a 4-layer board).
+    :param copper_layer_names: Copper layer names in stack order (front to
+        back) as declared by the board's ``(layers …)`` table.  When given,
+        every copper layer — including renamed ones such as ``GND``/``PWR`` —
+        maps to the layer at the mirrored stack position.  This is the
+        authoritative path; *copper_layer_count* is only the fallback for
+        callers that have no layer table.  With neither argument inner layers
+        are left untouched — the library-export path relies on that because it
+        has no board context.
+    """
+    copper_map = None
+    if copper_layer_names:
+        count = len(copper_layer_names)
+        if count >= 2:
+            copper_map = {
+                copper_layer_names[i]: copper_layer_names[count - 1 - i] for i in range(count)
+            }
+    _flip_layers_recursive(fp_node, copper_layer_count, copper_map)
+
+
+_INNER_COPPER_RE = re.compile(r"^In(\d+)\.Cu$")
+
+
+def _flip_layer_name(
+    name: str,
+    copper_layer_count: int | None,
+    copper_map: dict[str, str] | None,
+) -> str | None:
+    """Return the flipped form of *name*, or None when it has no counterpart.
+
+    *copper_map* (stack-position pairs from the board layer table) wins, so
+    custom copper names are mirrored correctly.  Otherwise canonical inner
+    copper mirrors by position: with *M* inner layers, ``In{k}.Cu`` ↔
+    ``In{M+1-k}.Cu`` (``M = copper_layer_count - 2``).  Everything else comes
+    from :data:`LAYER_FLIP_MAP`.
+    """
+    if copper_map is not None:
+        flipped = copper_map.get(name)
+        if flipped:
+            return flipped
+    if copper_layer_count is not None and copper_layer_count > 2:
+        match = _INNER_COPPER_RE.match(name)
+        if match:
+            inner_count = copper_layer_count - 2
+            index = int(match.group(1))
+            if 1 <= index <= inner_count:
+                return f"In{inner_count + 1 - index}.Cu"
+            return None
+    return LAYER_FLIP_MAP.get(name)
+
+
+def _flip_layers_recursive(
+    node: Any,
+    copper_layer_count: int | None = None,
+    copper_map: dict[str, str] | None = None,
+) -> None:
+    """Recursively walk node and flip every layer string.
+
+    Copper layers use :func:`_flip_layer_name`; everything else goes through
+    :data:`LAYER_FLIP_MAP`.
+    """
     if not isinstance(node, list):
         return
     for i, sub in enumerate(node):
         if isinstance(sub, list):
             if len(sub) >= 2 and _sym(sub[0]) == "layer":
                 # (layer "F.Cu") — singular layer reference
-                current = _sym(sub[1])
-                flipped = LAYER_FLIP_MAP.get(current)
+                flipped = _flip_layer_name(_sym(sub[1]), copper_layer_count, copper_map)
                 if flipped:
                     sub[1] = flipped
             elif len(sub) >= 2 and _sym(sub[0]) == "layers":
                 # (layers "F.Cu" "F.Paste" "F.Mask") — SMD pad multi-layer list
                 for j in range(1, len(sub)):
-                    layer_str = _sym(sub[j])
-                    flipped = LAYER_FLIP_MAP.get(layer_str)
+                    flipped = _flip_layer_name(_sym(sub[j]), copper_layer_count, copper_map)
                     if flipped:
                         sub[j] = flipped
             else:
-                _flip_layers_recursive(sub)
+                _flip_layers_recursive(sub, copper_layer_count, copper_map)
+
+
+_COPPER_LAYER_RE = re.compile(r"^(?:F\.Cu|B\.Cu|In\d+\.Cu)$")
+_NON_COPPER_LAYER_TYPE = "user"
+
+
+def get_copper_layer_stack(data: list[Any]) -> list[str]:
+    """Return the copper layer names in stack order (front to back).
+
+    Copper entries are recognised by their canonical name or, when the board
+    renames them (e.g. ``(4 "GND" signal)``), by a layer type other than
+    ``user``.  Returns ``[]`` when the board has no usable top-level
+    ``(layers …)`` table.
+    """
+    for item in data:
+        if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "layers"):
+            continue
+        stack: list[str] = []
+        for entry in item[1:]:
+            if not (isinstance(entry, list) and len(entry) >= 2):
+                continue
+            name = _sym(entry[1])
+            is_copper = bool(_COPPER_LAYER_RE.match(name))
+            if not is_copper and len(entry) >= 3:
+                is_copper = _sym(entry[2]) != _NON_COPPER_LAYER_TYPE
+            if is_copper:
+                stack.append(name)
+        return stack
+    return []
+
+
+def get_copper_layer_count(data: list[Any]) -> int:
+    """Return the number of copper layers declared by the board.
+
+    Derives the stack from the top-level ``(layers …)`` table, so renamed
+    copper layers (``GND``/``PWR``) are still counted.  Returns 0 when no
+    layer table exists.
+    """
+    return len(get_copper_layer_stack(data))
 
 
 # ---------------------------------------------------------------------------
@@ -451,27 +766,56 @@ def _readjust_rotation(child: list[Any], fp_rotation: float) -> None:
         _set_child_at_rotation(child, (stored if stored is not None else 0.0) - fp_rotation)
 
 
+def _negate_y_coord(value: Any) -> int | float:
+    """Return the negated Y coordinate, normalised (no ``-0.0``, no ``.0``)."""
+    return normalize_number(-float(value))
+
+
+def _mirror_primitives(node: list[Any]) -> None:
+    """Mirror the ``gr_*`` shapes inside a custom pad's ``(primitives …)``."""
+    for prim in node[1:]:
+        if not (isinstance(prim, list) and len(prim) > 0):
+            continue
+        key = _sym(prim[0])
+        if not key.startswith("gr_"):
+            continue
+        _mirror_child_y(prim)
+        if key == "gr_arc":
+            _swap_arc_start_end(prim)
+
+
 def _mirror_child_y(child: list[Any]) -> None:
     """Negate the Y coordinate of every position-bearing node in *child*.
 
     Mirrors ``at``, ``start``, ``end``, ``mid``, ``center`` and ``pts`` (via
     ``polygon``/``fill``) subnodes about the footprint's X axis — the geometry
     half of a top-bottom flip, matching KiCad's library-frame mirroring.
+
+    Pad-local data is mirrored too: ``(drill (offset x y))``, ``(rect_delta
+    x y)`` and custom-pad ``(primitives …)`` (``gr_line``/``gr_poly``/
+    ``gr_circle``/``gr_arc``/``gr_rect``; a ``gr_arc`` additionally swaps
+    start/end after mirroring, exactly like ``fp_arc``).
     """
     for sub in child:
-        if not isinstance(sub, list) or len(sub) < 3:
+        if not isinstance(sub, list) or len(sub) < 1:
             continue
         key = _sym(sub[0])
-        if key in ("at", "start", "end", "mid", "center") and len(sub) >= 3:
-            sub[2] = -float(sub[2]) + 0.0
+        if key in ("at", "start", "end", "mid", "center", "xy") and len(sub) >= 3:
+            sub[2] = _negate_y_coord(sub[2])
         elif key in ("pts", "polygon"):
             _mirror_child_y(sub)
         elif key == "fill" and any(
             isinstance(s, list) and len(s) > 0 and _sym(s[0]) == "polygon" for s in sub
         ):
             _mirror_child_y(sub)
-        elif key == "xy":
-            sub[2] = -float(sub[2]) + 0.0
+        elif key == "drill":
+            for dsub in sub[1:]:
+                if isinstance(dsub, list) and len(dsub) >= 3 and _sym(dsub[0]) == "offset":
+                    dsub[2] = _negate_y_coord(dsub[2])
+        elif key == "rect_delta" and len(sub) >= 3:
+            sub[2] = _negate_y_coord(sub[2])
+        elif key == "primitives":
+            _mirror_primitives(sub)
 
 
 def _swap_arc_start_end(child: list[Any]) -> None:
@@ -495,12 +839,221 @@ def _swap_arc_start_end(child: list[Any]) -> None:
         start_node[2], end_node[2] = end_node[2], start_node[2]
 
 
-def _clear_text_mirror(child: list[Any]) -> None:
-    """Remove the ``mirror`` entry from a text node's ``(effects … (justify …))``."""
+# ---------------------------------------------------------------------------
+# Board-side flip — mirror of KiCad's FOOTPRINT::Flip(TOP_BOTTOM)
+# ---------------------------------------------------------------------------
+
+# All of these rules were measured against KiCad 10.0.6
+# (``fp.Flip(fp.GetPosition(), False)`` on pcbnew): the flip is a mirror about
+# the footprint's own X axis, so local Y coordinates negate, while the stored
+# angles follow the TOP_BOTTOM reflection rather than a plain negation.
+
+
+def _flip_fp_rotation(fp_node: list[Any]) -> None:
+    """Set the footprint ``at`` rotation to ``(180 - rot) % 360``.
+
+    X/Y stay put: the component's placement anchor does not move on the board.
+    A resulting 0 drops the angle token (KiCad omits ``(at x y 0)``).
+    """
+    for sub in fp_node:
+        if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
+            rot = float(sub[3]) if len(sub) > 3 else 0.0
+            new_rot = (180.0 - rot) % 360.0
+            if new_rot == 0.0:
+                del sub[3:]
+            elif len(sub) > 3:
+                sub[3] = normalize_number(new_rot)
+            else:
+                sub.append(normalize_number(new_rot))
+            return
+
+
+def _flip_pad_rotation(child: list[Any]) -> None:
+    """Apply KiCad's pad angle flip: ``a' = (180 - a) % 360``.
+
+    Not ``-a`` and not ``2*rot - a``: the pad is reflected, so its stored
+    orientation becomes the mirror of the old one.  An absent angle is an
+    implied 0; a resulting 0 omits the angle token, matching KiCad output and
+    keeping a flip → unflip round-trip identical.
+    """
+    stored = _child_at_rotation(child)
+    angle = (180.0 - (stored if stored is not None else 0.0)) % 360.0
     for sub in child:
+        if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
+            if angle == 0.0:
+                del sub[3:]
+            elif len(sub) > 3:
+                sub[3] = normalize_number(angle)
+            else:
+                sub.append(normalize_number(angle))
+            return
+
+
+def _flip_text_rotation(child: list[Any]) -> None:
+    """Apply KiCad's text angle flip: ``a' = (180 - a) % 180``.
+
+    The reflected text angle depends only on the text's own angle, not on the
+    footprint rotation (pcbnew measurement: a=30 -> 150 and a=100 -> 80 for
+    every footprint orientation).  Text orientation has a 180° period, so the
+    result is normalised into [0, 180) and stays "upright".
+    """
+    stored = _child_at_rotation(child)
+    angle = (180.0 - (stored if stored is not None else 0.0)) % 180.0
+    _set_child_at_rotation(child, angle)
+    for sub in child:
+        if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
+            if len(sub) > 3:
+                sub[3] = normalize_number(float(sub[3]))
+            return
+
+
+def _toggle_text_mirror(child: list[Any]) -> None:
+    """Toggle the ``mirror`` token of a text node's ``(effects … (justify …))``.
+
+    KiCad appends ``mirror`` on a flip and drops it on the reverse flip; it
+    never touches the horizontal-align token, so ``(justify right)`` becomes
+    ``(justify right mirror)``.
+
+    A text node with no ``(effects)`` gets one appended (KiCad semantics need
+    an effects block before a text can be mirrored).  When the toggle removes
+    ``mirror`` it also drops a now-empty ``(justify)`` and then a now-empty
+    ``(effects)``, so the flip is exactly self-inverse.
+    """
+    effects = None
+    for sub in child:
+        if isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == "effects":
+            effects = sub
+            break
+    if effects is None:
+        effects = [sexpdata.Symbol("effects")]
+        child.append(effects)
+
+    justify = None
+    for eff in effects:
+        if isinstance(eff, list) and len(eff) > 0 and _sym(eff[0]) == "justify":
+            justify = eff
+            break
+    if justify is None:
+        justify = [sexpdata.Symbol("justify")]
+        effects.append(justify)
+
+    mirror_at = None
+    for index, word in enumerate(justify[1:], start=1):
+        if word == "mirror" or (isinstance(word, sexpdata.Symbol) and str(word) == "mirror"):
+            mirror_at = index
+            break
+    if mirror_at is None:
+        justify.append(sexpdata.Symbol("mirror"))
+        return
+    del justify[mirror_at]
+    if len(justify) == 1:
+        effects.remove(justify)
+        if len(effects) == 1:
+            child.remove(effects)
+
+
+def _mirror_text_box(child: list[Any]) -> None:
+    """Mirror a text box's polygon points and relative angle.
+
+    The serialized ``fp_text_box`` has no ``(at ...)`` node.  Its ``pts`` are
+    footprint-frame coordinates (negate Y), and ``(angle ...)`` is relative to
+    the footprint.  pcbnew 10.0.6 measurement (footprint rot 90, stored angle
+    -60) gives ``240``.
+
+    The footprint rotation cancels out of the angle formula, so the mirrored
+    relative angle is simply ``(180 - stored) % 360`` for both the board flip
+    and the library export.  ``justify`` is not touched here — callers decide
+    whether to toggle (board flip) or clear (library export) ``mirror``.
+    """
+    _mirror_child_y(child)
+
+    stored = 0.0
+    for sub in child:
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "angle":
+            stored = float(sub[1])
+            break
+    angle = (180.0 - stored) % 360.0
+    for sub in child:
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "angle":
+            sub[1] = normalize_number(angle)
+            break
+    else:
+        child.append([sexpdata.Symbol("angle"), normalize_number(angle)])
+
+
+def _flip_text_box(child: list[Any]) -> None:
+    """Board-side text box flip: shared geometry mirror plus ``mirror`` toggle.
+
+    No ``(unlocked ...)`` token is written because ``fp_text_box`` does not
+    accept one.
+    """
+    _mirror_text_box(child)
+    _toggle_text_mirror(child)
+
+
+def flip_fp_geometry(fp_node: list[Any]) -> None:
+    """Mirror a footprint's geometry about its own X axis (a side flip).
+
+    Implements the same transformation KiCad 10.0.6 applies in
+    ``FOOTPRINT::Flip(TOP_BOTTOM)``, measured on pcbnew:
+
+    * footprint ``(at x y rot)``: x/y unchanged, ``rot' = (180 - rot) % 360``;
+    * pad ``(at x y a)``: ``y' = -y``, ``a' = (180 - a) % 360``;
+    * ``fp_line``/``fp_rect``/``fp_circle``/``fp_poly``/``fp_curve``: every
+      ``start``/``end``/``center``/``mid``/``xy`` Y negates;
+    * ``fp_arc``: all three points mirror, then ``start``/``end`` swap so the
+      arc keeps its sweep direction;
+    * text (``property``/``fp_text``) ``(at x y a)``: ``y' = -y``,
+      ``a' = (180 - a) % 180``; ``mirror`` is toggled in ``(justify …)``,
+      creating ``(effects (justify mirror))`` when the text has no effects;
+    * ``fp_text_box``: polygon ``pts`` Y negates, ``(angle ...)`` mirrors to
+      ``(180 - stored) % 360`` (footprint-relative), ``mirror`` toggled in
+      ``justify``; no ``unlocked`` token is emitted;
+    * ``zone`` outlines: **known divergence** — pcbnew also mirrors the zone
+      outline about the footprint position, while this implementation leaves
+      the geometry untouched and only flips its layer (see
+      :func:`flip_fp_layers`).  Do not treat the current behaviour as KiCad
+      parity.
+
+    Layers are NOT flipped here; call :func:`flip_fp_layers` afterwards.  The
+    transformation is self-inverse for geometry and orientation, but text
+    angles are stored modulo 180: flipping twice restores the text's
+    orientation, not necessarily its serialized value (270 -> 90 -> 90).
+    """
+    _flip_fp_rotation(fp_node)
+    for child in fp_node:
+        if not (isinstance(child, list) and len(child) > 0):
+            continue
+        key = _sym(child[0])
+        if key in _PAD_TYPES:
+            _mirror_child_y(child)
+            _flip_pad_rotation(child)
+        elif key in _TEXT_TYPES:
+            _mirror_child_y(child)
+            _flip_text_rotation(child)
+            _toggle_text_mirror(child)
+        elif key == "fp_text_box":
+            _flip_text_box(child)
+        elif key in ("fp_line", "fp_rect", "fp_circle", "fp_poly", "fp_curve"):
+            _mirror_child_y(child)
+        elif key == "fp_arc":
+            _mirror_child_y(child)
+            _swap_arc_start_end(child)
+        elif key == "zone":
+            pass
+
+
+def _clear_text_mirror(child: list[Any]) -> None:
+    """Remove ``mirror`` from a text node's ``(effects … (justify …))``.
+
+    Prunes a ``justify`` left with no tokens and then an ``effects`` wrapper
+    whose only child was that justify, mirroring ``_toggle_text_mirror`` so a
+    cleared text box leaves no empty ``(justify)``/``(effects)`` behind.
+    """
+    for sub in list(child):
         if not (isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == "effects"):
             continue
-        for eff in sub:
+        for eff in list(sub[1:]):
             if not (isinstance(eff, list) and len(eff) > 0 and _sym(eff[0]) == "justify"):
                 continue
             eff[:] = [
@@ -508,6 +1061,24 @@ def _clear_text_mirror(child: list[Any]) -> None:
                 for e in eff
                 if not (e == "mirror" or (isinstance(e, sexpdata.Symbol) and str(e) == "mirror"))
             ]
+            if len(eff) == 1:
+                sub.remove(eff)
+        if len(sub) == 1:
+            child.remove(sub)
+
+
+def _strip_unlocked(child: list[Any]) -> None:
+    """Remove any ``(unlocked ...)`` child.
+
+    ``unlocked`` is not valid inside ``fp_text_box`` — KiCad fails to parse a
+    board/library containing it — so an input that already carries one is
+    healed on export.
+    """
+    child[:] = [
+        sub
+        for sub in child
+        if not (isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == "unlocked")
+    ]
 
 
 def _ensure_unlocked(child: list[Any]) -> None:
@@ -525,10 +1096,14 @@ def _ensure_unlocked(child: list[Any]) -> None:
 def _flip_footprint_to_front(node: list[Any]) -> None:
     """Transform a back-side (B.Cu) footprint node in place to the canonical
     front-side library form: negate child Y (the geometry mirror), negate pad
-    angles, mirror text angles (180-angle), and flip
-    every layer F↔B.  This is the exact inverse of KiCad placing the footprint
-    on the back side, so re-placing the exported library part on B.Cu yields
-    the original component.
+    angles, mirror text angles (180-angle), and flip every layer F↔B.
+
+    This is the inverse of KiCad placing the footprint on the back side for
+    pads, graphics and text (including text boxes), so re-placing the exported
+    library part on B.Cu yields the original component.  Zones are a known
+    divergence: the board flip mirrors zone outlines about the footprint
+    position, while this path leaves their geometry untouched and only flips
+    the layer (see :func:`flip_fp_geometry`).
     """
     for i in list(range(len(node) - 1, 1, -1)):
         child = node[i]
@@ -552,18 +1127,21 @@ def _flip_footprint_to_front(node: list[Any]) -> None:
             _set_child_at_rotation(child, 180.0 - (stored if stored is not None else 0.0))
             _clear_text_mirror(child)
             _ensure_unlocked(child)
-        elif key in ("fp_line", "fp_rect", "fp_circle", "fp_arc"):
+        elif key == "fp_text_box":
+            _mirror_text_box(child)
+            _clear_text_mirror(child)
+            _strip_unlocked(child)
+        elif key in ("fp_line", "fp_rect", "fp_circle", "fp_arc", "fp_curve"):
             _mirror_child_y(child)
             if key == "fp_arc":
                 _swap_arc_start_end(child)
         elif key == "fp_poly":
             _mirror_child_y(child)
         elif key == "zone":
-            # Zone outlines are stored in absolute board coordinates (the
-            # polygon here spans the footprint's placement origin, not a
-            # local frame), so they must not be mirrored or shifted when
-            # flipping the footprint.  The layer token is still flipped
-            # below so B.Cu -> F.Cu.
+            # Known divergence: pcbnew mirrors zone outlines about the
+            # footprint position on flip, but this export path leaves the
+            # geometry untouched (only the layer is flipped below).  See
+            # flip_fp_geometry's docstring.
             pass
     _flip_layers_recursive(node)
 
@@ -644,8 +1222,8 @@ def normalize_footprint_for_library(
             if prop_name in _INSTANCE_PROPERTIES:
                 text_type = "reference" if prop_name == "Reference" else "value"
                 if _has_fp_text_of_type(node, text_type):
-                    # The board already carries the text as fp_text (older
-                    # format); drop the duplicate property copy.
+                    # The board already carries the text as fp_text; drop the
+                    # duplicate property copy.
                     del node[i]
                 else:
                     # Convert to the library's fp_text form, keeping the board

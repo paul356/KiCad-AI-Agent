@@ -19,7 +19,7 @@ The netlist extraction functionality allows you to:
 | Extract netlist | `Extract the netlist from my schematic at /path/to/project.kicad_sch` |
 | Analyze project netlist | `Analyze the netlist in my KiCad project at /path/to/project.kicad_pro` |
 | Check component connections | `Show me the connections for R5 in my schematic at /path/to/project.kicad_sch` |
-| View formatted netlist | `Show me the netlist report for /path/to/project.kicad_sch` |
+| Summarize netlist | `Summarize the netlist for /path/to/project.kicad_sch` |
 
 ## Using Netlist Features
 
@@ -32,11 +32,17 @@ Extract the netlist from my schematic at /path/to/project.kicad_sch
 ```
 
 This will:
-- Parse the schematic file
-- Extract all components and their properties
-- Identify connections between components
+- Parse the schematic file for geometry (components, pins, wires, buses)
+- Export KiCad's own netlist (`kicad-cli sch export netlist --format kicadsexpr`)
+- Identify connections between components from that export
 - Analyze power and signal nets
 - Return comprehensive netlist information
+
+Net membership and net names are exactly KiCad's (for example `/MID` for a
+local label or `unconnected-(R1-Pad1)` for an unconnected pin). A working
+`kicad-cli` installation is required; without one the tool reports
+`kicad-cli not found; set KICAD_APP_PATH or install KiCad` rather than
+falling back to a geometry-derived netlist.
 
 ### Project-Based Netlist Extraction
 
@@ -61,21 +67,6 @@ This will provide:
 - All pins and their connections
 - Components connected to each pin
 - Net names for each connection
-
-### Viewing Netlist Reports
-
-For a formatted netlist report:
-
-```
-Show me the netlist report for /path/to/project.kicad_sch
-```
-
-This will load the `kicad://netlist/project_path` resource, showing:
-- Component summary
-- Net summary
-- Connection details
-- Power nets
-- Potential issues
 
 ## Understanding Netlist Data
 
@@ -168,7 +159,7 @@ For large schematics:
 If netlist extraction fails:
 
 1. **Check file paths**: Ensure the schematic file exists and has the correct extension
-2. **Verify file format**: Make sure the schematic is a valid KiCad 6+ .kicad_sch file
+2. **Verify file format**: Make sure the schematic is a valid KiCad 10.0+ .kicad_sch file
 3. **Check file permissions**: Ensure you have read access to the file
 4. **Look for syntax errors**: Recent edits might have corrupted the schematic file
 5. **Try a simpler schematic**: Start with a small test case to verify functionality

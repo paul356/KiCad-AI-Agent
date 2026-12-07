@@ -151,6 +151,9 @@ jobs:
     - name: Install jsdom
       run: npm install jsdom
 
+    - name: Run netlist unit tests (Windows code paths)
+      run: uv run python -m pytest tests/unit/utils/test_netlist_cli_export.py tests/unit/utils/test_netlist_parser.py -v --tb=short -o "addopts="
+
     - name: Run integration tests
       run: uv run python -m pytest tests/integration/ -v --tb=short -o "addopts="
 

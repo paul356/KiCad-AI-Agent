@@ -27,6 +27,7 @@ from kcaa.router.pns.shove import ShoveFailure, ShoveResult, TrackObstacle, shov
 from kcaa.router.pns.walkaround import WalkFailure, walkaround_line
 from kcaa.router.visibility_graph import build_visibility_graph
 from kcaa.router.world_model import Obstacle
+from kcaa.utils.cancellation import CancelToken, check_cancel
 
 MAX_WALKAROUND_ITER = 64
 MAX_SHOVE_DEPTH = 4
@@ -136,6 +137,7 @@ def route_engine(
     extra_fixed: Sequence[Obstacle] = (),
     net: str | None = None,
     board_outline: Polygon | None = None,
+    cancel: CancelToken | None = None,
 ) -> EngineResult:
     """Route ``start`` → ``end`` through the obstacle set with walkaround
     + shove, returning the final polyline and the pushed tracks.
@@ -146,9 +148,12 @@ def route_engine(
     ``MAX_SHOVE_DEPTH`` as the chain cap.
 
     ``extra_fixed`` extends the fixed-solid set that *shoved* tracks must
-    keep clear of, without making the route walk around it (used by
-    multi-leg routes: the copper of earlier legs is same-net to the
-    route — legal to touch — but foreign to every shoved track).
+    keep clear of, without making the route walk around it.  Two users:
+    multi-leg routes hand over earlier-leg copper (same-net to the route —
+    legal to touch — but foreign to every shoved track), and the router
+    hands over the route's own net copper (pads incl. endpoint pads,
+    tracks, vias), which a shoved foreign track must clear even though the
+    route line may touch it.
 
     ``net`` is the route's net, used by the final DRC audit to exempt
     same-net copper (the route's own pads / earlier legs): same-net
@@ -275,16 +280,21 @@ def route_engine(
     # sequence, with the hit track's fixed endpoints marked.
     frames: list[dict] = []
     while True:
+        check_cancel(cancel, "shove-round")
         movable_active = [t for i, t in enumerate(movable) if i not in promoted]
         movable_shapes_active = [s for i, s in enumerate(movable_shapes) if i not in promoted]
         # Movable tracks are shove candidates only when shoving is
         # enabled (``max_shove_depth != 0``); the walkaround-only
         # strategy treats every track as a fixed solid and routes around
         # it — DRC-clean, but the track is never displaced.
+        # Build the walk set by identity: obstacles and movable_shapes hold
+        # the same objects, so id-membership is exact and avoids O(n*m)
+        # dataclass/shape equality on boards with many tracks.
+        movable_shape_ids = {id(s) for s in movable_shapes_active}
         walk_obstacles = (
             obstacles
             if not shove_enabled
-            else [o for o in obstacles if o not in movable_shapes_active]
+            else [o for o in obstacles if id(o) not in movable_shape_ids]
         )
         if promoted:
             frames.append(
@@ -299,6 +309,7 @@ def route_engine(
                 }
             )
         node = ObstacleNode(walk_obstacles)
+        check_cancel(cancel, "walkaround")
         walked: list[tuple[float, float]] | None = None
         walk_err: PnsFailure | None = None
         # Lane-first: when the direct line itself is genuinely blocked
@@ -317,7 +328,9 @@ def route_engine(
             < clearance - 1e-9
         )
         lane = (
-            _try_parallel_lane(start, end, node, track_width, clearance) if direct_blocked else None
+            _try_parallel_lane(start, end, node, track_width, clearance, cancel=cancel)
+            if direct_blocked
+            else None
         )
         if lane is not None and board_limit is not None and not _line_in_board(lane, board_limit):
             lane = None  # a lane leaving the board outline is not a route
@@ -325,7 +338,9 @@ def route_engine(
             walked = lane
         else:
             try:
-                walked = _walkaround_solids(skeleton, node, track_width, clearance, frames=frames)
+                walked = _walkaround_solids(
+                    skeleton, node, track_width, clearance, frames=frames, cancel=cancel
+                )
                 if (
                     walked is not None
                     and board_limit is not None
@@ -363,6 +378,7 @@ def route_engine(
                     clearance,
                     frames=frames,
                     board_limit=board_limit,
+                    cancel=cancel,
                 )
 
         # Optimization 1 — shove-first fallback.  KiCad's SHOVE
@@ -397,6 +413,7 @@ def route_engine(
                         *extra_fixed,
                         _route_centerline_obstacle(seed, track_width, net),
                     ],
+                    cancel=cancel,
                 )
                 # shove_path never moves the caller's path: the current
                 # line is still the seed polyline.  It may now cross
@@ -404,7 +421,9 @@ def route_engine(
                 # *failed* line (not the skeleton), so when movable
                 # tracks were part of the lockup, the pushed state can
                 # converge where the first pass did not.
-                walked = _walkaround_solids(seed, node, track_width, clearance, frames=frames)
+                walked = _walkaround_solids(
+                    seed, node, track_width, clearance, frames=frames, cancel=cancel
+                )
                 if (
                     walked is not None
                     and board_limit is not None
@@ -487,6 +506,7 @@ def route_engine(
                     clearance=place_clearance,
                     max_depth=MAX_SHOVE_DEPTH if max_shove_depth is None else max_shove_depth,
                     fixed_obstacles=fixed,
+                    cancel=cancel,
                 )
             except ShoveFailure as exc:
                 # Same promotion path as the fallback: a pad-pinned
@@ -554,6 +574,7 @@ def route_engine(
             # positions for the ones processed earlier); the route snaps
             # LAST.
             for i, (_orig, disp) in enumerate(moved_pairs):
+                check_cancel(cancel, "shove-round")
                 wk = disp.width
                 hulls: list[Polygon] = [
                     _family_hull(o.shape, place_clearance + wk / 2.0)
@@ -607,6 +628,7 @@ def route_engine(
             # shove-failure path raise (nothing left to retry with).
             gate_failed: int | None = None
             for i, (_orig, disp) in enumerate(moved_pairs):
+                check_cancel(cancel, "shove-round")
                 snapped = list(disp_pts[i])
                 merged = _coalesce_stub_pairs(snapped)
                 merged = _merge_family_chain(merged)
@@ -637,6 +659,7 @@ def route_engine(
                                 if any(_chain_contains(orig2, track) for orig2, _ in moved_pairs)
                             },
                             clearance=clearance,
+                            cancel=cancel,
                         )
                         disp_pts[i] = merged
                     except PnsFailure:
@@ -698,7 +721,7 @@ def route_engine(
             orig_obstacle_ids.add(id(movable_shapes_active[i]))
 
     if out_path != skeleton:
-        route_hulls = family_hulls(obstacles, clearance, track_width, moved_pairs)
+        route_hulls = family_hulls(obstacles, clearance, track_width, moved_pairs, cancel=cancel)
         out_path = _snap45_line(out_path, route_hulls)
 
     # Coalesce the walkaround's stub pairs.  When a polyline passes
@@ -726,6 +749,7 @@ def route_engine(
                     moved_pairs=moved_pairs,
                     orig_obstacle_ids=orig_obstacle_ids,
                     clearance=clearance,
+                    cancel=cancel,
                 )
                 out_path = merged
             except PnsFailure:
@@ -757,6 +781,7 @@ def route_engine(
                         moved_pairs=moved_pairs,
                         orig_obstacle_ids=orig_obstacle_ids,
                         clearance=clearance,
+                        cancel=cancel,
                     )
                     out_path = shouldered
                 except PnsFailure:
@@ -781,6 +806,7 @@ def route_engine(
                         moved_pairs=moved_pairs,
                         orig_obstacle_ids=orig_obstacle_ids,
                         clearance=clearance,
+                        cancel=cancel,
                     )
                 except PnsFailure:
                     return False
@@ -798,6 +824,7 @@ def route_engine(
                     clearance,
                     track_width,
                     moved_pairs,
+                    cancel=cancel,
                 )
 
             merged_diag = merge_parallel_diagonals(
@@ -806,6 +833,7 @@ def route_engine(
                 track_width,
                 board_limit=board_limit,
                 audit=_audit_candidate,
+                cancel=cancel,
             )
             if merged_diag != out_path:
                 out_path = merged_diag
@@ -821,6 +849,7 @@ def route_engine(
                 track_width,
                 board_limit=board_limit,
                 audit=_audit_candidate,
+                cancel=cancel,
             )
             if absorbed != out_path:
                 out_path = absorbed
@@ -839,6 +868,7 @@ def route_engine(
         moved_pairs=moved_pairs,
         orig_obstacle_ids=orig_obstacle_ids,
         clearance=clearance,
+        cancel=cancel,
     )
 
     # Edge.Cuts containment: a route that escaped the outline would be
@@ -1409,6 +1439,7 @@ def family_hulls(
     clearance: float,
     width: float,
     moved_pairs: Sequence[tuple[TrackObstacle, TrackObstacle]] = (),
+    cancel: CancelToken | None = None,
 ) -> list[Polygon]:
     """Hulls the post-processing passes ride, built exactly like the
     engine builds them.
@@ -1422,11 +1453,12 @@ def family_hulls(
     the identical geometry.
     """
     place_clearance = clearance + CLEARANCE_EPS
-    hulls: list[Polygon] = [
-        _family_hull(o.shape, place_clearance + width / 2.0)
-        for o in obstacles
-        if o.shape is not None and not o.shape.is_empty
-    ]
+    hulls: list[Polygon] = []
+    for oi, o in enumerate(obstacles):
+        if oi % 64 == 0:
+            check_cancel(cancel, "postprocess")
+        if o.shape is not None and not o.shape.is_empty:
+            hulls.append(_family_hull(o.shape, place_clearance + width / 2.0))
     for _orig, disp in moved_pairs:
         hulls.append(
             LineString(disp.points).buffer(
@@ -1470,6 +1502,7 @@ def merge_parallel_diagonals(
     audit: Callable[[list[tuple[float, float]]], bool] | None = None,
     anchors: Sequence[tuple[tuple[float, float], float]] = (),
     keep_anchor_vertices: bool = False,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Merge 45-family staircases that no vertex-local pass can reach (#217).
 
@@ -1850,13 +1883,14 @@ def merge_parallel_diagonals(
     # until a full round changes nothing.  Each accepting round removes
     # at least one vertex, hence at most ``len(pts)`` rounds.
     for _round in range(max(1, len(pts))):
+        check_cancel(cancel, "postprocess")
         changed_a = _scan_runs()
         changed_b = _scan_stairs()
         if not changed_a and not changed_b:
             break
 
     if keep_anchor_vertices and anchor_pts:
-        out = _insert_collinear_anchors(out, anchor_pts, width)
+        out = _insert_collinear_anchors(out, anchor_pts, width, cancel=cancel)
 
     # Physical anchors stay exact (a consumed leg may have sourced the
     # new vertex from a float-noisy subtraction).
@@ -1869,6 +1903,8 @@ def _insert_collinear_anchors(
     pts: Sequence[tuple[float, float]],
     anchors: Sequence[tuple[tuple[float, float], float]],
     width: float,
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Re-insert anchors resting on a segment as collinear split points.
 
@@ -1880,7 +1916,9 @@ def _insert_collinear_anchors(
     (the pass's no-sub-width invariant wins over node identity).
     """
     out: list[tuple[float, float]] = [pts[0]]
-    for a, b in zip(pts, pts[1:]):
+    for si, (a, b) in enumerate(zip(pts, pts[1:])):
+        if si % 256 == 0:
+            check_cancel(cancel, "postprocess")
         dx, dy = b[0] - a[0], b[1] - a[1]
         seg_len2 = dx * dx + dy * dy
         if seg_len2 <= 1e-18:
@@ -1914,8 +1952,12 @@ def _absorb_terminal_stubs(
     width: float,
     board_limit: Polygon | None = None,
     audit: Callable[[list[tuple[float, float]]], bool] | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Absorb a sub-width stub at either end into the adjacent run (#216).
+
+    ``cancel`` is checked before each end's search; the pass is bounded by
+    the polyline length.
 
     The walkaround / lane / pad-exit stages can leave a path whose first
     or last segment is shorter than the track width: the anchoring
@@ -2022,6 +2064,7 @@ def _absorb_terminal_stubs(
         return audit is None or audit(cand)
 
     for _ in range(4 * len(out) + 16):
+        check_cancel(cancel, "postprocess")
         if len(out) < 4:
             break  # nothing left to absorb against a run
         min_len = min(_len(a, b) for a, b in zip(out, out[1:]))
@@ -2226,6 +2269,18 @@ def _family_hull(shape, margin: float) -> Polygon:
     return hull
 
 
+def _obstacle_desc(o: Obstacle) -> str:
+    """Human-readable obstacle identity for DRC failure messages.
+
+    Pads carry their footprint reference and pad name (``pad R5.1``) so a
+    failed audit names the exact copper that was hit, not just its kind.
+    """
+    ident = ".".join(part for part in (o.ref, o.name) if part)
+    if ident:
+        return f"{o.kind} {ident} (net {o.net})"
+    return f"{o.kind} (net {o.net})"
+
+
 def _audit_final_copper(
     out_path: Sequence[tuple[float, float]],
     width: float,
@@ -2235,6 +2290,9 @@ def _audit_final_copper(
     moved_pairs: Sequence[tuple[TrackObstacle, TrackObstacle]],
     orig_obstacle_ids: set[int],
     clearance: float,
+    *,
+    terminal_pads: Sequence[tuple[str | None, str | None]] = (),
+    cancel: CancelToken | None = None,
 ) -> None:
     """Final post-shove DRC audit of the engine output.
 
@@ -2246,22 +2304,35 @@ def _audit_final_copper(
     equal non-None nets are exempt (same-net copper needs no gap, ``None``
     nets are always audited).  Raises :class:`PnsFailure` on the first
     violation — the engine never hands back a DRC-violating polyline.
+
+    ``terminal_pads`` optionally names the route's own start/end pads as
+    ``(ref, pad_number)``.  Such a pad is exempt for the route line even
+    when its net metadata is missing or has been rewritten, but only the
+    instance that actually touches/contains one of the route endpoints
+    (a same-named edge-connector finger elsewhere is still audited).
+    When identities ARE supplied they are authoritative: a pad near an
+    endpoint that is not one of them is foreign copper and is audited
+    (no distance-based guessing).  When no identities are supplied (the
+    engine's internal audits), only a pad whose copper genuinely contains
+    the route's first or last point is treated as the terminal pad; a
+    pad merely grazing an endpoint is still audited.
     """
-    displaced_copper: list[tuple[Polygon, str | None, str]] = [
+    displaced_copper: list[tuple[Polygon, str | None, str, None]] = [
         (
             LineString(disp.points).buffer(disp.width / 2.0, cap_style="round", quad_segs=512),
             disp.net,
             f"shoved track (net {disp.net})",
+            None,
         )
         for _orig, disp in moved_pairs
     ]
-    world: list[tuple[Polygon, str | None, str]] = [
-        (o.shape, o.net, f"{o.kind} (net {o.net})")
+    world: list[tuple[Polygon, str | None, str, Obstacle | None]] = [
+        (o.shape, o.net, _obstacle_desc(o), o)
         for o in obstacles
         if (o.shape is not None and not o.shape.is_empty and id(o) not in orig_obstacle_ids)
     ]
     world.extend(
-        (o.shape, o.net, f"{o.kind} (net {o.net})")
+        (o.shape, o.net, _obstacle_desc(o), o)
         for o in extra_fixed
         if o.shape is not None and not o.shape.is_empty
     )
@@ -2270,15 +2341,45 @@ def _audit_final_copper(
     if not out_path or len(out_path) < 2:
         return
     route_copper = LineString(list(out_path)).buffer(width / 2.0, cap_style="round", quad_segs=512)
-    world.append((route_copper, net, f"route line (net {net})"))
+    world.append((route_copper, net, f"route line (net {net})", None))
+    terminal_pts = (Point(*out_path[0]), Point(*out_path[-1]))
+    terminal_ids = set(terminal_pads)
+
+    def _is_terminal_pad(other: Obstacle | None, poly: Polygon) -> bool:
+        if other is None or other.kind != "pad" or poly is not route_copper:
+            return False
+        if (other.ref, other.name) in terminal_ids:
+            # Identity alone is not enough: an edge connector may declare
+            # another finger with the same (ref, pad number) far from
+            # this route.  Only exempt the instance that actually touches
+            # one of the route's endpoints.
+            return any(
+                other.shape.contains(pt) or other.shape.distance(pt) <= 1e-6 for pt in terminal_pts
+            )
+        if terminal_ids:
+            # The caller named the terminal pads, so anything else is
+            # foreign copper.  Never guess: a pad within float noise of
+            # an endpoint is still a real clearance violation.
+            return False
+        # Engine-internal audit (no terminal identities available): the
+        # pad whose copper covers the route's own endpoint is the
+        # terminal pad, even when its net metadata is missing.  Mere
+        # proximity is not enough -- a foreign pad grazing the endpoint
+        # must still be audited.
+        return any(other.shape.contains(pt) for pt in terminal_pts)
 
     tree = STRtree([w[0] for w in world])
     auditees: list[tuple[Polygon, str | None, str]] = [(route_copper, net, "route line")]
-    auditees.extend(displaced_copper)
+    auditees.extend((poly, n, label) for poly, n, label, _o in displaced_copper)
     for poly, n, label in auditees:
-        for gi in tree.query(poly.buffer(clearance)):
-            other_poly, other_net, other_desc = world[gi]
+        check_cancel(cancel, "postprocess")
+        for ci, gi in enumerate(tree.query(poly.buffer(clearance))):
+            if ci % 64 == 0:
+                check_cancel(cancel, "postprocess")
+            other_poly, other_net, other_desc, other = world[gi]
             if other_poly is poly:
+                continue
+            if _is_terminal_pad(other, poly):
                 continue
             if n is not None and other_net is not None and n == other_net:
                 continue  # same net: no DRC gap required
@@ -2286,7 +2387,8 @@ def _audit_final_copper(
             if d < clearance - 1e-9:
                 raise PnsFailure(
                     f"final DRC audit: {label} comes within {d:.4f} mm of "
-                    f"{other_desc} (needs {clearance} mm clearance)"
+                    f"{other_desc} (needs {clearance} mm clearance)",
+                    last_path=list(out_path),
                 )
 
 
@@ -2298,6 +2400,7 @@ def _try_parallel_lane(
     clearance: float,
     max_offset: float = 4.0,
     step: float = 0.4,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]] | None:
     """Try a DRC-clean straight lane offset from the direct line.
 
@@ -2333,7 +2436,9 @@ def _try_parallel_lane(
     # v-stub) must keep the margin from all solids.
     def _lane_clear(s2: tuple[float, float], e2: tuple[float, float]) -> bool:
         lane = LineString([start, s2, e2, end])
-        for o in node.obstacles():
+        for oi, o in enumerate(node.obstacles()):
+            if oi % 64 == 0:
+                check_cancel(cancel, "walkaround")
             if o.shape is None or o.shape.is_empty:
                 continue
             if float(o.shape.distance(lane)) < margin - 1e-9:
@@ -2375,6 +2480,7 @@ def _walkaround_solids(
     clearance: float,
     max_iter: int = MAX_WALKAROUND_ITER,
     frames: list[dict] | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Bump the path around every fixed solid until collision-free.
 
@@ -2426,8 +2532,63 @@ def _walkaround_solids(
             (round((b[0] - a[0]) / _SNAP), round((b[1] - a[1]) / _SNAP)) for a, b in zip(p, p[1:])
         )
 
+    def _hull_for(obs: Obstacle) -> Polygon:
+        """Family hull for ``obs``, keeping the terminal anchors reachable.
+
+        A route terminal may sit exactly on the true clearance envelope
+        of a foreign obstacle (a pad one pitch away, the route's own
+        half-width included).  The hull margin carries CLEARANCE_EPS
+        beyond that envelope, so the hull would swallow the anchor and
+        ``walkaround_line`` would then project the end onto an arbitrary
+        hull side -- returning a polyline that never reaches the
+        requested endpoint.  The pad-replacement pass later bridges that
+        gap with straight copper through the neighbour, which is exactly
+        the direction-dependent ``0.0000 mm`` audit failure (#359).
+        Drop the epsilon only for such a hull: at the true envelope the
+        anchor lies on the hull edge (allowed, endpoint preserved).  An
+        anchor genuinely inside the envelope keeps the inflated hull, so
+        the walkaround cannot place it and fails loudly ("cannot walk
+        around ... obstacle") instead of emitting copper; the final DRC
+        audit remains the backstop.
+
+        Known limitation: when the anchor lies on the exact envelope of
+        a long thin obstacle, ``_family_hull`` keeps its rounded buffer
+        (the octagon guard rejects the area ratio).  Walking the sampled
+        arc chords can then cut a few micrometres inside the envelope,
+        and the final audit rejects the route.  This is loud (never
+        silent copper) and only affects anchors in a non-0/45° direction
+        around such a hull; 0°/45° anchors ride the flat family edges and
+        are routed.  Anchors that fall on the family octagon's slack --
+        on the true envelope but inside the octagon, i.e. a non-0/45°
+        direction -- take the inflated hull and fail likewise (measured
+        at 10°/22.5°/30°; at 10° forward fails while reverse routes,
+        which is pre-existing behaviour, not introduced by this fix).
+        In every case the route either comes back audit-clean or fails
+        loudly; it never emits silent copper.  Fixing these would need an
+        arc/slack-aware hull, which is out of scope for #359.
+        """
+        hull = _family_hull(obs.shape, hull_margin)
+        if hull.is_empty:
+            return hull
+        anchors = (pts[0], pts[-1])
+        if not any(hull.contains(Point(*p)) for p in anchors):
+            return hull
+        exact = _family_hull(obs.shape, clearance + half_w)
+        if exact.is_empty:
+            return hull
+        # ``contains`` is False for a point on the boundary, but the
+        # exact envelope lands the anchor exactly on it and float noise
+        # can put it a few ulps inside; treat that as on the edge (the
+        # case this whole branch is for).
+        if any(
+            exact.contains(Point(*p)) and exact.boundary.distance(Point(*p)) > 1e-9 for p in anchors
+        ):
+            return hull  # anchor genuinely inside the clearance envelope
+        return exact
+
     seen_paths.add(_sig(pts))
     for it in range(max_iter):
+        check_cancel(cancel, "walkaround")
         hit = node.nearest(pts, dfence=probe)
         if frames is not None:
             frames.append(
@@ -2458,7 +2619,7 @@ def _walkaround_solids(
         # The hull is snapped onto the 0/45/90 family (outer octagon):
         # walking family edges yields family-only segments, so no
         # arbitrary-angle chords remain on the detour.
-        hull = _family_hull(obs.shape, hull_margin)
+        hull = _hull_for(obs)
         if hull.is_empty:
             raise PnsFailure(
                 f"obstacle {obs.kind} has an empty hull",
@@ -2469,7 +2630,7 @@ def _walkaround_solids(
         best: list[tuple[float, float]] | None = None
         for cw in (True, False):
             try:
-                walked = walkaround_line(pts, hull, cw=cw)
+                walked = walkaround_line(pts, hull, cw=cw, cancel=cancel)
             except WalkFailure:
                 continue
             if best is None or _path_len(walked) < _path_len(best):
@@ -2517,6 +2678,7 @@ def _visibility_detour(
     clearance: float,
     frames: list[dict] | None = None,
     board_limit: Polygon | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]] | None:
     """Multi-bend detour via the visibility graph.
 
@@ -2579,8 +2741,9 @@ def _visibility_detour(
         start_layer=layer,
         end_layer=layer,
         board_limit=board_limit,
+        cancel=cancel,
     )
-    ids = graph.shortest_path(0, 1)
+    ids = graph.shortest_path(0, 1, cancel=cancel)
     if not ids:
         return None
     pts = [(graph.nodes[i].x, graph.nodes[i].y) for i in ids]

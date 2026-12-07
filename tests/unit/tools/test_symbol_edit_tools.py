@@ -13,6 +13,7 @@ fixture so the extraction runs on disk.  Only the index manager
 
 import asyncio
 import contextlib
+import math
 import os
 from pathlib import Path
 import shutil
@@ -20,6 +21,7 @@ import tempfile
 from unittest.mock import MagicMock, patch
 
 import pytest
+import sexpdata
 import skip
 
 # ---------------------------------------------------------------------------
@@ -117,6 +119,25 @@ _PRIVATE_VALUE_LIB_TEXT = """
 )
 """
 
+# Asymmetric body (bbox centre is off-anchor and changes under 180/270) with a
+# non-Reference field on the body's right side.  Used to prove that field
+# offsets rotate in the world frame rather than the lib frame.
+_ASYMMETRIC_LIB_TEXT = """
+(symbol "Asym"
+  (property "Reference" "U" (at 0 0 0) (effects (font (size 1.27 1.27))))
+  (property "Value" "Asym" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+  (property "MPN" "XYZ-1" (at 5 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+  (symbol "Asym_0_1"
+    (rectangle (start -1 2) (end 1 -1)))
+  (symbol "Asym_0_2"
+    (rectangle (start -4 20) (end 4 -10)))
+  (symbol "Asym_1_1"
+    (pin passive line (at -3 -0.5 0) (length 2)
+      (name "" (effects (font (size 1.27 1.27))))
+      (number "1" (effects (font (size 1.27 1.27))))))
+)
+"""
+
 # Base symbols for the (extends ...) merge tests (issue #261).  KLCBase
 # carries two private fields plus an ordinary field shared with the variants;
 # TLP3123 reproduces the stock KiCad 10 Relay_SolidState base.
@@ -199,6 +220,29 @@ _REAL_AQY282S_LIB_TEXT = """
     (show_name no) (do_not_autoplace no) (hide yes)
     (effects (font (size 1.27 1.27))))
   (embedded_fonts no)
+)
+"""
+
+
+# Minimal placed-symbol schematic that omits the optional ``dnp`` / ``on_board``
+# flag nodes (but keeps ``in_pos_files``) — used to prove missing flags are
+# inserted without disturbing existing nodes.
+_MINIMAL_NO_FLAG_SCH_TEXT = """(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0")
+  (uuid "11111111-1111-1111-1111-111111111111") (paper "A4")
+  (lib_symbols)
+  (symbol (lib_id "Device:R_Small") (at 100 100 0) (unit 1) (body_style 1)
+    (exclude_from_sim no) (in_bom yes) (in_pos_files yes)
+    (uuid "22222222-2222-2222-2222-222222222222")
+    (property "Reference" "R1" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "R_Small" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+    (property "Footprint" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+    (property "Datasheet" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+    (property "Description" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+    (pin "1" (uuid "33333333-3333-3333-3333-333333333333"))
+    (instances (project "test" (path "/11111111-1111-1111-1111-111111111111"
+      (reference "R1") (unit 1))))
+  )
+  (sheet_instances (path "/" (page "1")))
 )
 """
 
@@ -362,6 +406,223 @@ def _effects_hide_yes(node: list) -> bool:
         return False
 
     return walk(node)
+
+
+def _symbol_units(path: str, reference: str) -> list:
+    """Return every placed unit in *path* whose Reference equals *reference*."""
+    sch = skip.Schematic(path)
+    units = []
+    for sym in sch.symbol:
+        try:
+            if sym.property.Reference.value == reference:
+                units.append(sym)
+        except AttributeError:
+            continue
+    return units
+
+
+def _flag_node(raw_node: list, name: str) -> list | None:
+    """Return the direct ``(name ...)`` flag child of a placed symbol node."""
+    import sexpdata
+
+    for child in raw_node:
+        if (
+            isinstance(child, list)
+            and child
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == name
+        ):
+            return child
+    return None
+
+
+def _flag_value(raw_node: list, name: str) -> str | None:
+    """Return a flag's atom text (``yes`` / ``no`` / arbitrary), or None."""
+    import sexpdata
+
+    node = _flag_node(raw_node, name)
+    if node is None or len(node) < 2:
+        return None
+    atom = node[1]
+    return atom.value() if isinstance(atom, sexpdata.Symbol) else str(atom)
+
+
+def _flag_count(raw_node: list, name: str) -> int:
+    """Count direct flag children named *name*."""
+    import sexpdata
+
+    return sum(
+        1
+        for child in raw_node
+        if isinstance(child, list)
+        and child
+        and isinstance(child[0], sexpdata.Symbol)
+        and child[0].value() == name
+    )
+
+
+def _node_text(node: list) -> str:
+    """Serialise an s-expression node for byte-level content comparison."""
+    import sexpdata
+
+    return sexpdata.dumps(node)
+
+
+def _child_tags(raw_node: list) -> list[str]:
+    """Return the head tag of every list child of an s-expression node."""
+    import sexpdata
+
+    return [
+        child[0].value()
+        for child in raw_node
+        if isinstance(child, list) and child and isinstance(child[0], sexpdata.Symbol)
+    ]
+
+
+def _sexp_tag(node: object) -> str | None:
+    """Return an s-expression node's head symbol, or None for non-nodes."""
+    if not (isinstance(node, list) and node and isinstance(node[0], sexpdata.Symbol)):
+        return None
+    return node[0].value()
+
+
+def _sexp_child(node: list, tag: str) -> list | None:
+    """Return the first direct child of *node* whose head is *tag*."""
+    for child in node[1:]:
+        if _sexp_tag(child) == tag:
+            return child
+    return None
+
+
+def _fixture_lib_symbol(name: str = "Device:R_Small") -> list:
+    """Return the raw library ``(symbol ...)`` node from the schematic fixture."""
+    tree = sexpdata.loads(Path(SCHEMATIC_PATH).read_text())
+    lib_symbols = next(node for node in tree if _sexp_tag(node) == "lib_symbols")
+    return next(
+        node
+        for node in lib_symbols[1:]
+        if _sexp_tag(node) == "symbol" and len(node) >= 2 and node[1] == name
+    )
+
+
+def _r_small_rotated_half_height(rotation: int) -> float:
+    """Half-height of R_Small's world-space geometry at *rotation*.
+
+    Computed from the fixture's rectangle corners and pin endpoints, so the
+    assertion does not reuse the production bbox helper or its variables.
+    """
+    lib = _fixture_lib_symbol()
+    points: list[tuple[float, float]] = []
+    for unit in lib[2:]:
+        if _sexp_tag(unit) != "symbol":
+            continue
+        for primitive in unit[2:]:
+            tag = _sexp_tag(primitive)
+            if tag == "rectangle":
+                start = _sexp_child(primitive, "start")
+                end = _sexp_child(primitive, "end")
+                points.extend(
+                    [
+                        (float(start[1]), float(start[2])),
+                        (float(end[1]), float(end[2])),
+                    ]
+                )
+            elif tag == "pin":
+                at = _sexp_child(primitive, "at")
+                length = _sexp_child(primitive, "length")
+                x, y = float(at[1]), float(at[2])
+                points.append((x, y))
+                if length is not None:
+                    radians = math.radians(float(at[3]) if len(at) > 3 else 0.0)
+                    points.append(
+                        (
+                            x + float(length[1]) * math.cos(radians),
+                            y + float(length[1]) * math.sin(radians),
+                        )
+                    )
+
+    def rotate(px: float, py: float) -> tuple[float, float]:
+        r = rotation % 360
+        if r == 0:
+            return px, py
+        if r == 90:
+            return -py, px
+        if r == 180:
+            return -px, -py
+        if r == 270:
+            return py, -px
+        raise AssertionError(f"unsupported rotation {rotation}")
+
+    # lib is Y-up; the placed world frame is Y-down.
+    world_ys = [-rotate(px, py)[1] for px, py in points]
+    return (max(world_ys) - min(world_ys)) / 2.0
+
+
+def _raw_property_node(raw_node: list, name: str) -> list:
+    """Return the direct ``(property ...)`` child named *name*."""
+    for node in _property_nodes(raw_node):
+        if _property_atom_text(_property_parts(node)[1]) == name:
+            return node
+    raise AssertionError(f"property {name!r} not found in {raw_node!r}")
+
+
+def _raw_property_at(raw_node: list, name: str) -> tuple[float, float, int]:
+    """Return ``(x, y, rotation)`` from a placed property's ``at`` child."""
+    at = _sexp_child(_raw_property_node(raw_node, name), "at")
+    assert at is not None, f"property {name!r} has no at node"
+    rotation = int(float(at[3])) if len(at) > 3 else 0
+    return float(at[1]), float(at[2]), rotation
+
+
+def _raw_property_justify(raw_node: list, name: str) -> list[str]:
+    """Return a placed property's ``justify`` token texts (empty if absent)."""
+    effects = _sexp_child(_raw_property_node(raw_node, name), "effects")
+    if effects is None:
+        return []
+    justify = _sexp_child(effects, "justify")
+    if justify is None:
+        return []
+    return [
+        token.value() if isinstance(token, sexpdata.Symbol) else str(token) for token in justify[1:]
+    ]
+
+
+def _asym_lib_raw() -> list:
+    """Return the asymmetric test library symbol raw node."""
+    return sexpdata.loads(_ASYMMETRIC_LIB_TEXT)
+
+
+def _write_asym_schematic(
+    path: Path,
+    placements: list[tuple[str, float, float]],
+    body_style: int = 1,
+) -> list:
+    """Copy the fixture and insert asymmetric symbols at ``(ref, x, y)``."""
+    from kcaa.tools.symbol_edit_tools import _add_lib_symbol, _build_placed_symbol
+    from kcaa.utils.schematic_sexp_utils import save_schematic
+
+    shutil.copy(SCHEMATIC_PATH, path)
+    sch = skip.Schematic(str(path))
+    lib_raw = _asym_lib_raw()
+    _add_lib_symbol(sch.lib_symbols, lib_raw, "Test")
+    for reference, x, y in placements:
+        sch.new_from_list(
+            _build_placed_symbol(
+                "Test:Asym",
+                x,
+                y,
+                0,
+                1,
+                reference,
+                "Asym",
+                "sch-uuid",
+                "proj",
+                lib_raw,
+                body_style=body_style,
+            )
+        )
+    save_schematic(str(path), sch)
+    return lib_raw
 
 
 # ---------------------------------------------------------------------------
@@ -812,6 +1073,109 @@ class TestPrivateLibraryFields:
         for bad in bad_nodes:
             with pytest.raises(ValueError, match="Malformed property node"):
                 _parse_lib_property(bad)
+
+
+class TestPlaceSymbolFieldPlacement:
+    """Reference/Value follow the rotated body, not a constant offset (#380)."""
+
+    @staticmethod
+    def _build(rotation: int, anchor: tuple[float, float] = (50.0, 60.0)) -> list:
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+
+        return _build_placed_symbol(
+            "Device:R_Small",
+            anchor[0],
+            anchor[1],
+            rotation,
+            1,
+            "R9",
+            "1k",
+            "sch-uuid",
+            "proj",
+            _fixture_lib_symbol(),
+        )
+
+    @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+    def test_fields_sit_horizontally_above_the_rotated_body(self, rotation):
+        anchor_x, anchor_y = 50.0, 60.0
+        raw = self._build(rotation, (anchor_x, anchor_y))
+        half_height = _r_small_rotated_half_height(rotation)
+
+        ref_x, ref_y, ref_rot = _raw_property_at(raw, "Reference")
+        val_x, val_y, val_rot = _raw_property_at(raw, "Value")
+
+        assert ref_x == pytest.approx(anchor_x, abs=1e-6)
+        assert val_x == pytest.approx(anchor_x, abs=1e-6)
+        # Literal 2.6 mm is the KiCad 10 calibration value, independent of the
+        # production FIELD_GAP constant this test is meant to constrain.
+        assert ref_y == pytest.approx(anchor_y - half_height - 2.6, abs=1e-6)
+        assert val_y == pytest.approx(ref_y + 2.4, abs=1e-6)
+        assert ref_rot == 0
+        assert val_rot == 0
+        assert _raw_property_justify(raw, "Reference") == []
+        assert _raw_property_justify(raw, "Value") == []
+
+
+class TestNonReferenceFieldRotation:
+    """Non-Reference/Value fields rotate with the body in world coordinates."""
+
+    @pytest.mark.parametrize(
+        ("rotation", "ref_xy", "val_xy"),
+        [
+            (0, (49.0, 55.4), (49.0, 57.8)),
+            (90, (49.5, 56.4), (49.5, 58.8)),
+            (180, (51.0, 56.4), (51.0, 58.8)),
+            (270, (50.5, 54.4), (50.5, 56.8)),
+        ],
+    )
+    def test_reference_and_value_use_the_asymmetric_bbox_centre(self, rotation, ref_xy, val_xy):
+        """Pin the off-anchor bbox centre so centring cannot regress silently."""
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+
+        raw = _build_placed_symbol(
+            "Test:Asym",
+            50.0,
+            60.0,
+            rotation,
+            1,
+            "U9",
+            "Asym",
+            "sch-uuid",
+            "proj",
+            _asym_lib_raw(),
+        )
+        assert _raw_property_at(raw, "Reference")[:2] == pytest.approx(ref_xy, abs=1e-6)
+        assert _raw_property_at(raw, "Value")[:2] == pytest.approx(val_xy, abs=1e-6)
+
+    @pytest.mark.parametrize(
+        ("rotation", "expected_dx", "expected_dy"),
+        [
+            (0, 5.0, 0.0),
+            (90, 0.0, -5.0),
+            (180, -5.0, 0.0),
+            (270, 0.0, 5.0),
+        ],
+    )
+    def test_mpn_stays_on_the_same_world_side_of_the_body(self, rotation, expected_dx, expected_dy):
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+
+        anchor_x, anchor_y = 50.0, 60.0
+        raw = _build_placed_symbol(
+            "Test:Asym",
+            anchor_x,
+            anchor_y,
+            rotation,
+            1,
+            "U9",
+            "Asym",
+            "sch-uuid",
+            "proj",
+            _asym_lib_raw(),
+        )
+
+        mpn_x, mpn_y, _ = _raw_property_at(raw, "MPN")
+        assert mpn_x == pytest.approx(anchor_x + expected_dx, abs=1e-6)
+        assert mpn_y == pytest.approx(anchor_y + expected_dy, abs=1e-6)
 
 
 class TestExtendsPropertyMerge:
@@ -2055,6 +2419,326 @@ class TestSetComponentProperty:
                 pytest.fail("Footprint property is not hidden after update")
         pytest.fail("R1 not found in written schematic")
 
+    @staticmethod
+    def _assert_rejected(tools, path, items):
+        """Assert an item batch is rejected without touching the file."""
+        before = Path(path).read_bytes()
+        result = asyncio.run(tools["set_symbol_property"](schematic_path=path, items=items))
+        assert "error" in result, result
+        assert Path(path).read_bytes() == before
+        assert not os.path.exists(path + ".bak")
+        return result
+
+    def test_sets_dnp_and_bom_flags(self, tools, tmp_sch):
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[{"reference": "R1", "attributes": {"in_bom": False, "dnp": True}}],
+            )
+        )
+        assert result.get("success") is True, result
+        item = result["results"][0]
+        assert item["action"] == "attributes"
+        assert item["attributes_applied"] == ["dnp", "in_bom"]
+        assert item["units_updated"] == 1
+        assert item["units_where_updated"] == 0
+        assert item["units_where_added"] == 0
+
+        raw = _symbol_units(tmp_sch, "R1")[0]._pv._tree
+        assert _flag_value(raw, "dnp") == "yes"
+        assert _flag_value(raw, "in_bom") == "no"
+
+        listed = asyncio.run(
+            tools["list_symbol_properties"](schematic_path=tmp_sch, references=["R1"])
+        )
+        attributes = listed["results"][0]["attributes"]
+        assert attributes["dnp"] is True
+        assert attributes["in_bom"] is False
+
+    def test_flags_written_to_every_unit(self, tools, tmp_multi_sch):
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_multi_sch,
+                items=[{"reference": "U1", "attributes": {"dnp": True, "on_board": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["results"][0]["units_updated"] == 2
+        units = _symbol_units(tmp_multi_sch, "U1")
+        assert len(units) == 2
+        for unit in units:
+            raw = unit._pv._tree
+            assert _flag_value(raw, "dnp") == "yes"
+            assert _flag_value(raw, "on_board") == "no"
+
+    def test_sets_exclude_from_sim_on_every_unit(self, tools, tmp_multi_sch):
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_multi_sch,
+                items=[
+                    {
+                        "reference": "U1",
+                        "attributes": {"exclude_from_sim": True, "in_bom": False},
+                    }
+                ],
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["results"][0]["units_updated"] == 2
+        units = _symbol_units(tmp_multi_sch, "U1")
+        assert len(units) == 2
+        for unit in units:
+            raw = unit._pv._tree
+            assert _flag_value(raw, "exclude_from_sim") == "yes"
+            assert _flag_value(raw, "in_bom") == "no"
+
+        listed = asyncio.run(
+            tools["list_symbol_properties"](schematic_path=tmp_multi_sch, references=["U1"])
+        )
+        attributes = listed["results"][0]["attributes"]
+        assert attributes["exclude_from_sim"] is True
+        assert attributes["in_bom"] is False
+
+    def test_only_requested_flags_change(self, tools, tmp_sch):
+        asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[{"reference": "R1", "attributes": {"dnp": True}}],
+            )
+        )
+        raw = _symbol_units(tmp_sch, "R1")[0]._pv._tree
+        assert _flag_value(raw, "exclude_from_sim") == "no"
+        assert _flag_value(raw, "in_bom") == "yes"
+        assert _flag_value(raw, "on_board") == "yes"
+        assert _flag_value(raw, "dnp") == "yes"
+
+    def test_property_and_attributes_share_one_backup(self, tools, tmp_sch):
+        before = Path(tmp_sch).read_bytes()
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[
+                    {
+                        "reference": "R2",
+                        "property_name": "MPN",
+                        "property_value": "X1",
+                        "attributes": {"dnp": True, "on_board": False},
+                    }
+                ],
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["results"][0]["action"] == "added"
+        raw = _symbol_units(tmp_sch, "R2")[0]._pv._tree
+        assert _flag_value(raw, "dnp") == "yes"
+        assert _flag_value(raw, "on_board") == "no"
+        assert _property_pairs(raw)["MPN"] == "X1"
+
+        backups = list(Path(tmp_sch).parent.glob(Path(tmp_sch).name + ".bak*"))
+        assert len(backups) == 1
+        assert Path(tmp_sch + ".bak").read_bytes() == before
+
+    def test_inserts_missing_flags_and_keeps_existing_nodes(self, tools, tmp_path):
+        path = tmp_path / "no_flags.kicad_sch"
+        path.write_text(_MINIMAL_NO_FLAG_SCH_TEXT, encoding="utf-8")
+
+        before_raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        before_pos_node = _node_text(_flag_node(before_raw, "in_pos_files"))
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"dnp": True, "on_board": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+
+        after_raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_value(after_raw, "on_board") == "no"
+        assert _flag_value(after_raw, "dnp") == "yes"
+        assert _node_text(_flag_node(after_raw, "in_pos_files")) == before_pos_node
+        after_tags = _child_tags(after_raw)
+        # Existing nodes are not rewritten. New flags take their canonical
+        # place around the in_pos_files anchor, which therefore shifts right.
+        assert (
+            after_tags.index("on_board")
+            < after_tags.index("in_pos_files")
+            < after_tags.index("dnp")
+            < after_tags.index("uuid")
+        )
+        assert _flag_value(after_raw, "exclude_from_sim") == "no"
+        assert _flag_value(after_raw, "in_bom") == "yes"
+
+    def test_normalises_flag_node_with_extra_atoms(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace(
+            "(in_pos_files yes)", "(in_pos_files yes) (dnp yes extra)"
+        )
+        path = tmp_path / "extra_atoms.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"dnp": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_count(raw, "dnp") == 1
+        assert _node_text(_flag_node(raw, "dnp")) == "(dnp no)"
+
+    def test_removes_duplicate_flag_nodes(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace(
+            "(in_pos_files yes)", "(in_pos_files yes) (dnp no) (dnp yes)"
+        )
+        path = tmp_path / "duplicate_flags.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"dnp": True}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_count(raw, "dnp") == 1
+        assert _node_text(_flag_node(raw, "dnp")) == "(dnp yes)"
+
+    def test_dedupes_unrequested_flag_nodes(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace(
+            "(in_pos_files yes)", "(in_pos_files yes) (dnp yes) (dnp no)"
+        )
+        path = tmp_path / "unrequested_duplicates.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"in_bom": False}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_value(raw, "in_bom") == "no"
+        assert _flag_count(raw, "dnp") == 1
+        assert _node_text(_flag_node(raw, "dnp")) == "(dnp no)"
+
+        listed = asyncio.run(
+            tools["list_symbol_properties"](schematic_path=str(path), references=["R1"])
+        )
+        assert listed["results"][0]["attributes"]["dnp"] is False
+
+    def test_missing_flag_inserted_in_canonical_position(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace("(exclude_from_sim no) ", "").replace(
+            "(in_bom yes)", "(in_bom yes) (on_board yes)"
+        )
+        path = tmp_path / "missing_exclude.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=str(path),
+                items=[{"reference": "R1", "attributes": {"exclude_from_sim": True}}],
+            )
+        )
+        assert result.get("success") is True, result
+        raw = _symbol_units(str(path), "R1")[0]._pv._tree
+        assert _flag_value(raw, "exclude_from_sim") == "yes"
+        tags = _child_tags(raw)
+        assert tags.index("exclude_from_sim") < tags.index("in_bom")
+        assert tags.index("on_board") < tags.index("in_pos_files")
+        assert _node_text(_flag_node(raw, "in_pos_files")) == "(in_pos_files yes)"
+
+    def test_rejects_non_bool_attribute_value(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools, tmp_sch, [{"reference": "R1", "attributes": {"dnp": "yes"}}]
+        )
+        assert "bool" in result["error"]
+
+    def test_rejects_int_attribute_value(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools, tmp_sch, [{"reference": "R1", "attributes": {"dnp": 1}}]
+        )
+        assert "int" in result["error"]
+
+    def test_rejects_none_attribute_value(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools, tmp_sch, [{"reference": "R1", "attributes": {"dnp": None}}]
+        )
+        assert "NoneType" in result["error"]
+
+    def test_rejects_unknown_attribute_name(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools, tmp_sch, [{"reference": "R1", "attributes": {"bogus": True}}]
+        )
+        assert "bogus" in result["error"]
+
+    def test_rejects_empty_attributes(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"reference": "R1", "attributes": {}}])
+
+    def test_rejects_item_without_property_or_attributes(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"reference": "R1"}])
+
+    def test_rejects_property_named_like_flag(self, tools, tmp_sch):
+        result = self._assert_rejected(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "dnp", "property_value": "yes"}],
+        )
+        assert "dnp" in result["error"]
+
+    def test_rejects_attributes_without_reference(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"attributes": {"dnp": True}}])
+
+    def test_rejects_non_dict_attributes(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"reference": "R1", "attributes": ["dnp"]}])
+
+    def test_rejects_partial_property_pair(self, tools, tmp_sch):
+        self._assert_rejected(tools, tmp_sch, [{"reference": "R1", "property_name": "Value"}])
+
+    def test_partial_apply_writes_valid_item(self, tools, tmp_sch):
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[
+                    {"reference": "Z99", "attributes": {"dnp": True}},
+                    {
+                        "reference": "R2",
+                        "property_name": "MPN",
+                        "property_value": "X1",
+                        "attributes": {"dnp": True},
+                    },
+                ],
+            )
+        )
+        assert result["success"] is False, result
+        assert result["applied_count"] == 1
+        assert result["failure_count"] == 1
+        assert result["results"][0]["reference"] == "Z99"
+        assert "error" in result["results"][0]
+        assert result["results"][1]["success"] is True
+        raw = _symbol_units(tmp_sch, "R2")[0]._pv._tree
+        assert _flag_value(raw, "dnp") == "yes"
+        assert _property_pairs(raw)["MPN"] == "X1"
+
+    def test_flag_write_is_idempotent(self, tools, tmp_path):
+        path = tmp_path / "idempotent_flags.kicad_sch"
+        path.write_text(_MINIMAL_NO_FLAG_SCH_TEXT, encoding="utf-8")
+        for _ in range(2):
+            result = asyncio.run(
+                tools["set_symbol_property"](
+                    schematic_path=str(path),
+                    items=[{"reference": "R1", "attributes": {"dnp": True, "on_board": True}}],
+                )
+            )
+            assert result.get("success") is True, result
+            raw = _symbol_units(str(path), "R1")[0]._pv._tree
+            assert _flag_count(raw, "dnp") == 1
+            assert _flag_count(raw, "on_board") == 1
+            assert _flag_value(raw, "dnp") == "yes"
+            assert _flag_value(raw, "on_board") == "yes"
+
 
 # ---------------------------------------------------------------------------
 # TestListComponentProperties
@@ -2185,6 +2869,42 @@ class TestListComponentProperties:
         by_name = {p["name"]: p["value"] for p in result["results"][0]["properties"]}
         assert "MPN" in by_name, f"MPN not found in properties: {list(by_name)}"
         assert by_name["MPN"] == "RC0402FR-0710KL"
+
+    def test_reports_symbol_flags(self, tools, tmp_sch):
+        result = asyncio.run(
+            tools["list_symbol_properties"](
+                schematic_path=tmp_sch,
+                references=["R1"],
+            )
+        )
+        assert result.get("success") is True, result
+        entry = result["results"][0]
+        assert entry["attributes"] == {
+            "exclude_from_sim": False,
+            "in_bom": True,
+            "on_board": True,
+            "dnp": False,
+        }
+        # Flags are not (property ...) nodes and must not leak into properties.
+        assert "dnp" not in {p["name"] for p in entry["properties"]}
+
+    def test_missing_or_invalid_flag_is_null(self, tools, tmp_path):
+        text = _MINIMAL_NO_FLAG_SCH_TEXT.replace("(in_bom yes)", "(in_bom yes) (dnp maybe)")
+        path = tmp_path / "odd_flags.kicad_sch"
+        path.write_text(text, encoding="utf-8")
+        result = asyncio.run(
+            tools["list_symbol_properties"](
+                schematic_path=str(path),
+                references=["R1"],
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["results"][0]["attributes"] == {
+            "exclude_from_sim": False,
+            "in_bom": True,
+            "on_board": None,
+            "dnp": None,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2434,6 +3154,81 @@ class TestMoveComponent:
             except AttributeError:
                 continue
         pytest.fail("R1 not found in written schematic")
+
+    @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+    def test_rotation_repositions_fields_like_fresh_placement(self, tools, tmp_path, rotation):
+        """move_component(rotation=R) must match a fresh placement at R.
+
+        Uses an asymmetric body so 180/270 exercise a different bbox centre
+        and top edge than 0/90.
+        """
+        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
+
+        schematic = tmp_path / "asym.kicad_sch"
+        lib_raw = _write_asym_schematic(schematic, [("U1", 50.0, 50.0)])
+
+        result = asyncio.run(
+            tools["move_component"](
+                schematic_path=str(schematic),
+                reference="U1",
+                rotation=rotation,
+            )
+        )
+        assert result.get("success") is True, result
+
+        direct = _build_placed_symbol(
+            "Test:Asym",
+            50.0,
+            50.0,
+            rotation,
+            1,
+            "U1",
+            "Asym",
+            "sch-uuid",
+            "proj",
+            lib_raw,
+        )
+
+        sch = skip.Schematic(str(schematic))
+        moved = next(sym for sym in sch.symbol if sym.property.Reference.value == "U1")
+        moved_raw = moved._pv._tree
+
+        for name in ("Reference", "Value", "MPN"):
+            expected = _raw_property_at(direct, name)
+            actual = _raw_property_at(moved_raw, name)
+            assert actual[0] == pytest.approx(expected[0], abs=1e-6), name
+            assert actual[1] == pytest.approx(expected[1], abs=1e-6), name
+
+        if rotation == 90:
+            # Explicit world-side check: the MPN starts on the body's right
+            # at (x+5, y) and must end above the anchor, not below it.
+            mpn_x, mpn_y, _ = _raw_property_at(moved_raw, "MPN")
+            assert mpn_x == pytest.approx(50.0, abs=1e-6)
+            assert mpn_y == pytest.approx(45.0, abs=1e-6)
+
+    def test_rotation_uses_the_placement_body_style(self, tools, tmp_path):
+        """A De Morgan placement (body_style 2) must measure the style-2 box."""
+        schematic = tmp_path / "asym_style2.kicad_sch"
+        _write_asym_schematic(schematic, [("U1", 50.0, 50.0)], body_style=2)
+
+        result = asyncio.run(
+            tools["move_component"](
+                schematic_path=str(schematic),
+                reference="U1",
+                rotation=180,
+            )
+        )
+        assert result.get("success") is True, result
+
+        sch = skip.Schematic(str(schematic))
+        moved = next(sym for sym in sch.symbol if sym.property.Reference.value == "U1")
+        moved_raw = moved._pv._tree
+
+        # Style-2 rectangle (-4,20)..(4,-10) rotated 180° at (50,50):
+        # world bbox x ∈ [46,54], y ∈ [40,70]; centred Reference at (50,37.4).
+        # Style 1 would give (51.0, 46.4).
+        assert _raw_property_at(moved_raw, "Reference")[:2] == pytest.approx((50.0, 37.4), abs=1e-6)
+        assert _raw_property_at(moved_raw, "Value")[:2] == pytest.approx((50.0, 39.8), abs=1e-6)
 
     def test_move_xy_only(self, tools, tmp_sch):
         """move_component with only x/y deltas should translate but not rotate."""

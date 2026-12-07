@@ -15,6 +15,7 @@ from kcaa.utils.symbol_geometry import (
     compute_unit_bboxes,
     inflate_bbox,
     lib_bbox_to_world,
+    lib_point_to_world,
     union_bboxes,
 )
 
@@ -360,3 +361,28 @@ class TestLibBboxToWorld:
         # Width/height preserved; placement at origin with Y-flip.
         assert w.width == pytest.approx(1.0)
         assert w.height == pytest.approx(1.0)
+
+
+class TestLibPointToWorld:
+    def test_no_rotation_translation_and_y_flip(self):
+        assert lib_point_to_world(2.0, 3.0, 10.0, 20.0, rotation=0) == (12.0, 17.0)
+
+    @pytest.mark.parametrize(
+        ("rotation", "expected"),
+        [
+            (0, (12.0, 17.0)),
+            (90, (7.0, 18.0)),
+            (180, (8.0, 23.0)),
+            (270, (13.0, 22.0)),
+        ],
+    )
+    def test_right_angle_rotations(self, rotation, expected):
+        # lib (2, 3) → CCW rot → world = (10 + rx, 20 - ry)
+        assert lib_point_to_world(2.0, 3.0, 10.0, 20.0, rotation=rotation) == expected
+
+    def test_mirror_x_then_rotate(self):
+        # mirror x: (2,3)→(-2,3); rot 90 → (-3,-2); world = (10-3, 20+2)
+        assert lib_point_to_world(2.0, 3.0, 10.0, 20.0, rotation=90, mirror="x") == (
+            7.0,
+            22.0,
+        )

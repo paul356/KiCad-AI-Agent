@@ -162,7 +162,7 @@ The short version of these instructions also ships inside the plugin zip (`kicad
 3. Go to **Preferences → Plugins** and enable **Enable KiCad API**. The panel needs this IPC socket for **Reload PCB** and the `update_pcb_from_schematic` tool; without it those two fail, while file-based editing keeps working. This package does not declare the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
 4. Go to **Tools → External Plugins → Refresh Plugins**.
 5. Click **KiCad AI Assistant** in the plugin list to open the chat panel.
-6. Go to **Options → Settings** and enter your LLM API key.
+6. Go to **Server → Settings** and enter your LLM API key.
 
 The panel publishes the open project from the PCB editor. Editing tools that
 need a project (including the automatic pre-edit snapshots) therefore require
@@ -172,11 +172,15 @@ Save the project and open its PCB editor, then retry.
 
 ## Configuration
 
-Plugin settings are stored in the KiCad user config directory:
+Plugin settings are stored in the KiCad user config directory, under `kicad/<ver>/kcaa/`:
 
-Settings file: `~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Linux: `~/.config/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- macOS: `~/Library/Preferences/kicad/10.0/kcaa/kicad_ai_assistant.json`
+- Windows: `%APPDATA%\kicad\10.0\kcaa\kicad_ai_assistant.json`
 
-All settings can be changed through **Options → Settings** in the plugin panel:
+The file is created the first time you save the settings dialog, so its absence before that is normal.
+
+All settings can be changed through **Server → Settings** in the plugin panel:
 
 | Setting | Description | Default |
 |---------|-------------|---------|
@@ -232,7 +236,7 @@ kcaa
 - **PCB synchronisation** — Trigger *Update PCB from Schematic* via KiCad's IPC API
 - **PCB placement** — Query, move, rotate, flip, align, and distribute footprints; define or clear the board outline
 - **Design rules** — View and modify board-level design rules, net classes, and custom DRC rules
-- **DRC** — Run design-rule checks directly from the plugin
+- **DRC** — Open KiCad's DRC dialog from the plugin; violations are shown in KiCad
 - **Context management** — Automatic compaction of the LLM context window when it approaches the limit
 - **Session management** — Save, restore, and reset the current conversation; save design snapshots for rollback
 - **Skill system** — On-demand workflow guidance for the LLM via user-definable Markdown skill files
@@ -283,7 +287,7 @@ kcaa
 | `place_symbol_relative` | Place a symbol relative to an existing component |
 | `remove_symbol_from_schematic` | Remove placed symbol by reference |
 | `move_component` | Move and/or rotate a placed component |
-| `set_symbol_property` | Set a property field on a placed symbol |
+| `set_symbol_property` | Set property fields and DNP/BOM/board/simulation flags on a placed symbol |
 | `update_schematic_symbol_pin` | Rename a pin number and/or pin name in a schematic's cached `lib_symbols` copy |
 | `update_schematic_symbol_from_library` | Refresh a schematic's cached `lib_symbols` definition from the library (graphics, pins, unit sub-symbols and definition properties; placements keep their fields) |
 | `rename_symbol` | Rename a placed symbol's reference designator |
@@ -293,7 +297,9 @@ kcaa
 | `connect_points_with_wire` | Route a smart orthogonal wire between two points |
 | `connect_pins_with_wire` | Connect two symbol pins with a wire |
 | `delete_wire_from_schematic` | Remove wire segments by endpoints |
-| `add_label_to_schematic` | Add a local net label |
+| `delete_junctions_from_schematic` | Remove junction dots by coordinate |
+| `prune_orphan_junctions` | Delete unreferenced junction dots (no pin or label, at most one wire or bus) |
+| `add_label_to_schematic` | Add a local, global, or hierarchical net label at a position; justify follows the angle |
 | `list_labels_in_schematic` | List all local net labels |
 | `delete_label_from_schematic` | Delete net labels |
 | `add_no_connect` | Add a no-connect flag at a pin coordinate |
@@ -378,6 +384,8 @@ kcaa
 | `add_board_outline_arc` | Add an arc to the board outline |
 | `set_board_outline_rect` | Set a rectangular board outline (with optional rounded corners) |
 | `set_footprint_property` | Set a property field on a footprint |
+| `get_footprint_text` | Read a footprint text field's size, thickness, position, rotation, alignment, layer, and visibility |
+| `set_footprint_text` | Set a footprint text field's size, thickness, position, rotation, alignment, or visibility |
 | `add_footprints_to_pcb` | Import footprints from footprint libraries onto the board at given positions, assigning every pad's net |
 | `remove_footprints_from_pcb` | Remove footprints from the board by reference designator (batch) |
 | `update_pcb_from_schematic` | Trigger *Update PCB from Schematic* via KiCad IPC |
@@ -476,12 +484,9 @@ kcaa/
 ├── run_tests.py             # Test runner script
 ├── kcaa/                    # MCP server package
 │   ├── server.py            # Server setup and tool registration
-│   ├── config.py            # Configuration and KiCad path detection
 │   ├── context.py           # Request context management
 │   ├── tools/               # All MCP tool implementations
-│   ├── resources/           # MCP resource handlers
-│   ├── prompts/             # MCP prompt templates
-│   └── utils/               # Utility functions
+│   └── utils/               # Utility functions (config.py: Config singleton and KiCad paths)
 ├── kicad_plugin/            # KiCad action plugin
 │   ├── __init__.py          # Plugin entry point (KiCadAIPlugin)
 │   ├── server_manager.py    # Start/stop the kcaa subprocess
@@ -516,7 +521,7 @@ kcaa/
 - This is a current KiCad IPC limitation. Use **File → Reload** or press **Ctrl+Z / Ctrl+Y** to trigger a refresh in the schematic editor.
 
 **LLM API errors:**
-- Confirm the API key is correct in **Options → Settings**.
+- Confirm the API key is correct in **Server → Settings**.
 - Check that `llm_model` is a valid model name for your chosen provider.
 
 ## Contributing

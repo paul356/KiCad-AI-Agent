@@ -1,8 +1,8 @@
 """Wire editing tools for KiCad MCP server.
 
 Provides tools to draw and delete wire segments in KiCad schematics using
-the skip library.  Junctions have no standalone tools; the wire tools place
-them automatically where connectivity requires.
+the skip library.  Junctions are placed automatically where connectivity
+requires them, and can be deleted or pruned by coordinate.
 """
 
 from collections.abc import Sequence
@@ -16,7 +16,7 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
-from kcaa.utils.netlist_parser import _normalize_iterable
+from kcaa.utils.netlist_parser import SchematicParser, _normalize_iterable, iter_component_pins
 from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
 from kcaa.utils.skip_helpers import sym_pin_world_coords
@@ -31,6 +31,14 @@ log = logging.getLogger(__name__)
 _LEAD_OUT_DIST: float = 2.54  # mm — one KiCad grid step, pulls wire into open space
 _PIN_COLLISION_TOL: float = 0.5  # mm — clearance radius around each obstacle pin
 _DUMP_MAX_REJECTED: int = 64  # cap rejected-candidate records per angle pair
+
+
+# ---------------------------------------------------------------------------
+# Junction cleanup constants
+# ---------------------------------------------------------------------------
+
+# mm — coordinate match radius for junction lookup and attachment counting
+_JUNCTION_MATCH_TOL: float = 0.01
 
 
 # ---------------------------------------------------------------------------
@@ -66,11 +74,13 @@ def _point_on_open_segment(
     by: float,
     tol: float,
 ) -> bool:
-    """Return True if point P lies strictly inside axis-aligned segment A→B.
+    """Return True if point P lies strictly inside segment A→B.
 
     'Strictly inside' means the point is not at either endpoint, so that the
-    two connected pins do not self-collide with their own wire.
-    Works only for horizontal or vertical segments.
+    two connected pins do not self-collide with their own wire.  Horizontal
+    and vertical segments keep the coordinate-wise tolerance test; other
+    orientations use the perpendicular distance to the line and the
+    projection distance from A, with the same strict-interior margin.
     """
     if abs(ay - by) < 1e-9:  # horizontal segment
         if abs(py - ay) > tol:
@@ -84,7 +94,19 @@ def _point_on_open_segment(
         lo = min(ay, by) + tol
         hi = max(ay, by) - tol
         return lo <= py <= hi
-    return False
+
+    # Diagonal segment: perpendicular distance to the infinite line, then
+    # the projection of AP onto AB measured in mm from A.
+    dx = bx - ax
+    dy = by - ay
+    length_sq = dx * dx + dy * dy
+    if length_sq <= 1e-18:
+        return False  # zero-length segment has no interior
+    length = math.sqrt(length_sq)
+    if abs(dx * (py - ay) - dy * (px - ax)) > tol * length:
+        return False
+    proj = ((px - ax) * dx + (py - ay) * dy) / length
+    return tol <= proj <= length - tol
 
 
 def _route_collides(
@@ -1321,7 +1343,7 @@ def _collect_anchor_points(sch: Any) -> list[tuple[float, float]]:
 
     A local/global/hierarchical label or an existing junction dot anchored
     anywhere on a wire segment joins that segment's net in KiCad (enforced
-    in ``netlist_parser._build_netlist`` Step 2c, issue #100 fix).  A
+    in ``netlist_parser._build_point_to_net`` Step 2c, issue #100 fix).  A
     routed wire crossing such an anchor would silently merge nets, so the
     anchors are folded into the router obstacle set.  Power-symbol tips are
     already covered by ``_collect_all_pin_positions`` (power symbols expose
@@ -1628,6 +1650,144 @@ def _add_junction_and_split(sch: Any, px: float, py: float, tol: float = 0.01) -
         created = True
     _split_wires_at_point(sch, px, py, tol)
     return created
+
+
+# ---------------------------------------------------------------------------
+# Junction cleanup helpers
+# ---------------------------------------------------------------------------
+
+
+def _junction_coords(junction: Any) -> tuple[float, float] | None:
+    """Return a junction's (x, y) in mm, or ``None`` if it cannot be read."""
+    try:
+        at = junction.at.value
+        return float(at[0]), float(at[1])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _is_power_symbol(ref: str, comp: dict[str, Any]) -> bool:
+    """Return True for virtual power symbols (their pins are counted once)."""
+    return ref == "#PWR?" or str(comp.get("lib_id", "")).startswith("power:")
+
+
+def _collect_parser_pin_points(parser: SchematicParser) -> list[tuple[float, float]]:
+    """Collect every pin/sheet-pin point that blocks junction pruning.
+
+    Includes:
+
+    * one entry per symbol pin, from the world coordinates
+      ``SchematicParser`` already computes for net assignment;
+    * one per power-symbol pin tip, from the parser's power-connection list.
+      This mirrors the ``power:*`` symbols the component walk already sees
+      (the walk skips them here so they are counted once) and is kept as
+      belt-and-braces for power symbols whose reference does not resolve to
+      ``#PWR<n>``;
+    * one per hierarchical sheet pin (sheet-pin coordinates are absolute in
+      the file).
+
+    No de-duplication: two pins on one point are two pins.
+    """
+    points: list[tuple[float, float]] = []
+
+    for ref, comp in parser.component_info.items():
+        # Sheet pins are counted from the sheet walk below.  Power symbols
+        # are counted at their pin tips instead: their pins are present in
+        # the component pin lists, so this avoids counting them twice.
+        if comp.get("type") == "sheet" or _is_power_symbol(ref, comp):
+            continue
+        for _unit, pin in iter_component_pins(comp):
+            try:
+                points.append((float(pin["x"]), float(pin["y"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    points.extend(parser.power_pin_points)
+
+    for comp in parser.component_info.values():
+        if comp.get("type") != "sheet":
+            continue
+        for _unit, pin in iter_component_pins(comp):
+            try:
+                points.append((float(pin["x"]), float(pin["y"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    return points
+
+
+def _collect_parser_label_points(parser: SchematicParser) -> list[tuple[float, float]]:
+    """Collect local, global, and hierarchical net-label anchors."""
+    points: list[tuple[float, float]] = []
+    for label in parser.labels + parser.global_labels + parser.hierarchical_labels:
+        position = label.get("position") or {}
+        try:
+            points.append((float(position["x"]), float(position["y"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return points
+
+
+def _point_within(
+    px: float,
+    py: float,
+    points: Sequence[tuple[float, float]],
+    tol: float,
+) -> bool:
+    """Return True when any point in *points* is within *tol* of (px, py)."""
+    return any(abs(x - px) <= tol and abs(y - py) <= tol for x, y in points)
+
+
+def _wire_touches_point(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    px: float,
+    py: float,
+    tol: float,
+) -> bool:
+    """Return True when wire A→B has an endpoint at or passes through (px, py).
+
+    A wire counts once whether the point is one of its endpoints or lies on
+    its interior; the strict-interior gate is
+    :func:`_point_on_open_segment`, which excludes the endpoints, so both
+    tests are needed.
+    """
+    endpoint = (abs(ax - px) <= tol and abs(ay - py) <= tol) or (
+        abs(bx - px) <= tol and abs(by - py) <= tol
+    )
+    return endpoint or _point_on_open_segment(px, py, ax, ay, bx, by, tol)
+
+
+def _junction_attachment(
+    px: float,
+    py: float,
+    wires: Sequence[tuple[float, float, float, float]],
+    buses: Sequence[tuple[float, float, float, float]],
+    pin_points: Sequence[tuple[float, float]],
+    label_points: Sequence[tuple[float, float]],
+    tol: float,
+) -> tuple[int, int, bool, bool]:
+    """Return how a junction at (px, py) attaches to the schematic.
+
+    Returns ``(wires, buses, has_pin, has_label)``; each count is the
+    number of distinct segments (wire or bus) with an endpoint at or an
+    interior through the point.  A bus T is a conductor node just like a
+    wire T, so both counts matter to the pruning rule.
+    """
+    touching_wires = sum(
+        1 for ax, ay, bx, by in wires if _wire_touches_point(ax, ay, bx, by, px, py, tol)
+    )
+    touching_buses = sum(
+        1 for ax, ay, bx, by in buses if _wire_touches_point(ax, ay, bx, by, px, py, tol)
+    )
+    return (
+        touching_wires,
+        touching_buses,
+        _point_within(px, py, pin_points, tol),
+        _point_within(px, py, label_points, tol),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2172,4 +2332,310 @@ def register_wire_edit_tools(mcp: FastMCP) -> None:
         }
         if not_found:
             result["not_found"] = not_found
+        return result
+
+    @mcp.tool()
+    async def delete_junctions_from_schematic(
+        schematic_path: str,
+        points: list[dict],
+        tolerance: float = 0.01,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Delete junction dots from a KiCad schematic by coordinate.
+
+        Opens the schematic once, removes every junction whose position
+        matches one of the supplied points, then writes the file once.  A
+        point is "found" when at least one junction matches it; every
+        junction at a matching coordinate is removed (so two coincident
+        dots and one point delete both, and duplicate points both report as
+        found).
+
+        Use this to clear junction dots left behind after
+        ``delete_wire_from_schematic``; ``prune_orphan_junctions`` does the
+        same by connectivity rule instead of coordinates.
+
+        Each entry in ``points`` must be a dict with keys ``x`` and ``y``
+        (floats, mm).  Coordinates are KiCad screen coordinates (**+Y is
+        down**).
+
+        A backup (.kicad_sch.bak) is written before saving.
+
+        Args:
+            schematic_path: Absolute path to the target .kicad_sch file.
+            points: List of junction specs, each ``{"x": float, "y": float}``.
+            tolerance: Maximum coordinate difference considered a match
+                (default 0.01 mm).
+
+        Returns:
+            dict with keys:
+                success (bool),
+                deleted_count (int) — junction objects removed,
+                deleted (list[dict]) — ``{x, y}`` of each removed junction,
+                not_found (list[int]) — 0-based indices of points with no
+                    junction in the schematic (only when non-empty),
+                file_modified (str), backup_path (str).
+        """
+        if not schematic_path.endswith(".kicad_sch"):
+            return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
+        if not os.path.isfile(schematic_path):
+            return {"error": f"Schematic file not found: {schematic_path!r}"}
+        if not points:
+            return {"error": "The 'points' list must not be empty"}
+
+        parsed: list[tuple[float, float]] = []
+        for i, spec in enumerate(points):
+            try:
+                px = float(spec["x"])
+                py = float(spec["y"])
+            except (KeyError, TypeError, ValueError) as exc:
+                return {"error": f"Junction point at index {i} is invalid: {exc}"}
+            for name, val in [("x", px), ("y", py)]:
+                if not math.isfinite(val):
+                    return {
+                        "error": (
+                            f"Junction point at index {i}: '{name}' must be a "
+                            f"finite number (got {val})"
+                        )
+                    }
+            parsed.append((px, py))
+
+        try:
+            sch = safe_schematic(schematic_path)
+        except Exception as exc:
+            return {"error": f"Failed to open schematic: {exc}"}
+
+        try:
+            try:
+                all_junctions = list(sch.junction)
+            except (AttributeError, TypeError):
+                all_junctions = []
+
+            to_delete: list[Any] = []
+            matched = [False] * len(parsed)
+            deleted: list[dict[str, float]] = []
+
+            for junction in all_junctions:
+                coords = _junction_coords(junction)
+                if coords is None:
+                    continue
+                jx, jy = coords
+                hit = False
+                for i, (px, py) in enumerate(parsed):
+                    if abs(jx - px) <= tolerance and abs(jy - py) <= tolerance:
+                        matched[i] = True
+                        hit = True
+                if hit:
+                    to_delete.append(junction)
+                    deleted.append({"x": jx, "y": jy})
+
+            not_found = [i for i, m in enumerate(matched) if not m]
+
+            if not to_delete:
+                return {
+                    "error": "No junction matched any of the provided points within tolerance",
+                    "not_found": not_found,
+                }
+
+            for junction in to_delete:
+                junction.delete()
+
+            backup_path = save_schematic(schematic_path, sch)
+        except Exception as exc:
+            return {"error": f"Failed to delete junction: {exc}"}
+
+        result: dict[str, Any] = {
+            "success": True,
+            "deleted_count": len(to_delete),
+            "deleted": deleted,
+            "file_modified": schematic_path,
+            "backup_path": backup_path or (schematic_path + ".bak"),
+        }
+        if not_found:
+            result["not_found"] = not_found
+        return result
+
+    @mcp.tool()
+    async def prune_orphan_junctions(
+        schematic_path: str,
+        dry_run: bool = True,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Delete junction dots that no pin, label, or second wire/bus references.
+
+        A junction is deleted **only** when both conditions hold
+        (coordinates match within 0.01 mm):
+
+        1. no symbol pin, power-symbol pin, local/global/hierarchical net
+           label, or hierarchical sheet pin lies at the point, and
+        2. at most one wire or bus segment touches the point — counting a
+           segment once whether one of its endpoints is there or its
+           interior passes through it.
+
+        Everything else is kept.  This is deliberately conservative:
+        KiCad can attach a conductor *mid-segment*, where the junction is
+        the only thing making the connection.  A pin landing on a wire's
+        interior, two wires crossing with a junction, a bus T, or a wire
+        ending on another wire's interior (an unsplit T) all have at most
+        one endpoint at the point; pruning them would silently disconnect
+        a pin or change the netlist.  Even two collinear wire ends meeting
+        at a point are kept: a leftover green dot is harmless, a broken net
+        is not.  Do not "optimise" this back to a bare connection count.
+
+        Pin coordinates are reused from
+        ``kcaa.utils.netlist_parser`` (the same world coordinates used for
+        net assignment); no symbol transform is re-derived.  Wire and bus
+        interiors are tested with :func:`_point_on_open_segment`.
+
+        ``dry_run=True`` (the default) only reports candidates: it neither
+        writes the schematic nor creates a backup.  With ``dry_run=False``
+        the file is written once (with a .kicad_sch.bak backup), and only
+        when at least one junction would be deleted.
+
+        Args:
+            schematic_path: Absolute path to the target .kicad_sch file.
+            dry_run: When True (default), report candidates without writing.
+
+        Returns:
+            dict with keys:
+                success (bool),
+                dry_run (bool),
+                candidates (list[dict]) — every junction that would be
+                    deleted, as ``{x, y, wires, buses, has_pin, has_label}``;
+                    ``wires`` and ``buses`` count distinct touching
+                    segments (kept separate so a reviewer can see what the
+                    dot joins), and the two booleans are always false for a
+                    reported candidate (either one true keeps the junction),
+                junction_count (int) — junctions scanned,
+                deleted_count (int) — only for ``dry_run=False``,
+                deleted (list[dict]) — ``{x, y}`` actually removed,
+                file_modified (str | None) — ``None`` when nothing was
+                    written,
+                backup_path (str | None) — ``None`` when nothing was written.
+        """
+        if not schematic_path.endswith(".kicad_sch"):
+            return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
+        if not os.path.isfile(schematic_path):
+            return {"error": f"Schematic file not found: {schematic_path!r}"}
+
+        try:
+            parser = SchematicParser(schematic_path)
+            parsed = parser.parse_geometry()
+        except Exception as exc:
+            return {"error": f"Failed to open schematic: {exc}"}
+
+        pin_points = _collect_parser_pin_points(parser)
+        label_points = _collect_parser_label_points(parser)
+
+        wires: list[tuple[float, float, float, float]] = []
+        for wire in parsed.get("wires") or []:
+            try:
+                wires.append(
+                    (
+                        float(wire["start"]["x"]),
+                        float(wire["start"]["y"]),
+                        float(wire["end"]["x"]),
+                        float(wire["end"]["y"]),
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        buses: list[tuple[float, float, float, float]] = []
+        for bus in parsed.get("buses") or []:
+            try:
+                buses.append(
+                    (
+                        float(bus["start"]["x"]),
+                        float(bus["start"]["y"]),
+                        float(bus["end"]["x"]),
+                        float(bus["end"]["y"]),
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        junction_points: list[tuple[float, float]] = []
+        for junction in parsed.get("junctions") or []:
+            try:
+                junction_points.append((float(junction["x"]), float(junction["y"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        candidates: list[dict[str, Any]] = []
+        for jx, jy in junction_points:
+            wires_touching, buses_touching, has_pin, has_label = _junction_attachment(
+                jx, jy, wires, buses, pin_points, label_points, _JUNCTION_MATCH_TOL
+            )
+            if wires_touching + buses_touching <= 1 and not has_pin and not has_label:
+                candidates.append(
+                    {
+                        "x": jx,
+                        "y": jy,
+                        "wires": wires_touching,
+                        "buses": buses_touching,
+                        "has_pin": has_pin,
+                        "has_label": has_label,
+                    }
+                )
+
+        result: dict[str, Any] = {
+            "success": True,
+            "dry_run": dry_run,
+            "candidates": candidates,
+            "junction_count": len(junction_points),
+        }
+        if dry_run:
+            return result
+
+        deleted: list[dict[str, float]] = []
+        backup_path: str | None = None
+        file_modified: str | None = None
+
+        if candidates:
+            try:
+                sch = safe_schematic(schematic_path)
+            except Exception as exc:
+                return {"error": f"Failed to open schematic: {exc}"}
+
+            try:
+                try:
+                    all_junctions = list(sch.junction)
+                except (AttributeError, TypeError):
+                    all_junctions = []
+
+                matched = [False] * len(candidates)
+                to_delete: list[Any] = []
+                for junction in all_junctions:
+                    coords = _junction_coords(junction)
+                    if coords is None:
+                        continue
+                    jx, jy = coords
+                    for i, candidate in enumerate(candidates):
+                        if matched[i]:
+                            continue
+                        if (
+                            abs(jx - candidate["x"]) <= _JUNCTION_MATCH_TOL
+                            and abs(jy - candidate["y"]) <= _JUNCTION_MATCH_TOL
+                        ):
+                            to_delete.append(junction)
+                            deleted.append({"x": jx, "y": jy})
+                            matched[i] = True
+                            break
+
+                if to_delete:
+                    for junction in to_delete:
+                        junction.delete()
+                    backup_path = save_schematic(schematic_path, sch)
+                    file_modified = schematic_path
+            except Exception as exc:
+                return {"error": f"Failed to prune junctions: {exc}"}
+
+        result.update(
+            {
+                "deleted_count": len(deleted),
+                "deleted": deleted,
+                "file_modified": file_modified,
+                "backup_path": backup_path,
+            }
+        )
         return result

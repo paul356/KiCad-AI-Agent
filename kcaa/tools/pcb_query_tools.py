@@ -8,6 +8,7 @@ boxes, net list, and ratsnest (unconnected pads).
 
 from collections import defaultdict
 import contextlib
+import fnmatch
 import logging
 import math
 import re
@@ -29,6 +30,10 @@ from kcaa.utils.pcb_footprint_utils import (
     get_fp_at,
     get_fp_layer,
     get_fp_property,
+    get_fp_reference,
+    get_fp_text_geometry,
+    iter_footprint_nodes,
+    iter_fp_text_fields,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.project_resolution import find_project_file
@@ -38,11 +43,10 @@ log = logging.getLogger(__name__)
 
 
 def _collect_top_level_nets(data: list[Any]) -> tuple[dict[int, str], dict[str, int]]:
-    """Return board net lookup tables from top-level ``(net ...)`` entries.
+    """Return board net lookup tables from top-level ``(net "<name>")`` entries.
 
-    Supports both KiCad 8 format ``(net <id> "<name>")`` and KiCad 10 format
-    ``(net "<name>")``. For KiCad 10, net IDs are assigned sequentially starting
-    from 1 (ID 0 is reserved for unconnected).
+    KiCad 10 writes only the net name. Net IDs are assigned sequentially
+    starting from 1 (ID 0 is reserved for unconnected).
     """
     net_id_to_name: dict[int, str] = {}
     net_name_to_id: dict[str, int] = {}
@@ -50,20 +54,8 @@ def _collect_top_level_nets(data: list[Any]) -> tuple[dict[int, str], dict[str, 
     for item in data:
         if not (isinstance(item, list) and len(item) >= 2 and _sym(item[0]) == "net"):
             continue
-        # KiCad 8: (net <id> "<name>")
-        if len(item) >= 3:
-            try:
-                net_id = int(item[1])
-                net_name = _sym(item[2])
-                net_id_to_name[net_id] = net_name
-                if net_name:
-                    net_name_to_id[net_name] = net_id
-                if net_id >= next_id:
-                    next_id = net_id + 1
-                continue
-            except (TypeError, ValueError):
-                pass
-        # KiCad 10: (net "<name>")
+        if not isinstance(item[1], str):
+            continue
         net_name = _sym(item[1])
         if net_name and net_name not in net_name_to_id:
             net_id_to_name[next_id] = net_name
@@ -77,22 +69,14 @@ def _parse_net_ref(
     net_name_to_id: dict[str, int],
     net_id_to_name: dict[int, str],
 ) -> tuple[int | None, str]:
-    """Parse a KiCad net reference in either legacy or name-only form.
+    """Parse a KiCad 10 net reference ``(net "<name>")``.
 
-    Supports:
-    - KiCad 8: ``(net <id> "<name>")``
-    - KiCad 10: ``(net "<name>")``
+    KiCad 10 writes only the net name; the numeric form
+    ``(net <id> "<name>")`` is the KiCad ≤9 dialect and is not supported.
+    The name is resolved through *net_name_to_id*; an unknown name returns
+    ``(None, name)``.
     """
-    if len(net_node) >= 3:
-        try:
-            net_id = int(net_node[1])
-            net_name = _sym(net_node[2])
-            return net_id, net_name
-        except (TypeError, ValueError):
-            pass
-
-    # KiCad 10 format: (net "<name>")
-    if len(net_node) >= 2:
+    if len(net_node) >= 2 and isinstance(net_node[1], str):
         raw = _sym(net_node[1])
         if raw in net_name_to_id:
             return net_name_to_id[raw], raw
@@ -106,6 +90,40 @@ def _net_sort_key(net: dict[str, Any]) -> tuple[int, Any, str]:
     net_id = net.get("net_id")
     name = str(net.get("name", ""))
     return (0, net_id, name) if isinstance(net_id, int) else (1, name.lower(), name)
+
+
+def _resolve_excluded_nets(patterns: list[str], board_nets: set[str]) -> tuple[set[str], list[str]]:
+    """Resolve net-exclusion ``patterns`` against the net names on the board.
+
+    Matching is case-sensitive.  A pattern with no shell glob metacharacter
+    (``*``, ``?`` or ``[``) matches only the net name exactly equal to it; a
+    pattern containing any of those characters is matched solely with
+    ``fnmatch.fnmatchcase(name, pattern)`` — no literal-equality fallback,
+    the glob is the whole rule for that pattern.
+
+    Patterns are resolved against every net name actually present on the
+    board, not just the nets a caller requested, so a typo is reported
+    instead of silently doing nothing.
+
+    Returns ``(matched, unmatched)``: every board net name selected by at
+    least one pattern (each name once), and the patterns that hit no board
+    net (input order, duplicates removed).
+
+    ``render_board_tools`` carries a verbatim copy of this helper — the two
+    tool modules stay independent and must not import one another; keep the
+    copies in sync.
+    """
+    matched: set[str] = set()
+    unmatched: list[str] = []
+    for pattern in patterns:
+        if any(ch in pattern for ch in "*?["):
+            hits = {name for name in board_nets if fnmatch.fnmatchcase(name, pattern)}
+        else:
+            hits = {pattern} if pattern in board_nets else set()
+        matched.update(hits)
+        if not hits and pattern not in unmatched:
+            unmatched.append(pattern)
+    return matched, unmatched
 
 
 def register_pcb_query_tools(mcp: FastMCP) -> None:
@@ -179,16 +197,16 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             lay for lay in layers if lay["type"] in ("signal", "mixed", "power", "jumper")
         ]
 
-        # KiCad 8 has net 0 with empty name, KiCad 10 doesn't
-        has_empty_net = any(name == "" for name in pad_net_names) or net_count == 0
-        adjusted_net_count = max(0, net_count - 1) if has_empty_net else net_count
+        # KiCad 10 has no net 0: the count is the declared net table, or the
+        # distinct pad nets when the board omits the top-level table.
+        effective_net_count = net_count if net_count else len(pad_net_names)
 
         return {
             "thickness_mm": thickness,
             "copper_layer_count": len(copper_layers),
             "all_layers": layers,
             "footprint_count": footprint_count,
-            "net_count": adjusted_net_count if net_count else len(pad_net_names),
+            "net_count": effective_net_count,
             "segment_count": segment_count,
             "via_count": via_count,
             "generator": generator,
@@ -466,6 +484,92 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         }
 
     @mcp.tool()
+    async def get_footprint_text(
+        pcb_path: str,
+        references: list[str] | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read text-field geometry for footprint fields on a PCB.
+
+        Covers the Reference/Value/Datasheet/Description properties and any
+        user-defined fields, including ``fp_text user`` nodes.  Each item
+        reports both the file-local offset and the corresponding absolute
+        board position, so callers can detect silk text that overlaps pads
+        and then fix it with ``set_footprint_text``.
+
+        PCB coordinates: mm, +X right, **+Y down**.  ``x``/``y`` are
+        absolute board coordinates, ``relative_x``/``relative_y`` are
+        footprint-local offsets, ``layer`` is the raw file token
+        (``F.SilkS``, ``B.SilkS``, ``F.Fab``, ...), and ``rotation_deg`` is
+        the absolute board angle stored in the file (the footprint rotation
+        is not added).
+
+        Back-side (B.Cu) fields use the same rotation + translation transform
+        as front-side fields: a flip mirrors the field's local Y offset, and
+        that local offset is exactly the input to this transform, so no extra
+        board-frame mirror is needed.
+
+        Text angles: the query returns the raw stored angle.
+        ``set_footprint_text`` writes that absolute angle in ``[0, 360)``,
+        while a flip normalizes text angles into ``[0, 180)``.  Both draw
+        identically because text orientation is periodic modulo 180; compare
+        raw angles modulo 180, since a flip may change the stored value by
+        180 degrees.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            references: Footprint reference designators, e.g. ``["R1"]``.
+                ``None`` (default) returns every footprint on the board.
+                Unknown references are listed in ``not_found`` without
+                aborting the rest of the query.
+            ctx: MCP context (unused).
+
+        Returns:
+            dict with:
+                items: list of per-field dicts with ``reference``, ``field``,
+                    ``text``, ``size_mm``, ``size_width_mm``,
+                    ``thickness_mm``, ``x``, ``y``, ``relative_x``,
+                    ``relative_y``, ``rotation_deg``, ``justify`` (list of
+                    flags, empty when centered), ``mirrored``, ``layer``
+                    (file token such as ``F.SilkS``), and ``visible``.
+                count: number of returned field items.
+                not_found: unknown reference designators (only present when
+                    at least one requested reference was not found).
+        """
+        data = load_pcb(pcb_path)
+
+        def collect(ref: str, fp_node: list[Any]) -> None:
+            for field, node in iter_fp_text_fields(fp_node):
+                items.append(
+                    {
+                        "reference": ref,
+                        "field": field,
+                        "text": _sym(node[2]),
+                        **get_fp_text_geometry(fp_node, node),
+                    }
+                )
+
+        items: list[dict[str, Any]] = []
+        not_found: list[str] = []
+
+        if references is None:
+            for fp_node in iter_footprint_nodes(data):
+                collect(get_fp_reference(fp_node) or "", fp_node)
+        else:
+            for ref in references:
+                try:
+                    fp_node = find_footprint(data, ref)
+                except KeyError:
+                    not_found.append(ref)
+                    continue
+                collect(get_fp_reference(fp_node) or ref, fp_node)
+
+        result: dict[str, Any] = {"items": items, "count": len(items)}
+        if not_found:
+            result["not_found"] = not_found
+        return result
+
+    @mcp.tool()
     async def get_board_bounding_box(
         pcb_path: str,
         ctx: Context | None,
@@ -614,6 +718,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         pcb_path: str,
         ctx: Context | None,
         get_connected_pads: bool = False,
+        exclude_nets: list[str] | None = None,
     ) -> dict[str, Any]:
         """Get unconnected pads (ratsnest) for a KiCad PCB board.
 
@@ -641,6 +746,17 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 — pads that already have a track or via endpoint at their
                 centre (or are covered by a same-net zone).  Default
                 ``False`` for efficiency.
+            exclude_nets: Optional list of net names (or ``fnmatch`` globs,
+                e.g. ``"GND*"``) to skip entirely.  An excluded net yields
+                no ``unconnected`` or ``connected_pads`` record, and
+                ``unconnected_count`` / ``connected_count`` /
+                ``fully_routed`` all describe the filtered set.  Matching is
+                case-sensitive: a pattern with no ``*``, ``?`` or ``[`` must
+                equal the net name exactly, and one containing any of them
+                is matched only with ``fnmatch.fnmatchcase``.  Patterns are
+                resolved against every net that owns pads on the board, so
+                a typo is reported in ``exclude_nets_unmatched``.  Default
+                ``None`` leaves the output unchanged.
 
         Returns:
             dict with:
@@ -654,6 +770,11 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 connected_count: number of connected pads (only when
                     *get_connected_pads* is ``True``).
                 fully_routed: True if no unconnected pads were found
+                excluded_nets: sorted names of the nets this call dropped
+                    (only when *exclude_nets* is given).
+                exclude_nets_unmatched: patterns that matched no net on the
+                    board, in input order without duplicates (only when
+                    *exclude_nets* is given).
 
             Nets with a single pad have no connection target, so they
             appear in neither ``unconnected`` nor ``connected_pads``.
@@ -696,6 +817,20 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                     abs_x = fp_x + rel_x * cos_t + rel_y * sin_t
                     abs_y = fp_y - rel_x * sin_t + rel_y * cos_t
                     pads_by_net[net_key].append((ref, str(pad_num), abs_x, abs_y))
+
+        # Drop whole excluded nets before any connectivity analysis: they
+        # produce no ``unconnected``/``connected_pads`` record and the
+        # counts below describe the filtered set.  Patterns resolve against
+        # every net that owns pads (pads_by_net keys), so typos are still
+        # reported for a net that would otherwise be irrelevant here.
+        excluded_nets_dropped: list[str] = []
+        exclude_nets_unmatched: list[str] = []
+        if exclude_nets is not None:
+            excluded, exclude_nets_unmatched = _resolve_excluded_nets(
+                exclude_nets, set(pads_by_net)
+            )
+            excluded_nets_dropped = sorted(net for net in pads_by_net if net in excluded)
+            pads_by_net = {net: pads for net, pads in pads_by_net.items() if net not in excluded}
 
         # Build track endpoint set keyed by (net_key, rounded_x, rounded_y)
         # so track endpoints from one net cannot falsely mark another net connected.
@@ -754,14 +889,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                         continue
                     zk = _sym(sub[0])
                     if zk == "net":
-                        if len(sub) >= 3:
-                            try:
-                                int(sub[1])
-                                zone_net = _sym(sub[2])
-                            except (TypeError, ValueError):
-                                zone_net = _sym(sub[1])
-                        elif len(sub) >= 2:
-                            zone_net = _sym(sub[1])
+                        zone_net = _sym(sub[1]) if isinstance(sub[1], str) else ""
                     elif zk == "keepout":
                         is_keepout = True
                     elif zk == "polygon":
@@ -846,19 +974,27 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                     }
                 )
 
+        result: dict[str, Any]
         if get_connected_pads:
-            return {
+            result = {
                 "unconnected": unconnected,
                 "connected_pads": connected_pads,
                 "unconnected_count": len(unconnected),
                 "connected_count": len(connected_pads),
                 "fully_routed": len(unconnected) == 0,
             }
-        return {
-            "unconnected": unconnected,
-            "unconnected_count": len(unconnected),
-            "fully_routed": len(unconnected) == 0,
-        }
+        else:
+            result = {
+                "unconnected": unconnected,
+                "unconnected_count": len(unconnected),
+                "fully_routed": len(unconnected) == 0,
+            }
+        if exclude_nets is not None:
+            # Opt-in keys only: callers that never pass `exclude_nets` get
+            # the exact same dict as before.
+            result["excluded_nets"] = excluded_nets_dropped
+            result["exclude_nets_unmatched"] = exclude_nets_unmatched
+        return result
 
     @mcp.tool()
     async def score_placement(
@@ -1618,14 +1754,7 @@ def _find_sub_pq(items: list, name: str) -> list | None:
 
 
 def _get_net_name_pq(net_node: list) -> str | None:
-    """Extract net name from a (net ...) reference.
-
-    Handles KiCad 8 ``(net <id> "<name>")`` and KiCad 10 ``(net "<name>")``.
-    """
-    if len(net_node) >= 3:
-        raw = net_node[2]
-    elif len(net_node) >= 2:
-        raw = net_node[1]
-    else:
-        return None
-    return _sym(raw)
+    """Extract the net name from a KiCad 10 ``(net "<name>")`` reference."""
+    if len(net_node) >= 2 and isinstance(net_node[1], str):
+        return _sym(net_node[1])
+    return None

@@ -127,14 +127,47 @@ y' = −x·sin(d) + y·cos(d)        # d=90 → (x, y) → (y, −x)   → scree
 ### B-side (B.Cu) footprints
 
 Footprints are drawn for the F.Cu side.  KiCad's **flip** shortcut `F`
-mirrors the part's elements vertically (the Y direction) while moving it
-F.Cu ↔ B.Cu, so the geometry coordinates change: a B.Cu pad's local `ly`
-is the negation of the same part's F.Cu `ly` (verified — same-name rot-0
-parts on both sides of `two_ax_PCB.kicad_pcb` match exactly under ly
-negation).  The flip only leaves the `(at … rot)` rotation field alone
-(no +180 is stored).  The file therefore already contains the mirrored
-geometry; kcaa reads it once and applies no further mirror or angle step
-when computing world coordinates.
+mirrors the part about its own X axis (local Y coordinates negate) while
+moving it F.Cu ↔ B.Cu, so both the stored geometry and the stored angles
+change.  `flip_fp_geometry` (`kcaa/utils/pcb_footprint_utils.py`) implements
+that transformation, and its docstring is the authoritative element table:
+
+| element | change stored by a flip |
+| --- | --- |
+| footprint `(at x y rot)` | x/y unchanged (the anchor does not move), `rot' = (180 - rot) mod 360` |
+| pad `(at x y a)` | `y' = -y`, `a' = (180 - a) mod 360`; pad-local geometry mirrors too: `(drill (offset x y))` and `(rect_delta x y)` negate their Y, and custom-pad `(primitives …)` mirror (a `gr_arc` additionally swaps `start`/`end`, as for `fp_arc`) |
+| `fp_line` / `fp_rect` / `fp_circle` / `fp_poly` / `fp_curve` | Y of every `start`/`end`/`center`/`mid`/`xy` negates |
+| `fp_arc` | all three points mirror, then `start`/`end` swap so the arc keeps its sweep direction |
+| text (`property` / `fp_text`) `(at x y a)` | `y' = -y`, `a' = (180 - a) mod 180` (text angles have a 180° period); `mirror` is toggled inside `(justify …)`, creating `(effects (justify mirror))` when the text has no effects |
+| `fp_text_box` | polygon `pts` Y negates, `(angle …)` becomes `(180 - stored) mod 360` (footprint-relative), `mirror` toggled in `justify` |
+| `zone` outline | **known divergence, not KiCad behaviour:** pcbnew mirrors the outline about the footprint position; kcaa leaves the zone geometry untouched and only flips its layer |
+| layers | `flip_fp_geometry` never touches them; `flip_fp_layers` maps F.* ↔ B.* and, given the board layer table, mirrors inner copper layers across the stackup |
+
+Measured on pcbnew (KiCad 10.0.6, `FOOTPRINT::Flip(TOP_BOTTOM)`) for the
+footprint rotation:
+
+| start rot | pcbnew writes |
+| --- | --- |
+| 0   | 180 |
+| 30  | 150 |
+| 90  | 90  |
+| 270 | -90 |
+
+pcbnew serialises that equivalent angle in `(-180, 180]`, so a start of 270
+is written as `-90`; `flip_fp_geometry` writes the non-negative
+representative of the same angle (270 stays `270`) and drops the angle token
+when the result is 0.  The same flip mirrors the Reference local offset
+`(50, 10)` to `(50, -10)` with `IsMirrored()` true, stored as
+`(justify mirror)`.  The pcbnew-measured world anchors agree, without kcaa
+self-confirmation: with the footprint at `(20, 30)` and the flipped Reference
+local offset `(50, -10)`, rot 90 puts the Reference world anchor at
+`(10, -20)`; flipping a rot-0 footprint to 180 puts it at `(-30, 40)`.
+
+Because the flip is written into the file, a B.Cu pad's local `ly` is the
+negation of the same part's F.Cu `ly` (verified — same-name rot-0 parts on
+both sides of `two_ax_PCB.kicad_pcb` match exactly under ly negation).  The
+file therefore already contains the mirrored geometry; kcaa reads it once
+and applies no second mirror or angle step when computing world coordinates.
 
 ## 5. Direction-string mapping tables
 
@@ -178,3 +211,13 @@ the Y-up library frame before placement.
 6. Pin exit angle = stub angle reversed: lib pin `(at … angle)` is
    tip→body, the wire-exit direction is body→tip, i.e.
    `exit = (stub_angle + 180) % 360` in the same CCW notation.
+7. Values that new tool code writes into a `.kicad_pcb` / `.kicad_sch` should go
+   through `normalize_number` (`kcaa/utils/sexp_utils.py`), which accepts
+   only `int` or `float`; `bool`, `Decimal`, strings, `None`, and every
+   other type raise `TypeError`.  Do not widen it: a silent conversion
+   would truncate `Decimal("1.23456789012")` to a `float` and guess
+   strings into numbers, so the serialized file would not mean what the
+   caller meant.  A type error at the call site is cheaper to diagnose
+   than one inside the written file.  Callers holding a numpy/pandas
+   scalar must convert at the boundary with `int(x)` / `float(x)`;
+   `normalize_number` will not do it for them.

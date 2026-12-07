@@ -27,7 +27,7 @@ import time
 from typing import Any
 
 from . import project_state
-from .tool_registry import TOOL_POLICIES, get_missing_tool_policies, get_tool_policy
+from .tool_registry import TOOL_POLICIES, ToolPolicy, get_missing_tool_policies, get_tool_policy
 
 # Notice colour for wait progress; single source of truth is ui/colors.py
 # (shared with the panel), kept alias-local so call sites stay unchanged.
@@ -195,6 +195,63 @@ def _normalize_tool_calls(tool_calls: Any) -> Any:
     return normalized
 
 
+def _flatten_stream_content(value: Any) -> str:
+    """Return one streamed ``delta.content`` as plain text (#386).
+
+    OpenAI-compatible servers usually stream ``delta.content`` as a string,
+    but Mistral's reasoning models (mistral-large-4 / Magistral) send an
+    array of typed content blocks instead::
+
+        [{"type": "thinking",
+          "thinking": [{"type": "text", "text": "The user just"}],
+          "closed": True},
+         {"type": "text", "text": "OK"}]
+
+    Only ``type == "text"`` blocks contribute.  Reasoning (``thinking``),
+    image and tool blocks are ignored rather than JSON-pasted into the
+    reply, which matches the non-streaming OpenAI path: ``_openai_request``
+    returns ``message.content`` as the provider sent it and never promotes
+    block reasoning into ``reasoning_content``.
+
+    - ``str`` -> returned unchanged
+    - ``list`` -> the text of its ``type == "text"`` blocks, in order
+    - ``dict`` -> the same block rules for that single block
+    - anything else -> ``""``
+
+    A text block's ``text`` may itself be a list of
+    ``{"type": "text", "text": ...}`` blocks; those are joined too.
+
+    ``_SUBPROCESS_SSE_SCRIPT`` inlines the same logic as ``flatten_content``
+    (the relay cannot import this module; keep the two in sync).
+
+    Never raises.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        blocks = value
+    elif isinstance(value, dict):
+        blocks = [value]
+    else:
+        return ""
+    parts: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+        elif isinstance(text, list):
+            for inner in text:
+                if (
+                    isinstance(inner, dict)
+                    and inner.get("type") == "text"
+                    and isinstance(inner.get("text"), str)
+                ):
+                    parts.append(inner["text"])
+    return "".join(parts)
+
+
 def _wire_message(msg: dict[str, Any]) -> dict[str, Any]:
     """Copy only the fields defined by the chat-message wire contract.
 
@@ -343,6 +400,7 @@ QUERY_CATEGORY: dict[str, str] = {
     "get_board_info": "pcb_meta",
     "list_footprints": "pcb_inventory",
     "get_footprint": "pcb_properties",
+    "get_footprint_text": "pcb_properties",
     "list_nets": "pcb_nets",
     "get_ratsnest": "pcb_nets",
     "score_placement": "pcb_placement",
@@ -390,6 +448,8 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "connect_points_with_wire": {"netlist"},
     "connect_pins_with_wire": {"netlist"},
     "delete_wire_from_schematic": {"netlist"},
+    "delete_junctions_from_schematic": {"netlist"},
+    "prune_orphan_junctions": {"netlist"},
     "add_sheet_symbol": {"sheet_inventory", "sheet_structure", "placement"},
     "remove_sheet_symbol": {"sheet_inventory", "sheet_structure", "placement"},
     "update_sheet_symbol": {"sheet_inventory", "sheet_structure"},
@@ -399,6 +459,7 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "set_footprint_position": {"pcb_inventory", "pcb_placement"},
     "flip_footprint": {"pcb_inventory", "pcb_placement"},
     "set_footprint_property": {"pcb_properties"},
+    "set_footprint_text": {"pcb_properties"},
     "clear_board_outline": {"pcb_outline"},
     "add_board_outline_segment": {"pcb_outline"},
     "add_board_outline_arc": {"pcb_outline"},
@@ -424,6 +485,23 @@ _STALE_PREFIX = (
 )
 
 _STALE_PREFIX_LEN = len(_STALE_PREFIX)
+
+
+def tool_call_is_dry_run(policy: ToolPolicy | None, args: dict[str, Any]) -> bool:
+    """Return True when this call is a dry run under *policy*.
+
+    Identity comparison is deliberate: pydantic's lax bool coerces the
+    strings ``"false"``, ``"0"`` and ``"no"`` to False at the MCP layer, so
+    Python truthiness would disagree with how the server executes the call
+    and could skip the pre-call snapshot for a real write.  Only an absent
+    argument (the tool's own ``dry_run=True`` default) or exactly ``True``
+    counts as a dry run; every other value is treated as a real write.
+    """
+    if policy is None or not policy.dry_run_arg:
+        return False
+    if policy.dry_run_arg not in args:
+        return True
+    return args[policy.dry_run_arg] is True
 
 
 def _extract_file_path(args: dict[str, Any]) -> str:
@@ -634,7 +712,7 @@ _COMPACTION_SUMMARY_FLOOR_CHARS = 800
 # "python-requests/2.32.3" from PluginSettings ("Don't use kicad plugin as a
 # type of agent" — review on #150). Version literal must stay in sync with
 # pyproject.toml (the plugin package has no __version__).
-_LLM_USER_AGENT = "KiCad-AI-Assistant/0.2.15 (+https://github.com/paul356/KiCad-AI-Assistant)"
+_LLM_USER_AGENT = "KiCad-AI-Assistant/0.2.16 (+https://github.com/paul356/KiCad-AI-Assistant)"
 
 # ------------------------------------------------------------------
 # On-demand tool loading (issue #129)
@@ -999,6 +1077,37 @@ def emit(kind, payload):
     sys.stdout.flush()
 
 
+def flatten_content(value):
+    # Inlined copy of _flatten_stream_content (the relay cannot import the
+    # plugin module; keep the two in sync): a string passes through, a typed
+    # content-block list/dict contributes only its text blocks, and
+    # thinking/image/tool blocks are ignored (#386).
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        blocks = value
+    elif isinstance(value, dict):
+        blocks = [value]
+    else:
+        return ""
+    parts = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+        elif isinstance(text, list):
+            for inner in text:
+                if (
+                    isinstance(inner, dict)
+                    and inner.get("type") == "text"
+                    and isinstance(inner.get("text"), str)
+                ):
+                    parts.append(inner["text"])
+    return "".join(parts)
+
+
 try:
     url = sys.argv[1]
     headers = json.loads(sys.argv[2])
@@ -1113,13 +1222,14 @@ try:
                 if fr is not None:
                     finish_reason = fr
                 delta = choice.get("delta", {})
-                content = delta.get("content")
-                if isinstance(content, str):
-                    if content:
-                        text_parts.append(content)
-                        emit("SSE-DATA", {"content": content})
+                content = flatten_content(delta.get("content"))
+                if content:
+                    text_parts.append(content)
+                    emit("SSE-DATA", {"content": content})
                 reasoning_part = delta.get("reasoning_content")
-                if reasoning_part:
+                # Some shims send reasoning as blocks too; only strings can
+                # join into the accumulated text (#386).
+                if isinstance(reasoning_part, str) and reasoning_part:
                     reasoning.append(reasoning_part)
                 for tc_delta in delta.get("tool_calls") or []:
                     # Inlined copy of _tool_call_slot (the relay cannot import
@@ -2600,6 +2710,8 @@ class LLMClient:
                     args = json.loads(tc["function"].get("arguments", "{}"))
                 except (json.JSONDecodeError, KeyError, TypeError):
                     continue
+                if tool_call_is_dry_run(TOOL_POLICIES.get(name), args):
+                    continue  # a dry run writes nothing, so nothing goes stale
                 fp = _extract_file_path(args)
                 if fp:
                     mutation_ripples[i] = (fp, ripples)
@@ -3148,14 +3260,18 @@ class LLMClient:
         policy = get_tool_policy(tool_name)
         path = self._get_required_path(args, tool_name, policy.path_arg)
 
+        # A call whose dry-run flag is truthy writes nothing: no pre-call
+        # snapshot, no dirty mark, no coverage tracking.
+        dry_run = tool_call_is_dry_run(policy, args)
+
         # Resolve the project once for both the pre-edit snapshot and the
         # post-success coverage tracking of this tool call.
         project_path: str | None = None
         project_error: str | None = None
-        if path and (policy.auto_snapshot or policy.track_snapshot):
+        if path and not dry_run and (policy.auto_snapshot or policy.track_snapshot):
             project_path, project_error = _resolve_project(path, self._state_file)
 
-        if policy.auto_snapshot:
+        if not dry_run and policy.auto_snapshot:
             if not path:
                 return {
                     "success": False,
@@ -3248,13 +3364,13 @@ class LLMClient:
         # still have partially modified the file (e.g. IPC routing tools), so
         # the end-of-turn reload must still run — keeping the actual refresh
         # consistent with the UI's refresh entry.
-        if policy.mark_dirty and path:
+        if not dry_run and policy.mark_dirty and path:
             state.dirty_paths.add(path)
 
         if not self._tool_result_succeeded(result):
             return result
 
-        if policy.track_snapshot and path and project_path is not None:
+        if not dry_run and policy.track_snapshot and path and project_path is not None:
             covered = state.covered_files.setdefault(project_path, set())
             reported = result.get("files") if isinstance(result, dict) else None
             if isinstance(reported, list):
@@ -4303,7 +4419,10 @@ class LLMClient:
                             finish_reason = fr
 
                         delta = choice.get("delta", {})
-                        content = delta.get("content")
+                        # Reasoning shims (Mistral / Magistral) stream
+                        # content as typed blocks instead of a string; only
+                        # text blocks reach the transcript (#386).
+                        content = _flatten_stream_content(delta.get("content"))
                         if content:
                             text_parts.append(content)
                             try:
@@ -4312,7 +4431,9 @@ class LLMClient:
                                 log.error("Text delta callback error in streaming: %s", e)
 
                         reasoning = delta.get("reasoning_content")
-                        if reasoning:
+                        # Some shims send reasoning as blocks too; only
+                        # strings can join into the accumulated text (#386).
+                        if isinstance(reasoning, str) and reasoning:
                             _current_reasoning.append(reasoning)
 
                         for tc_delta in delta.get("tool_calls") or []:
@@ -4890,6 +5011,13 @@ class LLMClient:
             return {"error": f"{label} response contained no choices"}
         choice = _choices[0]
         message = choice.get("message", {})
+        # Some providers return content as typed blocks even without
+        # streaming; keep history text-only so downstream slicing works
+        # (#386).  None/str keep their existing pass-through behavior.
+        if isinstance(message, dict):
+            content = message.get("content")
+            if content is not None and not isinstance(content, str):
+                message["content"] = _flatten_stream_content(content)
         # Ollama's OpenAI-compatible endpoint (/v1/chat/completions) returns
         # tool-call arguments as JSON objects; normalize the copy we hand back
         # so downstream json.loads(arguments) works.

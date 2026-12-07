@@ -17,7 +17,7 @@ KiCad (GUI)
             └─ settings_dialog.py ← Settings dialog
 
 kcaa MCP server (subprocess, streamable-http on localhost)
-  └─ Profile: "plugin" — 124 tools; 23 are the schematic/symbol core below
+  └─ Profile: "plugin" — 130 tools; 25 are the milestone-1 schematic/symbol core below
 ```
 
 ## Installation
@@ -110,7 +110,7 @@ the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
 2. In the PCB editor or schematic editor, go to **Tools → External Plugins → Refresh Plugins**
 3. The **KiCad AI Assistant** plugin will appear in the plugin list
 4. Click it to open the chat panel
-5. Enter your LLM API key in **Options → Settings** if your endpoint requires one
+5. Enter your LLM API key in **Server → Settings** if your endpoint requires one
 
 ## Configuration
 
@@ -121,7 +121,7 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `llm_provider` | `openai`, `anthropic`, or `ollama` | `openai` |
+| `llm_provider` | `openai`, `anthropic`, `ollama`, or `bedrock` | `openai` |
 | `llm_api_key` | API key; optional for unauthenticated compatible endpoints | (empty) |
 | `llm_model` | Model name | `gpt-4o` |
 | `llm_base_url` | Custom OpenAI, Anthropic, or Ollama-compatible endpoint URL | (uses provider default) |
@@ -130,12 +130,12 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 ## Available Tools (Milestone 1)
 
-The plugin registers 124 tools in total. The 23 tools below are the milestone-1 schematic/symbol core:
+The plugin registers 130 tools in total. The 25 tools below are the milestone-1 schematic/symbol core:
 
 - **Netlist inspection:** `extract_schematic_netlist`, `find_component_connections`
 - **Symbol search:** `search_library_symbols`, `get_library_symbol`, `list_symbol_libraries`, `get_library_symbol_pins` + 4 more
 - **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `move_component`, `set_symbol_property` + 6 more
-- **Wire editing:** `connect_points_with_wire`, `connect_pins_with_wire`, `delete_wire_from_schematic`
+- **Wire editing:** `connect_points_with_wire`, `connect_pins_with_wire`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
 
 See `docs/plugin/tool_contract.md` for full documentation.
 
@@ -148,7 +148,7 @@ See `docs/plugin/tool_contract.md` for full documentation.
 
 ## Development
 
-To test the plugin outside KiCad:
+To exercise the plugin outside KiCad, use a **source checkout** — this snippet imports `kicad_plugin.*` and uses the checkout's `.venv`:
 
 ```bash
 cd /path/to/kcaa
@@ -160,3 +160,5 @@ mgr = ServerManager(s)
 print('Settings:', s)
 "
 ```
+
+An **installed plugin directory** has a different layout: the directory itself is the package (`__init__.py`, `settings.py`, `server_manager.py`, `ui/` directly at the top level, with no `kicad_plugin` subpackage). The checkout command above therefore fails there with `ModuleNotFoundError: No module named 'kicad_plugin'`; launch the plugin through KiCad instead.

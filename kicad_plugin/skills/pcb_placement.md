@@ -2,7 +2,7 @@
 name: pcb-placement
 priority: 60
 description: "Footprint positioning, overlap check, group align/distribute operations"
-tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, add_footprints_to_pcb, remove_footprints_from_pcb]
+tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, add_footprints_to_pcb, remove_footprints_from_pcb]
 ---
 # PCB placement workflow
 - Before placing, call **get_board_info** + **list_footprints** to understand
@@ -22,11 +22,20 @@ tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip
   20 mm, that footprint keeps a per-reference error while the rest of the
   batch is still applied.
 - Flip a footprint between F.Cu and B.Cu: **flip_footprint(pcb_path,
-  reference)**.  All child layer items are updated automatically.
+  reference)**.  All child layer items are updated automatically, and the
+  geometry is mirrored by KiCad's flip rules (pad local coordinates/angles,
+  graphics, text position and mirror flag, footprint rotation), so the
+  component's board position is unchanged — only the pad-relative geometry
+  reflects across the footprint origin.
 - Update a footprint property (Reference, Value, Datasheet, or custom field)
   on one or more footprints: **set_footprint_property(pcb_path, items)**.
   Each ``items`` entry is ``{"reference", "property_name", "value"}``, so
   targets can carry different property/value pairs in one call.
+- Inspect and fix silkscreen text geometry: **get_footprint_text(pcb_path,
+  references?)** returns each field's size, thickness, position, rotation,
+  alignment, layer, and visibility; **set_footprint_text(pcb_path, items)**
+  changes any subset of those per ``{"reference", "field", ...}`` entry
+  (move, resize, rotate, align, hide/show) without changing the text value.
 
 # PCB group operations
 - **align_footprints(pcb_path, references, axis, coordinate)** — align all

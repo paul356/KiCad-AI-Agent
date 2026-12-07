@@ -982,9 +982,14 @@ if _WX_AVAILABLE:
             menu_bar.Append(tools_menu, "&Tools")
 
             # Server menu (merged from Options + Backend)
+            self._menu_settings_id = wx.NewIdRef()
             self._menu_restart_id = wx.NewIdRef()
             server_menu = wx.Menu()
-            server_menu.Append(wx.ID_PREFERENCES, "&Settings\tCtrl+,")
+            # wxWidgets on macOS hides menu items using the stock preferences
+            # id and merges them into the application menu, which belongs to
+            # the KiCad host process — the plugin must use its own id to keep
+            # the item visible.
+            server_menu.Append(self._menu_settings_id, "&Settings\tCtrl+,")
             server_menu.AppendSeparator()
             server_menu.Append(self._menu_restart_id, "Restart Backend")
             menu_bar.Append(server_menu, "&Server")
@@ -1017,7 +1022,7 @@ if _WX_AVAILABLE:
             self._prompt_grip.Bind(wx.EVT_LEFT_UP, self._on_prompt_grip_up)
             self._prompt_grip.Bind(wx.EVT_LEFT_DCLICK, self._on_prompt_grip_dclick)
             self._prompt_grip.Bind(wx.EVT_MOUSE_CAPTURE_LOST, self._on_prompt_grip_capture_lost)
-            self.Bind(wx.EVT_MENU, self._on_settings, id=wx.ID_PREFERENCES)
+            self.Bind(wx.EVT_MENU, self._on_settings, id=self._menu_settings_id)
             self.Bind(wx.EVT_MENU, self._on_new_session, id=self._menu_new_session_id)
             self.Bind(wx.EVT_MENU, self._on_load_session, id=self._menu_load_session_id)
             self.Bind(wx.EVT_MENU, self._on_restart, id=self._menu_restart_id)
@@ -1288,7 +1293,7 @@ if _WX_AVAILABLE:
                             "The 'Reload PCB' feature and 'update_pcb_from_schematic' "
                             "tool require it. Enable it in KiCad: "
                             "Preferences → Preferences → Plugins → "
-                            "'Enable KiCad API' (KiCad 9+)."
+                            "'Enable KiCad API' (KiCad 10+)."
                         ),
                         "color_hex": self._C_WARN_HEX,
                     }
@@ -2352,7 +2357,7 @@ if _WX_AVAILABLE:
                     turn_ended = True
                     turn_ctx = evt.get("ctx") or {}
                 if etype == "tool_call" and evt.get("name"):
-                    self._mark_tool_dirty(evt["name"])
+                    self._mark_tool_dirty(evt["name"], evt.get("args") or {})
 
             # One merged render pass per tick: incremental stream update for
             # the draft, then a full conversation render for new entries.
@@ -2488,10 +2493,10 @@ if _WX_AVAILABLE:
             )
             wx.CallAfter(self._load_shell, "watchdog-retry")
 
-        def _mark_tool_dirty(self, name: str) -> None:
+        def _mark_tool_dirty(self, name: str, args: dict) -> None:
             """Track whether a tool call modified the PCB/schematic on disk."""
             try:
-                from ..llm_client import _META_TOOL_NAMES
+                from ..llm_client import _META_TOOL_NAMES, tool_call_is_dry_run
                 from ..tool_registry import get_tool_policy
 
                 # Meta tools (enable_tool/disable_tool/get_tool_schema) are
@@ -2501,6 +2506,12 @@ if _WX_AVAILABLE:
             except Exception as e:
                 log.error("Failed to get tool policy for %s: %s", name, e)
                 policy = None
+                tool_call_is_dry_run = None
+
+            # A dry run writes nothing, so the "Schematic updated on disk"
+            # notice would be false.
+            if tool_call_is_dry_run is not None and tool_call_is_dry_run(policy, args):
+                return
 
             if policy and policy.path_arg == "pcb_path" and policy.mark_dirty:
                 self._pcb_edited = True

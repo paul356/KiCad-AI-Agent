@@ -208,7 +208,7 @@ class TestWalkaroundSolids:
         # would flip between them forever (the pad<->track ping-pong).
         calls = {"n": 0}
 
-        def pingpong(pts, hull, *, cw):
+        def pingpong(pts, hull, *, cw, cancel=None):
             calls["n"] += 1
             if calls["n"] % 2:
                 return [(-8, 0), (0, 0.5), (8, 0)]
@@ -769,6 +769,201 @@ class TestFinalAudit:
     def test_route_crossing_foreign_pad_raises(self):
         with pytest.raises(PnsFailure, match="final DRC audit"):
             _audit_final_copper([(-8, 0), (8, 0)], W, None, [self._pad("N2")], [], [], set(), CLR)
+
+    def test_audit_message_names_pad_identity_and_distance(self):
+        """The violation names the responsible pad as ``ref.number`` and
+        the printed distance is the exact copper-to-copper gap the audit
+        measured (recomputable from the geometry)."""
+        pad = Obstacle(
+            shape=box(4.0, 0.15, 6.0, 0.75),
+            layers=frozenset({"F.Cu"}),
+            net="N2",
+            kind="pad",
+            ref="U1",
+            name="23",
+        )
+        route = [(0.0, 0.0), (10.0, 0.0)]
+        with pytest.raises(PnsFailure) as excinfo:
+            _audit_final_copper(route, 0.2, "N1", [pad], [], [], set(), 0.2)
+        msg = str(excinfo.value)
+        assert "pad U1.23 (net N2)" in msg
+        assert "comes within" in msg
+        assert "(needs 0.2 mm clearance)" in msg
+        copper = LineString(route).buffer(0.1, cap_style="round", quad_segs=512)
+        expected = float(copper.distance(pad.shape))
+        assert expected == pytest.approx(0.05, abs=1e-9)
+        assert expected > 0.0  # a real gap, not a coincident-overlap 0.0000
+        assert f"{expected:.4f}" in msg
+
+    def test_terminal_pad_without_net_not_reported(self):
+        """A pad that geometrically covers the route's own endpoint is a
+        terminal pad even when its net metadata is missing: it must never
+        be reported as ``0.0000 mm`` foreign copper."""
+        terminal = Obstacle(
+            shape=box(-0.5, -0.5, 0.5, 0.5),
+            layers=frozenset({"F.Cu"}),
+            net=None,
+            kind="pad",
+            ref="U1",
+            name="20",
+        )
+        _audit_final_copper(
+            [(0.0, 0.0), (10.0, 0.0)],
+            0.2,
+            "N1",
+            [terminal],
+            [],
+            [],
+            set(),
+            0.2,
+        )
+
+    def test_terminal_pad_identity_exempts_rewritten_net(self):
+        """Identity (ref, pad number) exempts the route's own terminal
+        pad even when its net name was rewritten to a foreign net."""
+        terminal = Obstacle(
+            shape=box(-0.5, -0.5, 0.5, 0.5),
+            layers=frozenset({"F.Cu"}),
+            net="RENAMED",
+            kind="pad",
+            ref="U1",
+            name="20",
+        )
+        _audit_final_copper(
+            [(0.0, 0.0), (10.0, 0.0)],
+            0.2,
+            "N1",
+            [terminal],
+            [],
+            [],
+            set(),
+            0.2,
+            terminal_pads=(("U1", "20"), ("C12", "1")),
+        )
+
+    def test_foreign_pad_near_terminal_still_audited(self):
+        """Identity exemption is only for the terminal pad instance; a
+        foreign pad under the route is still a violation."""
+        foreign = Obstacle(
+            shape=box(2.0, -0.5, 3.0, 0.5),
+            layers=frozenset({"F.Cu"}),
+            net="N2",
+            kind="pad",
+            ref="U1",
+            name="21",
+        )
+        with pytest.raises(PnsFailure, match="pad U1.21 \\(net N2\\)"):
+            _audit_final_copper(
+                [(0.0, 0.0), (10.0, 0.0)],
+                0.2,
+                "N1",
+                [foreign],
+                [],
+                [],
+                set(),
+                0.2,
+                terminal_pads=(("U1", "20"), ("C12", "1")),
+            )
+
+    def test_foreign_pad_grazing_terminal_is_audited(self):
+        """A foreign pad whose edge is 0.5 um from the route start (but
+        does not cover it) must not be exempted as a terminal pad.
+
+        The old geometric fallback used ``distance <= 1e-6`` for the
+        whole route line, so this pad silently escaped the audit.
+        """
+        foreign = Obstacle(
+            shape=box(5e-7, -0.5, 5.0, 0.5),
+            layers=frozenset({"F.Cu"}),
+            net="N2",
+            kind="pad",
+            ref="X1",
+            name="1",
+        )
+        with pytest.raises(PnsFailure, match="pad X1\\.1 \\(net N2\\)"):
+            _audit_final_copper(
+                [(0.0, 0.0), (10.0, 0.0)],
+                0.2,
+                "N1",
+                [foreign],
+                [],
+                [],
+                set(),
+                0.2,
+                terminal_pads=(("U1", "20"), ("C12", "1")),
+            )
+
+    def test_foreign_pad_covering_whole_route_is_audited(self):
+        """Even a pad covering both route endpoints is foreign when the
+        caller supplied terminal identities: no distance-based guessing."""
+        foreign = Obstacle(
+            shape=box(-0.5, -0.5, 10.5, 0.5),
+            layers=frozenset({"F.Cu"}),
+            net="N2",
+            kind="pad",
+            ref="X1",
+            name="1",
+        )
+        with pytest.raises(PnsFailure, match="pad X1\\.1 \\(net N2\\)"):
+            _audit_final_copper(
+                [(0.0, 0.0), (10.0, 0.0)],
+                0.2,
+                "N1",
+                [foreign],
+                [],
+                [],
+                set(),
+                0.2,
+                terminal_pads=(("U1", "20"), ("C12", "1")),
+            )
+
+    def test_same_identity_far_from_endpoint_is_audited(self):
+        """An edge-connector finger sharing ``(ref, pad)`` with the
+        terminal pad but not touching an endpoint stays audited."""
+        terminal = Obstacle(
+            shape=box(-0.5, -0.5, 0.5, 0.5),
+            layers=frozenset({"F.Cu"}),
+            net="N2",
+            kind="pad",
+            ref="U1",
+            name="20",
+        )
+        same_name_elsewhere = Obstacle(
+            shape=box(5.0, -0.5, 6.0, 0.5),
+            layers=frozenset({"F.Cu"}),
+            net="N2",
+            kind="pad",
+            ref="U1",
+            name="20",
+        )
+        with pytest.raises(PnsFailure, match="pad U1\\.20 \\(net N2\\)"):
+            _audit_final_copper(
+                [(0.0, 0.0), (10.0, 0.0)],
+                0.2,
+                "N1",
+                [terminal, same_name_elsewhere],
+                [],
+                [],
+                set(),
+                0.2,
+                terminal_pads=(("U1", "20"),),
+            )
+
+    def test_audit_failure_carries_last_path(self):
+        """The engine's final audit attaches the audited polyline so the
+        router/tool layers can return ``failed_path``."""
+        pad = Obstacle(
+            shape=box(4.0, 0.0, 6.0, 0.5),
+            layers=frozenset({"F.Cu"}),
+            net="N2",
+            kind="pad",
+            ref="U1",
+            name="23",
+        )
+        route = [(0.0, 0.0), (10.0, 0.0)]
+        with pytest.raises(PnsFailure) as excinfo:
+            _audit_final_copper(route, 0.2, "N1", [pad], [], [], set(), 0.2)
+        assert excinfo.value.last_path == route
 
     def test_same_net_route_and_pad_not_audited(self):
         # Equal non-None nets need no gap (the route legitimately touches
@@ -2552,3 +2747,45 @@ class TestSubWidthRouteInvariant:
         )
         for a, b in zip(res.path, res.path[1:]):
             assert math.hypot(b[0] - a[0], b[1] - a[1]) >= W - 1e-9
+
+
+class TestExactEnvelopeLongObstacle:
+    """Known limitation of the #359 terminal-envelope fix.
+
+    For a long thin obstacle rotated off the 0/45/90 family,
+    ``_family_hull`` keeps the rounded buffer; with the placement epsilon
+    dropped at a terminal on the exact envelope, walking sampled chords
+    can shave a few micrometres and the final audit rejects the route.
+    The contract is loud failure, never silent copper: an engine return
+    must be DRC-clean, a failure must carry its path.
+    """
+
+    def test_rotated_long_obstacle_is_clean_or_loud(self):
+        from shapely import affinity
+        from shapely.geometry import LineString
+
+        for ang in (0, 10, 22.5, 30, 45):
+            rad = math.radians(ang)
+            ux, uy = math.cos(rad), math.sin(rad)
+            nx, ny = -uy, ux
+            length = 5.0
+            shape = affinity.rotate(box(0, -0.1, length, 0.1), ang)
+            obs = Obstacle(
+                shape=shape,
+                layers=frozenset({"F.Cu"}),
+                net="N2",
+                kind="keepout",
+            )
+            mid = (length / 2.0 * ux, length / 2.0 * uy)
+            # Anchors on the exact clearance envelope (0.1 half-width +
+            # 0.2 clearance), on the obstacle's normal through its middle.
+            a = (mid[0] - 0.4 * nx, mid[1] - 0.4 * ny)
+            b = (mid[0] + 0.4 * nx, mid[1] + 0.4 * ny)
+            for start, end in ((a, b), (b, a)):
+                try:
+                    res = route_engine(start, end, [obs], W, 0.2, net="N1")
+                except PnsFailure as exc:
+                    assert exc.last_path is not None  # loud, inspectable
+                    continue
+                copper = LineString(res.path).buffer(W / 2.0, cap_style="round", quad_segs=512)
+                assert float(copper.distance(shape)) >= 0.2 - 1e-9

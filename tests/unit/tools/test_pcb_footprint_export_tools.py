@@ -10,10 +10,12 @@ import os
 import shutil
 
 import pytest
+import sexpdata
 
 from kcaa.utils.footprint_index_manager import FootprintIndexManager
 from kcaa.utils.fp_lib_table_utils import register_library_in_table
 from kcaa.utils.pcb_footprint_utils import (
+    _flip_footprint_to_front,
     normalize_footprint_for_library,
     serialize_footprint_mod,
     split_footprint_header,
@@ -236,6 +238,30 @@ class TestNormalizeForLibrary:
         refs = [c[1] for c in out if isinstance(c, list) and c and str(c[0]) == "property"]
         assert "Reference" not in refs
         assert "Value" not in refs
+
+    def test_mixed_fp_text_and_property_exports_single_text_per_field(self):
+        """A board footprint carrying both forms keeps one ``fp_text`` per
+        field and drops the duplicate instance properties."""
+        import sexpdata as _sx
+
+        tree = _sx.loads(
+            '(kicad_pcb (footprint "CustomLib:Mixed"'
+            '  (layer "F.Cu")'
+            '  (fp_text reference "R1" (at 0 1.5) (layer "F.SilkS"))'
+            '  (fp_text value "10k" (at 0 -1.5) (layer "F.Fab"))'
+            '  (property "Reference" "R1" (at 0 1.5) (layer "F.SilkS"))'
+            '  (property "Value" "10k" (at 0 -1.5) (layer "F.Fab"))'
+            "))"
+        )
+        node = next(n for n in tree if isinstance(n, list) and n and str(n[0]) == "footprint")
+        out = normalize_footprint_for_library(node, 20260206, "MyLib")
+        texts = [c for c in out if isinstance(c, list) and len(c) > 1 and str(c[0]) == "fp_text"]
+        assert sorted(str(c[1]) for c in texts) == ["reference", "value"]
+        prop_names = [
+            str(c[1]) for c in out if isinstance(c, list) and c and str(c[0]) == "property"
+        ]
+        assert "Reference" not in prop_names
+        assert "Value" not in prop_names
 
     def test_rotation_inverted_for_pads(self):
         node = self._node()[0]  # fp at rotation 45°
@@ -536,6 +562,170 @@ class TestNormalizeBackSideFlip:
         assert "mirror" not in dumped
         assert "unlocked" in dumped
         layer = next(s for s in text if isinstance(s, list) and s and str(s[0]) == "layer")
+        assert str(layer[1]) == "F.SilkS"
+
+    @pytest.mark.parametrize(
+        ("justify_before", "justify_after"),
+        [
+            (["left"], ["left"]),
+            (["left", "mirror"], ["left"]),
+            (["mirror"], []),
+        ],
+    )
+    def test_flip_to_front_text_box_mirrors_and_clears_mirror(self, justify_before, justify_after):
+        """Export mirrors the box geometry and clears any mirror token."""
+        s = sexpdata.Symbol
+        fp = [
+            s("footprint"),
+            "Box",
+            [s("layer"), "B.Cu"],
+            [s("at"), 20, 30, 90],
+            [
+                s("fp_text_box"),
+                "NOTE",
+                [
+                    s("pts"),
+                    [s("xy"), 28, -19],
+                    [s("xy"), 30.5, -14.669873],
+                    [s("xy"), 27.901924, -13.169873],
+                    [s("xy"), 25.401924, -17.5],
+                ],
+                [s("margins"), 1.0025, 1.0025, 1.0025, 1.0025],
+                [s("angle"), -60],
+                [s("layer"), "B.SilkS"],
+                [
+                    s("effects"),
+                    [s("font"), [s("size"), 1.27, 1.27]],
+                    [s("justify"), *(s(word) for word in justify_before)],
+                ],
+                [s("border"), s("yes")],
+                [s("stroke"), [s("width"), 0.1], [s("type"), s("default")]],
+                [s("knockout"), s("no")],
+            ],
+        ]
+
+        _flip_footprint_to_front(fp)
+
+        box = next(
+            child for child in fp if isinstance(child, list) and str(child[0]) == "fp_text_box"
+        )
+        pts = next(sub for sub in box if isinstance(sub, list) and str(sub[0]) == "pts")
+        points = [
+            [point[1], point[2]]
+            for point in pts
+            if isinstance(point, list) and str(point[0]) == "xy"
+        ]
+        assert points == [
+            [28, 19],
+            [30.5, 14.669873],
+            [27.901924, 13.169873],
+            [25.401924, 17.5],
+        ]
+        angle = next(sub for sub in box if isinstance(sub, list) and str(sub[0]) == "angle")
+        assert angle[1] == 240
+        effects = next(
+            (sub for sub in box if isinstance(sub, list) and str(sub[0]) == "effects"), None
+        )
+        justify = None
+        if effects is not None:
+            justify = next(
+                (sub for sub in effects if isinstance(sub, list) and str(sub[0]) == "justify"),
+                None,
+            )
+            # No empty effects wrapper is left behind.
+            assert len(effects) > 1
+        assert ([str(word) for word in justify[1:]] if justify is not None else []) == justify_after
+        layer = next(sub for sub in box if isinstance(sub, list) and str(sub[0]) == "layer")
+        assert str(layer[1]) == "F.SilkS"
+        assert "unlocked" not in sexpdata.dumps(box)
+
+    def test_flip_to_front_text_box_prunes_justify_only_effects(self):
+        """Clearing the only token removes (justify) and the empty (effects)."""
+        s = sexpdata.Symbol
+        fp = [
+            s("footprint"),
+            "Box",
+            [s("layer"), "B.Cu"],
+            [s("at"), 20, 30, 90],
+            [
+                s("fp_text_box"),
+                "NOTE",
+                [s("pts"), [s("xy"), 28, -19]],
+                [s("angle"), -60],
+                [s("layer"), "B.SilkS"],
+                [s("effects"), [s("justify"), s("mirror")]],
+            ],
+        ]
+
+        _flip_footprint_to_front(fp)
+
+        box = next(
+            child for child in fp if isinstance(child, list) and str(child[0]) == "fp_text_box"
+        )
+        assert not any(isinstance(sub, list) and str(sub[0]) == "effects" for sub in box)
+        assert "justify" not in sexpdata.dumps(box)
+
+    def test_flip_to_front_text_box_strips_existing_unlocked(self):
+        """An (unlocked ...) already present in the input is removed."""
+        s = sexpdata.Symbol
+        fp = [
+            s("footprint"),
+            "Box",
+            [s("layer"), "B.Cu"],
+            [s("at"), 20, 30, 90],
+            [
+                s("fp_text_box"),
+                "NOTE",
+                [s("pts"), [s("xy"), 28, -19]],
+                [s("angle"), -60],
+                [s("layer"), "B.SilkS"],
+                [s("effects"), [s("font"), [s("size"), 1.27, 1.27]], [s("justify"), s("left")]],
+                [s("unlocked"), s("yes")],
+            ],
+        ]
+
+        _flip_footprint_to_front(fp)
+
+        box = next(
+            child for child in fp if isinstance(child, list) and str(child[0]) == "fp_text_box"
+        )
+        assert "unlocked" not in sexpdata.dumps(box)
+        angle = next(sub for sub in box if isinstance(sub, list) and str(sub[0]) == "angle")
+        assert angle[1] == 240
+
+    def test_flip_to_front_curve_points_mirrored(self):
+        s = sexpdata.Symbol
+        fp = [
+            s("footprint"),
+            "Curve",
+            [s("layer"), "B.Cu"],
+            [s("at"), 0, 0],
+            [
+                s("fp_curve"),
+                [
+                    s("pts"),
+                    [s("xy"), 0, 1],
+                    [s("xy"), 2, 3],
+                    [s("xy"), 4, 5],
+                    [s("xy"), 6, 7],
+                ],
+                [s("layer"), "B.SilkS"],
+            ],
+        ]
+
+        _flip_footprint_to_front(fp)
+
+        curve = next(
+            child for child in fp if isinstance(child, list) and str(child[0]) == "fp_curve"
+        )
+        pts = next(sub for sub in curve if isinstance(sub, list) and str(sub[0]) == "pts")
+        points = [
+            [point[1], point[2]]
+            for point in pts
+            if isinstance(point, list) and str(point[0]) == "xy"
+        ]
+        assert points == [[0, -1], [2, -3], [4, -5], [6, -7]]
+        layer = next(sub for sub in curve if isinstance(sub, list) and str(sub[0]) == "layer")
         assert str(layer[1]) == "F.SilkS"
 
 

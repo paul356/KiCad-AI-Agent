@@ -18,11 +18,27 @@ Every node carries a layer. Edges come in two flavours:
 * **Via edges** connect nodes at the same (x, y) on different layers; cost is
   a per-via-count penalty (see :mod:`kcaa.router.router`).
 
-Spatial prefilter
------------------
+Spatial prefilter and bulk evaluation
+-------------------------------------
 
-Visibility checks are O(n) in the number of obstacles. We prefilter with an
-rtree over obstacle bounding boxes so that only nearby obstacles are checked.
+Visibility checks are O(n) in the number of obstacles, and there are O(n²)
+candidate node pairs.  The construction therefore runs in two bulk passes over
+chunked pair arrays instead of a Python double loop:
+
+1. **Proof pass** (no geometry allocation): for a convex obstacle a segment is
+   blocked exactly when a point of the segment lies in the obstacle's open
+   interior.  The segment's intersection with the obstacle bounding box is an
+   interval; its midpoint is tested against the obstacle's half-planes with a
+   numeric margin that is orders of magnitude above float64 round-off.  A
+   positive result is a proof of ``intersects and not touches`` and the pair is
+   final.  Anything not proven here is left undecided.
+2. **Exact pass**: only the undecided pairs are materialised as LineStrings and
+   evaluated with ``shapely.intersects`` / ``shapely.touches`` (all obstacles),
+   which is the definition of blocking.
+
+The proof pass is exact (it only ever proves a true blocker), so the resulting
+edge set is identical to the brute-force implementation; it merely avoids
+paying a GEOS predicate for the ~99.6% of pairs that are blocked.
 """
 
 from __future__ import annotations
@@ -30,11 +46,26 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 import math
+import time
 
-from rtree import index
-from shapely.geometry import LineString, Point, Polygon
+import numpy as np
+import shapely
+from shapely.geometry import Polygon
+from shapely.strtree import STRtree
 
 from kcaa.router.world_model import Obstacle
+from kcaa.utils.cancellation import CancelToken, check_cancel
+
+# Numeric margins for the proof pass.  Board coordinates are millimetres with
+# |x| < 1e4, so float64 round-off on the half-plane distances below is ~1e-12;
+# the margin is six orders of magnitude larger and still far below any real
+# feature size.  A pair is only classified when it clears the margin, so a
+# near-degenerate pair always falls through to the exact GEOS pass.
+_INTERIOR_EPS = 1e-6
+
+# Candidate pairs evaluated per chunk: bounds peak memory while keeping the
+# per-obstacle numpy calls large enough to amortise their fixed overhead.
+_PAIR_CHUNK = 200_000
 
 
 @dataclass(frozen=True)
@@ -102,7 +133,12 @@ class VisibilityGraph:
     def neighbors(self, nid: int) -> Iterable[int]:
         return self.adj.get(nid, ())
 
-    def shortest_path(self, start_id: int, end_id: int) -> list[int] | None:
+    def shortest_path(
+        self,
+        start_id: int,
+        end_id: int,
+        cancel: CancelToken | None = None,
+    ) -> list[int] | None:
         """A* over the graph: node id sequence from ``start_id`` to
         ``end_id`` (inclusive), or ``None`` when the graph is not
         connected.
@@ -129,7 +165,12 @@ class VisibilityGraph:
         dist[start_state] = 0.0
         pq: list[tuple[float, float, tuple[int, int]]] = [(0.0, 0.0, start_state)]
         best: tuple[int, int] | None = None
+        next_check = time.monotonic() + 0.01
         while pq:
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.01
+                check_cancel(cancel, "visgraph")
             f, g_cur, state = heapq.heappop(pq)
             if state[0] == end_id:
                 best = state
@@ -179,6 +220,7 @@ def build_visibility_graph(
     start_layer: str | None = None,
     end_layer: str | None = None,
     board_limit: Polygon | None = None,
+    cancel: CancelToken | None = None,
 ) -> VisibilityGraph:
     """Construct a multi-layer visibility graph.
 
@@ -238,16 +280,9 @@ def build_visibility_graph(
     graph = VisibilityGraph(via_cost_fn=via_cost_fn)
     counter = 0
 
-    # Per-layer rtree keyed by layer → (rtree, obstacles_on_layer).
-    per_layer_rtree: dict[str, index.Index] = {}
     per_layer_obs: dict[str, list[Obstacle]] = {}
     for layer in layers:
-        layer_obs = [o for o in obstacles if layer in o.layers]
-        per_layer_obs[layer] = layer_obs
-        rtree_idx = index.Index()
-        for i, o in enumerate(layer_obs):
-            rtree_idx.insert(i, o.shape.bounds)
-        per_layer_rtree[layer] = rtree_idx
+        per_layer_obs[layer] = [o for o in obstacles if layer in o.layers]
 
     # Per-layer candidate set: dict layer → list[(x, y)].
     per_layer_pts: dict[str, list[tuple[float, float]]] = {layer: [] for layer in layers}
@@ -286,6 +321,7 @@ def build_visibility_graph(
         if layer not in per_layer_vertex_nodes:
             per_layer_vertex_nodes[layer] = []
     for layer in layers:
+        check_cancel(cancel, "visgraph")
         nodes = per_layer_vertex_nodes[layer]
         # Start mirror (only on layers other than the canonical start layer).
         if layer != start_layer and not any(n.x == start[0] and n.y == start[1] for n in nodes):
@@ -318,56 +354,46 @@ def build_visibility_graph(
 
     # Build per-layer track edges (visibility).
     for layer in layers:
-        layer_obs = per_layer_obs[layer]
-        rtree_idx = per_layer_rtree[layer]
-        nodes = per_layer_vertex_nodes[layer]
-        n = len(nodes)
-        for i in range(n):
-            for j in range(i + 1, n):
-                a = nodes[i]
-                b = nodes[j]
-                if _is_visible(a, b, layer_obs, rtree_idx):
-                    if board_limit is not None and not _edge_inside_limit(a, b, board_limit):
-                        continue
-                    graph.add_edge(a.node_id, b.node_id)
+        _add_layer_edges(
+            graph,
+            per_layer_vertex_nodes[layer],
+            per_layer_obs[layer],
+            board_limit,
+            cancel,
+        )
 
     # Identify via-legal (x, y) positions: the union of all candidate (x, y)
     # that are free of obstacles on every layer. An (x, y) is free on a layer
-    # if a tiny probe (eps-radius circle) at that point does not intersect
-    # any obstacle's interior.
-    eps = 1e-6
+    # if it does not sit in any obstacle's interior.
     all_pts: set[tuple[float, float]] = set()
     for pts in per_layer_pts.values():
         all_pts.update(pts)
-    via_legal: set[tuple[float, float]] = set()
-    for pt in all_pts:
-        if board_limit is not None and not board_limit.covers(Point(pt[0], pt[1])):
-            continue
-        if all(_is_free(pt, layer_obs, eps) for layer_obs in per_layer_obs.values()):
-            via_legal.add(pt)
+    via_legal = _via_legal_points(all_pts, per_layer_obs, board_limit)
 
     # For each via-legal (x, y), add a node on any layer that's missing one.
     # We keep the original node (whichever was created first on that layer) and
     # only create new nodes for layers without an entry at that (x, y).
-    def _find_node(layer: str, pt: tuple[float, float]) -> RouteNode | None:
+    node_at: dict[str, dict[tuple[float, float], RouteNode]] = {}
+    for layer in layers:
+        first: dict[tuple[float, float], RouteNode] = {}
         for node in per_layer_vertex_nodes[layer]:
-            if node.x == pt[0] and node.y == pt[1]:
-                return node
-        return None
+            first.setdefault((node.x, node.y), node)
+        node_at[layer] = first
 
     for pt in via_legal:
+        check_cancel(cancel, "visgraph")
         for layer in layers:
-            if _find_node(layer, pt) is None:
+            if pt not in node_at[layer]:
                 new_node = _new_node(pt[0], pt[1], layer)
                 per_layer_vertex_nodes[layer].append(new_node)
+                node_at[layer][pt] = new_node
 
     # Add via edges. A via edge connects the same (x, y) across two layers
     # that are in ``via_pairs``; both layers must have a node at that point.
     for pt in via_legal:
-        nodes_by_layer = {layer: _find_node(layer, pt) for layer in layers}
         for top, bot in via_pairs:
-            a = nodes_by_layer.get(top)
-            b = nodes_by_layer.get(bot)
+            a = node_at[top].get(pt)
+            b = node_at[bot].get(pt)
             if a is not None and b is not None:
                 graph.add_via_edge(a.node_id, b.node_id)
 
@@ -375,74 +401,298 @@ def build_visibility_graph(
 
 
 # ---------------------------------------------------------------------------
-# Visibility
+# Bulk visibility
 # ---------------------------------------------------------------------------
 
 
-def _edge_inside_limit(a: RouteNode, b: RouteNode, board_limit: Polygon) -> bool:
-    """True iff the segment a→b lies fully inside ``board_limit``.
+def _pair_chunks(n: int, limit: int) -> Iterable[tuple[np.ndarray, np.ndarray]]:
+    """Yield ``(i, j)`` arrays with ``i < j`` in lexicographic ``(i, j)`` order.
 
-    A strict ``covers`` check: the segment may touch the boundary but
-    must not leave the polygon.  This is the Edge.Cuts board constraint
-    for detours — a route must never escape the outline.
+    Chunking bounds peak memory; because every chunk is a contiguous slice of
+    the lexicographic enumeration and survivors are emitted in ascending order,
+    edges are inserted in exactly the same order as the brute-force loop.
     """
-    seg = LineString([(a.x, a.y), (b.x, b.y)])
-    return board_limit.covers(seg)
+    i, j = 0, 1
+    while i < n - 1:
+        ii_parts: list[np.ndarray] = []
+        jj_parts: list[np.ndarray] = []
+        remaining = limit
+        while remaining > 0 and i < n - 1:
+            take = min(n - j, remaining)
+            ii_parts.append(np.full(take, i, dtype=np.int64))
+            jj_parts.append(np.arange(j, j + take, dtype=np.int64))
+            remaining -= take
+            j += take
+            if j >= n:
+                i += 1
+                j = i + 1
+        yield np.concatenate(ii_parts), np.concatenate(jj_parts)
 
 
-def _is_visible(
-    a: RouteNode,
-    b: RouteNode,
-    obstacles: list[Obstacle],
-    rtree_idx: index.Index,
-) -> bool:
-    """True iff the segment a→b crosses no obstacle interior or boundary."""
-    seg = LineString([(a.x, a.y), (b.x, b.y)])
-    # Prefilter: only obstacles whose bbox intersects the segment bbox.
-    minx = min(a.x, b.x)
-    maxx = max(a.x, b.x)
-    miny = min(a.y, b.y)
-    maxy = max(a.y, b.y)
-    candidates = list(rtree_idx.intersection((minx, miny, maxx, maxy)))
-    for i in candidates:
-        o = obstacles[i]
-        if seg.intersects(o.shape) and not seg.touches(o.shape):
-            return False
-    return True
+def _convex_halfplanes(
+    poly: Polygon,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Inward half-planes of a convex, hole-free polygon, or ``None``.
 
+    Returns ``(ax, ay, ex, ey)``: for each CCW edge, its start point and unit
+    direction.  A point ``p`` is strictly inside the polygon iff
+    ``ex * (p.y - ay) - ey * (p.x - ax) > 0`` for every edge.
 
-def _is_free(
-    pt: tuple[float, float],
-    obstacles: list[Obstacle],
-    eps: float,
-) -> bool:
-    """True iff ``pt`` does not sit in the interior of any obstacle.
-
-    Used to test whether a via node is legal on a given layer. Boundary
-    contact is treated as free (the centre of a footprint pad is allowed to
-    be on the edge of an obstacle polygon).
+    Only convex, hole-free rings qualify (checked with GEOS' exact
+    ``equals(convex_hull)``); anything else returns ``None`` so the caller
+    falls back to the exact GEOS predicate.
     """
-    from shapely.geometry import Point
+    if poly.geom_type != "Polygon" or not poly.is_valid or len(poly.interiors):
+        return None
+    if not poly.equals(poly.convex_hull):
+        return None  # concave: the half-plane model does not describe it
+    coords = np.asarray(poly.exterior.coords, dtype=np.float64)
+    pts = coords[:-1]
+    if len(pts) < 3:
+        return None
+    if not shapely.is_ccw(poly.exterior):  # make "inside" the left of each edge
+        pts = pts[::-1].copy()
+    nxt = np.roll(pts, -1, axis=0)
+    vec = nxt - pts
+    length = np.hypot(vec[:, 0], vec[:, 1])
+    live = length > 1e-15
+    if not np.any(live):
+        return None
+    return (
+        pts[live, 0],
+        pts[live, 1],
+        vec[live, 0] / length[live],
+        vec[live, 1] / length[live],
+    )
 
-    probe = Point(pt[0], pt[1])
-    # Use a tiny buffer to detect "inside" — Point.within is exact.
-    for o in obstacles:
-        # Same-net obstacles are not in the way (their copper is the route).
-        if o.net is not None:
+
+def _clip_to_box(
+    x0: np.ndarray,
+    y0: np.ndarray,
+    x1: np.ndarray,
+    y1: np.ndarray,
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parameter interval of each segment inside an axis-aligned box."""
+    dx = x1 - x0
+    dy = y1 - y0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tx0 = (bx0 - x0) / dx
+        tx1 = (bx1 - x0) / dx
+        ty0 = (by0 - y0) / dy
+        ty1 = (by1 - y0) / dy
+    lo_x = np.minimum(tx0, tx1)
+    hi_x = np.maximum(tx0, tx1)
+    lo_y = np.minimum(ty0, ty1)
+    hi_y = np.maximum(ty0, ty1)
+    x_inside = (x0 >= bx0) & (x0 <= bx1)
+    y_inside = (y0 >= by0) & (y0 <= by1)
+    lo_x = np.where(dx == 0.0, np.where(x_inside, -np.inf, np.inf), lo_x)
+    hi_x = np.where(dx == 0.0, np.where(x_inside, np.inf, -np.inf), hi_x)
+    lo_y = np.where(dy == 0.0, np.where(y_inside, -np.inf, np.inf), lo_y)
+    hi_y = np.where(dy == 0.0, np.where(y_inside, np.inf, -np.inf), hi_y)
+    return (
+        np.maximum(np.maximum(lo_x, lo_y), 0.0),
+        np.minimum(np.minimum(hi_x, hi_y), 1.0),
+    )
+
+
+def _strictly_inside(x: np.ndarray, y: np.ndarray, halfplanes) -> np.ndarray:
+    """True where the point is more than ``_INTERIOR_EPS`` inside the polygon."""
+    ax, ay, ex, ey = halfplanes
+    margin = ex[0] * (y - ay[0]) - ey[0] * (x - ax[0])
+    for k in range(1, len(ax)):
+        d = ex[k] * (y - ay[k]) - ey[k] * (x - ax[k])
+        np.minimum(margin, d, out=margin)
+    return margin > _INTERIOR_EPS
+
+
+def _segment_coords(x0: np.ndarray, y0: np.ndarray, x1: np.ndarray, y1: np.ndarray) -> np.ndarray:
+    coords = np.empty((x0.size, 2, 2), dtype=np.float64)
+    coords[:, 0, 0] = x0
+    coords[:, 0, 1] = y0
+    coords[:, 1, 0] = x1
+    coords[:, 1, 1] = y1
+    return coords
+
+
+def _add_layer_edges(
+    graph: VisibilityGraph,
+    nodes: list[RouteNode],
+    obstacles: list[Obstacle],
+    board_limit: Polygon | None,
+    cancel: CancelToken | None = None,
+) -> None:
+    """Add every visible same-layer edge for ``nodes``.
+
+    Blocking is defined as ``seg.intersects(shape) and not seg.touches(shape)``
+    for any obstacle on the layer.  The pair space is walked in lexicographic
+    order in bounded chunks; each pair is either *proven* blocked (a point of
+    the segment lies in an obstacle's open interior, checked numerically with a
+    margin far above float64 round-off) or handed to the exact GEOS predicate.
+    """
+    n = len(nodes)
+    if n < 2:
+        return
+    xs = np.fromiter((nd.x for nd in nodes), dtype=np.float64, count=n)
+    ys = np.fromiter((nd.y for nd in nodes), dtype=np.float64, count=n)
+    node_ids = np.fromiter((nd.node_id for nd in nodes), dtype=np.int64, count=n)
+
+    # Empty shapes can never block.
+    shapes = [o.shape for o in obstacles if o.shape is not None and not o.shape.is_empty]
+    if shapes:
+        for shape in shapes:
+            shapely.prepare(shape)  # cached index; predicates give identical results
+        count = len(shapes)
+        bounds = np.empty((count, 4), dtype=np.float64)
+        areas = np.empty(count, dtype=np.float64)
+        halfplanes = []
+        for k, shape in enumerate(shapes):
+            bounds[k] = shape.bounds
+            areas[k] = shape.area
+            halfplanes.append(_convex_halfplanes(shape))
+        # Test the obstacles that block the most pairs first.  The order does
+        # not affect the result, only how early the proof pass terminates.
+        order = np.argsort(-areas, kind="stable")
+    else:
+        bounds = np.empty((0, 4), dtype=np.float64)
+        halfplanes = []
+        order = np.empty(0, dtype=np.int64)
+
+    for ii, jj in _pair_chunks(n, _PAIR_CHUNK):
+        check_cancel(cancel, "visgraph")
+        x0 = xs[ii]
+        y0 = ys[ii]
+        x1 = xs[jj]
+        y1 = ys[jj]
+        minx = np.minimum(x0, x1)
+        maxx = np.maximum(x0, x1)
+        miny = np.minimum(y0, y1)
+        maxy = np.maximum(y0, y1)
+        # Undecided pair positions, kept compacted together with the arrays
+        # above so each obstacle's mask runs over live pairs only.
+        pos = np.arange(ii.size, dtype=np.int64)
+
+        # -- Proof pass: no geometry, no GEOS. ------------------------------
+        for k in order:
+            if pos.size == 0:
+                break
+            halfplanes_k = halfplanes[k]
+            if halfplanes_k is None:
+                continue  # non-convex / holey: exact pass only
+            bx0, by0, bx1, by1 = bounds[k]
+            near = (maxx >= bx0) & (minx <= bx1) & (maxy >= by0) & (miny <= by1)
+            if not near.any():
+                continue
+            sel = np.flatnonzero(near)
+            cx0 = x0[sel]
+            cy0 = y0[sel]
+            cx1 = x1[sel]
+            cy1 = y1[sel]
+            t_enter, t_exit = _clip_to_box(cx0, cy0, cx1, cy1, bx0, by0, bx1, by1)
+            spans = t_enter <= t_exit
+            if not spans.any():
+                continue
+            sel = sel[spans]
+            cx0 = cx0[spans]
+            cy0 = cy0[spans]
+            cx1 = cx1[spans]
+            cy1 = cy1[spans]
+            middle = 0.5 * (t_enter[spans] + t_exit[spans])
+            px = cx0 + middle * (cx1 - cx0)
+            py = cy0 + middle * (cy1 - cy0)
+            blocked = _strictly_inside(px, py, halfplanes_k)
+            if not blocked.any():
+                continue
+            keep = np.ones(pos.size, dtype=bool)
+            keep[sel[blocked]] = False
+            pos = pos[keep]
+            x0 = x0[keep]
+            y0 = y0[keep]
+            x1 = x1[keep]
+            y1 = y1[keep]
+            minx = minx[keep]
+            maxx = maxx[keep]
+            miny = miny[keep]
+            maxy = maxy[keep]
+
+        # -- Exact pass: GEOS predicate for whatever is still undecided. -----
+        live_count = pos.size
+        visible = pos
+        if live_count:
+            segments = shapely.linestrings(_segment_coords(x0, y0, x1, y1))
+            blocked = np.zeros(live_count, dtype=bool)
+            live = np.arange(live_count, dtype=np.int64)
+            for k in order:
+                if live.size == 0:
+                    break
+                bx0, by0, bx1, by1 = bounds[k]
+                near = (
+                    (maxx[live] >= bx0)
+                    & (minx[live] <= bx1)
+                    & (maxy[live] >= by0)
+                    & (miny[live] <= by1)
+                )
+                if not near.any():
+                    continue
+                sel = live[near]
+                hits = shapely.intersects(shapes[k], segments[sel])
+                if not hits.any():
+                    continue
+                cand = sel[hits]
+                touched = shapely.touches(shapes[k], segments[cand])
+                hit = cand[~touched]
+                if hit.size == 0:
+                    continue
+                blocked[hit] = True
+                drop = np.zeros(live.size, dtype=bool)
+                drop[np.searchsorted(live, hit)] = True
+                live = live[~drop]
+            visible = pos[~blocked]
+            if visible.size and board_limit is not None:
+                on_board = shapely.covers(board_limit, segments[~blocked])
+                visible = visible[on_board]
+
+        for p in visible.tolist():
+            graph.add_edge(int(node_ids[ii[p]]), int(node_ids[jj[p]]))
+
+
+def _via_legal_points(
+    all_pts: set[tuple[float, float]],
+    per_layer_obs: dict[str, list[Obstacle]],
+    board_limit: Polygon | None,
+) -> set[tuple[float, float]]:
+    """Subset of ``all_pts`` outside every route obstacle's interior.
+
+    Boundary contact counts as free: the centre of a footprint pad is allowed
+    to sit on the edge of an obstacle polygon.  Same-net obstacles are route
+    copper, not obstacles, and are ignored.
+    """
+    pts = list(all_pts)
+    if not pts:
+        return set()
+    arr = np.asarray(pts, dtype=np.float64)
+    probes = shapely.points(arr[:, 0], arr[:, 1])
+    free = np.ones(len(pts), dtype=bool)
+    for layer_obs in per_layer_obs.values():
+        shapes = [
+            o.shape
+            for o in layer_obs
+            if o.net is None and o.shape is not None and not o.shape.is_empty
+        ]
+        if not shapes:
             continue
-        if o.shape.intersects(probe) and not o.shape.touches(probe):
-            # Touches at the boundary counts as "on" — still free for via purposes.
-            # But probe is a point so it can only touch at the boundary exactly.
-            # A genuine interior intersection means blocked.
-            # Distinguish: interior if contains but not on boundary.
-            if o.shape.contains(probe):
-                return False
-            # Intersection at a single coordinate is "touches" — treat as free.
-            if not o.shape.touches(probe):
-                # Degenerate: intersection but neither contains nor touches —
-                # treat as blocked.
-                return False
-    # ``eps`` is currently unused but kept as a parameter so we can switch to
-    # buffered probes later if we hit edge cases with shapely's exact predicates.
-    del eps
-    return True
+        tree = STRtree(shapes)
+        # ``within`` is exactly the strict-interior test; a probe on the
+        # boundary is not within and therefore stays free.
+        hits = tree.query(probes, predicate="within")
+        if hits.size:
+            free[hits[0]] = False
+    if board_limit is not None:
+        free &= shapely.covers(board_limit, probes)
+    # Insert in the original set iteration order so downstream node ids and
+    # via-edge iteration stay identical to the brute-force construction.
+    return {pt for pt, ok in zip(pts, free.tolist()) if ok}

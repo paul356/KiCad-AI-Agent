@@ -52,7 +52,7 @@ def _flatten_violations(report: dict[str, Any]) -> list[dict[str, Any]]:
                     "severity": v.get("severity", ""),
                     # An excluded marker keeps its underlying severity in the
                     # JSON; the excluded state is a separate boolean field
-                    # (with an optional comment in KiCad 9/10).
+                    # (with an optional comment in KiCad 10).
                     "excluded": bool(v.get("excluded", False)),
                     "comment": v.get("comment", ""),
                     "description": v.get("description", ""),
