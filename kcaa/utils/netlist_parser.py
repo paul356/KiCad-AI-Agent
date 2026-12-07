@@ -1054,16 +1054,21 @@ class SchematicParser:
         is drawn once per unit), so every placement joins its own group.
         A group is named from, in order:
 
-        * the single KiCad net its member pins export, when they export one;
-        * the group's own declared name — the single name per group retained
-          from a local/global/hierarchical label, sheet-pin name or
-          power-symbol value — when the pin exports several nets and that
-          name's leaf matches one of them;
+        * the single KiCad net the group's member pins export, when together
+          they export exactly one distinct net name;
+        * the group's own declared name — the single name retained per
+          geometric group from a local/global/hierarchical label, sheet-pin
+          name or power-symbol value — when the member pins export several
+          nets and that name's leaf matches one of them.  The first
+          declaration is retained; only a later ``GND``/``VCC``/``VDD``/
+          ``VSS``/``VEE`` overwrites it.  Power symbols are declared after
+          labels, so only those five keywords override an earlier label
+          (``+3V3`` or ``PGND`` does not);
         * ``pin_net`` for the lowest ``(ref, pin)`` member among those that
-          appear in ``pin_net``, when the pin exports several nets but the
-          group has no matching declared name (e.g. the placement has no
-          label at all, or the group's retained name matches none of the
-          candidates).  Members absent from the exported nets — sheet-symbol
+          appear in ``pin_net``, when the member pins export several nets but
+          the group has no matching declared name (e.g. the group has no
+          declared name at all, or the group's retained name matches none of
+          the candidates).  Members absent from the exported nets — sheet-symbol
           pins join the geometry but not the net nodes — are skipped, so the
           lookup cannot raise ``KeyError``.  ``pin_net`` is last-wins over the
           export order, so distinct placements of one shared pin can report
