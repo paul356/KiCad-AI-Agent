@@ -1050,12 +1050,15 @@ class SchematicParser:
           a wire segment joins that wire;
         * a junction dot joins every wire passing through it.
 
-        Each group takes its name from a member pin's KiCad net (pins are
-        visited in ``(reference, pin)`` order, so the choice is stable).  A
-        group whose pins carry no KiCad net falls back to a
-        local/global/hierarchical label, a sheet-pin name, or a power-symbol
-        value — this keeps pure label/power groups named even though they
-        contain no component pin.  Groups with neither produce no entries.
+        Each placed pin tip is its own connection point (a shared unit-0 pin
+        is drawn once per unit), so every placement joins its own group.  A
+        group takes its name from a member pin's KiCad net when that pin is
+        in one net; a pin exported into several nets (the shared-unit case)
+        is disambiguated by the group's own label.  A group whose pins carry
+        no KiCad net falls back to a local/global/hierarchical label, a
+        sheet-pin name, or a power-symbol value — this keeps pure
+        label/power groups named even though they contain no component pin.
+        Groups with neither produce no entries.
         """
         print("Building point-to-net table from schematic geometry")
 
@@ -1089,8 +1092,11 @@ class SchematicParser:
                 pt(wire["end"]["x"], wire["end"]["y"]),
             )
 
-        # Step 2: register every component pin's world tip.
-        placed_pin_world: dict[tuple[str, str], tuple] = {}
+        # Step 2: register every component pin's world tip.  A unit-0 pin is
+        # drawn once per placed unit, so one ``(ref, pin)`` can occupy several
+        # world points; each is a separate connection point and must join its
+        # own geometric group.  Duplicate points for one pin collapse.
+        placed_pin_world: dict[tuple[str, str], list[tuple]] = defaultdict(list)
         for ref, comp in self.component_info.items():
             if ref.startswith("#"):
                 continue
@@ -1100,15 +1106,18 @@ class SchematicParser:
                     continue
                 world_pt = pt(pin_data["x"], pin_data["y"])
                 find(world_pt)
-                placed_pin_world[(ref, pin_number)] = world_pt
+                points = placed_pin_world[(ref, pin_number)]
+                if world_pt not in points:
+                    points.append(world_pt)
 
         # Step 2b: coincident pin tips share one geometric group.
         first_at_pos: dict[tuple, tuple] = {}
-        for world_pt in placed_pin_world.values():
-            if world_pt in first_at_pos:
-                union(first_at_pos[world_pt], world_pt)
-            else:
-                first_at_pos[world_pt] = world_pt
+        for points in placed_pin_world.values():
+            for world_pt in points:
+                if world_pt in first_at_pos:
+                    union(first_at_pos[world_pt], world_pt)
+                else:
+                    first_at_pos[world_pt] = world_pt
 
         # Step 2c: attach point items that land anywhere on a wire segment.
         wire_segments = [
@@ -1126,7 +1135,9 @@ class SchematicParser:
                 return False  # outside the segment bbox
             return True
 
-        anchor_points: set[tuple] = set(placed_pin_world.values())
+        anchor_points: set[tuple] = {
+            world_pt for points in placed_pin_world.values() for world_pt in points
+        }
         for label in self.labels + self.global_labels + self.hierarchical_labels:
             anchor_points.add(pt(label["position"]["x"], label["position"]["y"]))
         for pc in self._power_connections:
@@ -1183,24 +1194,44 @@ class SchematicParser:
         for pc in self._power_connections:
             declare_point(pt(pc["x"], pc["y"]), pc["name"])
 
-        # Pin -> KiCad net name, straight from the export.
+        # Pin -> KiCad net name, straight from the export.  A shared unit-0
+        # pin appears in every net that carries it, so keep the full set for
+        # group disambiguation while ``pin_net`` stays the last-wins lookup.
         pin_net: dict[tuple[str, str], str] = {}
+        pin_net_names: dict[tuple[str, str], set[str]] = defaultdict(set)
         for net_name, members in self.nets.items():
             for member in members:
-                pin_net[(member["component"], str(member["pin"]))] = net_name
+                ref_pin = (member["component"], str(member["pin"]))
+                pin_net[ref_pin] = net_name
+                pin_net_names[ref_pin].add(net_name)
 
         pins_by_root: dict[tuple, list[tuple[str, str]]] = defaultdict(list)
-        for ref_pin, world_pt in placed_pin_world.items():
-            pins_by_root[find(world_pt)].append(ref_pin)
+        for ref_pin, points in placed_pin_world.items():
+            for world_pt in points:
+                pins_by_root[find(world_pt)].append(ref_pin)
 
         root_names: dict[tuple, str] = {}
         for root, ref_pins in pins_by_root.items():
-            name = next(
-                (pin_net[ref_pin] for ref_pin in sorted(ref_pins) if ref_pin in pin_net),
-                None,
-            )
-            if name is None:
-                name = declared_names.get(root)
+            candidates: set[str] = set()
+            for ref_pin in ref_pins:
+                candidates |= pin_net_names.get(ref_pin, set())
+            declared = declared_names.get(root)
+            if len(candidates) == 1:
+                name = next(iter(candidates))
+            elif (
+                candidates
+                and declared is not None
+                and any(
+                    net_name_leaf(declared) == net_name_leaf(candidate) for candidate in candidates
+                )
+            ):
+                # A shared pin is a member of several nets; only the group's
+                # own label can say which placement this point is.
+                name = declared
+            elif candidates:
+                name = pin_net[min(ref_pin for ref_pin in ref_pins if ref_pin in pin_net)]
+            else:
+                name = declared
             if name is not None:
                 root_names[root] = name
         # Pure label/power groups without any component pin.

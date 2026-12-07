@@ -299,7 +299,7 @@ lib_sym_pins = self.lib_symbol.symbol[self.unit.value - 1].pin
   - 大写 `(body_styles DEMORGAN)`：两边都判为未声明（9 网、U2 `{1,8}`）。
   - 多 token 且没有小写 `demorgan`（如 `(body_styles other DEMORGAN)`、`(body_styles other other)`）：`kicad-cli` 判为已声明（11 网、U2 `{1,6,7,8}`），parser 按实现规则判为未声明（9 网、U2 `{1,8}`）；`(body_styles alt)` 则两边都判为未声明。
   这些形式 KiCad 自己不会产出，故不作为兼容目标。
-- **共享 unit-0 引脚与 `(ref, pin)` 键**：`_lib_unit_pins` 会在每个 unit 的 `pins` 里返回 unit-0 共享引脚（与 `kicad-cli` 一致：`multi_unit_style0` 的 `/COM_A` 和 `/COM_B` 都含 `U1 pin 1`）。但 `netlist_parser` 以 `(ref, pin)` 为键，网表节点只能保留其中一个 unit 的坐标（遍历时后写覆盖）。这是数据模型限制，本 issue 不修。
+- **共享 unit-0 引脚与 `(ref, pin)` 键**：`_lib_unit_pins` 会在每个 unit 的 `pins` 里返回 unit-0 共享引脚（与 `kicad-cli` 一致：`multi_unit_style0` 的 `/COM_A` 和 `/COM_B` 都含 `U1 pin 1`）。`apply_nets()` 照搬导出的成员列表，所以 `nets` 里同一个 `(ref, pin)` 仍会出现在多个网中；但 `_build_point_to_net` 现在为每个放置落点各注册一次（同坐标去重），不再后写覆盖单一坐标，并按落点所在的导线/标签判定网名。
 - **子符号名不可解析时整体回退（三种实测行为）**：若有任一子符号名不匹配 `<NAME>_<unit>_<style>`，`_lib_unit_pins` 对整个符号返回 `None`，进入 legacy 路径：
   - 有可用 wrapper：直接返回 wrapper 引脚（`skip_helpers.py` 的 `if results: return results`），**无告警**；但 wrapper 本身来自 skip 的 `symbol[unit - 1]` 索引，可能选到别的单元的引脚，所以“不丢引脚”并不成立（实测：畸形兄弟符号 + 可用 wrapper → 1 引脚、零告警）。
   - 无 wrapper 且库定义有多个引脚：落到 raw-lib 兜底，发 `cannot scope the raw lib definition ... using all N pins` 告警（实测 2 个库引脚 → 1 条 warning）。

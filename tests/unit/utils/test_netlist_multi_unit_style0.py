@@ -125,6 +125,15 @@ def _pin_world_positions(
     return positions
 
 
+def _wire_endpoints(geometry: dict) -> set[tuple[float, float]]:
+    """Return every wire endpoint as a rounded world point."""
+    endpoints: set[tuple[float, float]] = set()
+    for wire in geometry["wires"]:
+        endpoints.add((round(float(wire["start"]["x"]), 4), round(float(wire["start"]["y"]), 4)))
+        endpoints.add((round(float(wire["end"]["x"]), 4), round(float(wire["end"]["y"]), 4)))
+    return endpoints
+
+
 @pytest.fixture(scope="module")
 def parsed() -> dict:
     return SchematicParser(str(FIXTURE)).parse_geometry()
@@ -225,11 +234,15 @@ class TestStyle0Views:
 
         No ``kicad-cli`` involved: the golden is the export's source of
         truth, ``apply_nets()`` installs it, and ``point_to_net`` is derived
-        from ``parse_geometry()``.  ``U1`` pin 1 is drawn in both U1 unit
-        placements, so one ``(ref, pin)`` resolves to both of its golden
-        nets; a wrong anchor moves a tip and breaks that mapping.
-        ``sheet_prefix`` proves the comparison is stable before and after
-        ``net_name_leaf()`` normalisation.
+        from ``parse_geometry()``.  Every pin placement is registered as its
+        own point.  A pin with one golden net must name that net at its tip;
+        the shared unit-0 pin ``U1`` pin 1 is placed twice and must name
+        ``COM_A`` at one anchor and ``COM_B`` at the other, which a collapsed
+        ``(ref, pin)`` lookup cannot do.  Wired tips must also be the exact
+        wire endpoints KiCad drew, so a moved anchor fails even though the
+        pin's export membership would not change.  ``sheet_prefix`` proves
+        the comparison is stable before and after ``net_name_leaf()``
+        normalisation.
         """
         golden_nets = _golden_nets(GOLDEN)
         parser = SchematicParser(str(FIXTURE))
@@ -238,11 +251,9 @@ class TestStyle0Views:
             parser.apply_nets(_golden_net_payload(golden_nets, sheet_prefix))
             parsed = parser.to_dict()
 
-        # The golden has 11 nets: COM_A/B/C, VCC_A/B and six single-pin
-        # "unconnected-*" nets that kicad-cli still emits.
+        # Fixture guard; membership is installed verbatim by apply_nets(), so
+        # asserting net_count/nets here would only echo the input.
         assert len(golden_nets) == 11
-        assert parsed["net_count"] == len(golden_nets) == 11
-        assert {net_name_leaf(name) for name in parsed["nets"]} == set(golden_nets)
 
         expected: dict[tuple[str, str], set[str]] = defaultdict(set)
         for net, members in golden_nets.items():
@@ -250,13 +261,79 @@ class TestStyle0Views:
                 expected[member].add(net)
 
         positions = _pin_world_positions(geometry)
-        for member, nets in expected.items():
-            assert member in positions, f"{member} has no pin geometry"
-            resolved = {net_name_leaf(parsed["point_to_net"][point]) for point in positions[member]}
-            assert resolved == nets, (
-                f"{member} at {sorted(positions[member])} resolves to {sorted(resolved)}, "
-                f"expected {sorted(nets)}"
+        endpoints = _wire_endpoints(geometry)
+
+        # One (ref, pin), two placements, two nets: each tip must resolve to
+        # the net of the wire/label drawn at that placement.
+        shared_points: dict[tuple[str, str], dict[tuple[float, float], str]] = {
+            ("U1", "1"): {
+                (100.0, 107.62): "COM_A",
+                (150.0, 107.62): "COM_B",
+            },
+        }
+        for member, points_by_net in shared_points.items():
+            points = positions[member]
+            assert points == set(points_by_net), (
+                f"{member} tips {sorted(points)}, expected {sorted(points_by_net)}"
             )
+            for point, expected_net in sorted(points_by_net.items()):
+                assert point in parsed["point_to_net"], (
+                    f"{member} tip {point} missing from point_to_net"
+                )
+                resolved = net_name_leaf(parsed["point_to_net"][point])
+                assert resolved == expected_net, (
+                    f"{member} at {point} resolves to {resolved!r}, expected {expected_net!r}"
+                )
+                assert point in endpoints, (
+                    f"{member} at {point} resolves to {resolved!r} but is not on a wire endpoint"
+                )
+
+        for member, nets in expected.items():
+            if member in shared_points:
+                continue
+            assert member in positions, f"{member} has no pin geometry"
+            assert len(nets) == 1, f"{member} has several nets but no per-point map"
+            expected_net = next(iter(nets))
+            points = positions[member]
+            assert points <= set(parsed["point_to_net"]), (
+                f"{member} tips {sorted(points)} missing from point_to_net: "
+                f"{sorted(points - set(parsed['point_to_net']))}"
+            )
+            for point in sorted(points):
+                resolved = net_name_leaf(parsed["point_to_net"][point])
+                assert resolved == expected_net, (
+                    f"{member} at {point} resolves to {resolved!r}, expected {expected_net!r}"
+                )
+                if not expected_net.startswith("unconnected-"):
+                    assert point in endpoints, (
+                        f"{member} at {point} resolves to {resolved!r} "
+                        "but is not on a wire endpoint"
+                    )
+
+    def test_shared_pin_placement_mid_wire_joins_its_group(self, tmp_path):
+        """Every placement of a shared unit-0 pin must enter the union-find set.
+
+        The golden fixture wires both ``U1`` pin 1 placements at their tips,
+        so the tip is a wire endpoint either way.  This copy moves the unit-1
+        wire's lower end away from the tip, leaving the pin mid-wire: only
+        registering every placement (rather than last-wins per ``(ref, pin)``)
+        puts that coordinate in ``point_to_net`` and joins it to ``COM_A``.
+        """
+        source = FIXTURE.read_text(encoding="utf-8")
+        wire = "(xy 100 107.62) (xy 100 110.49)"
+        assert wire in source
+        path = tmp_path / FIXTURE.name
+        path.write_text(source.replace(wire, "(xy 100 105) (xy 100 110.49)"), encoding="utf-8")
+
+        parser = SchematicParser(str(path))
+        with contextlib.redirect_stdout(io.StringIO()):
+            parser.parse_geometry()
+            parser.apply_nets(_golden_net_payload(_golden_nets(GOLDEN)))
+            parsed = parser.to_dict()
+
+        assert (100.0, 107.62) in parsed["point_to_net"], "mid-wire placement was not registered"
+        assert net_name_leaf(parsed["point_to_net"][(100.0, 107.62)]) == "COM_A"
+        assert net_name_leaf(parsed["point_to_net"][(150.0, 107.62)]) == "COM_B"
 
 
 def _load_official_lib(name: str, drop_declaration: bool = False):

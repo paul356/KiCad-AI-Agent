@@ -103,6 +103,15 @@ def _pin_world_positions(
     return positions
 
 
+def _wire_endpoints(geometry: dict) -> set[tuple[float, float]]:
+    """Return every wire endpoint as a rounded world point."""
+    endpoints: set[tuple[float, float]] = set()
+    for wire in geometry["wires"]:
+        endpoints.add((round(float(wire["start"]["x"]), 4), round(float(wire["start"]["y"]), 4)))
+        endpoints.add((round(float(wire["end"]["x"]), 4), round(float(wire["end"]["y"]), 4)))
+    return endpoints
+
+
 @pytest.fixture(scope="module")
 def parsed() -> dict:
     return SchematicParser(str(FIXTURE)).parse_geometry()
@@ -245,10 +254,14 @@ class TestThreeUnitPins:
 
         No ``kicad-cli`` involved: the golden is the export's source of
         truth, ``apply_nets()`` installs it, and ``point_to_net`` is derived
-        from ``parse_geometry()``.  Every pin keeps its net name only when
-        the per-unit anchors are right (ghost pins move the tips and the
-        names no longer match).  ``sheet_prefix`` proves the comparison is
-        stable before and after ``net_name_leaf()`` normalisation.
+        from ``parse_geometry()``.  Each pin is placed once here, so its tip
+        must be the exact wire endpoint KiCad drew for that net and
+        ``point_to_net`` at that point must carry the golden name.  A wrong
+        anchor moves the tip off the wire, failing both checks; a name-only
+        comparison would still pass because the pin's export membership is
+        installed by ``apply_nets()``.  ``sheet_prefix`` proves the
+        comparison is stable before and after ``net_name_leaf()``
+        normalisation.
         """
         golden_nets = _golden_nets(GOLDEN)
         parser = SchematicParser(str(FIXTURE))
@@ -257,10 +270,9 @@ class TestThreeUnitPins:
             parser.apply_nets(_golden_net_payload(golden_nets, sheet_prefix))
             parsed = parser.to_dict()
 
-        # The golden has exactly three nets: /UA, /UB, /UC.
+        # Fixture guard; membership is installed verbatim by apply_nets(), so
+        # asserting net_count/nets here would only echo the input.
         assert len(golden_nets) == 3, "golden fixture should contain three nets"
-        assert parsed["net_count"] == len(golden_nets) == 3
-        assert {net_name_leaf(name) for name in parsed["nets"]} == set(golden_nets)
 
         expected: dict[tuple[str, str], set[str]] = defaultdict(set)
         for net, members in golden_nets.items():
@@ -268,13 +280,22 @@ class TestThreeUnitPins:
                 expected[member].add(net)
 
         positions = _pin_world_positions(geometry)
+        endpoints = _wire_endpoints(geometry)
         for member, nets in expected.items():
             assert member in positions, f"{member} has no pin geometry"
-            resolved = {net_name_leaf(parsed["point_to_net"][point]) for point in positions[member]}
-            assert resolved == nets, (
-                f"{member} at {sorted(positions[member])} resolves to {sorted(resolved)}, "
-                f"expected {sorted(nets)}"
+            points = positions[member]
+            assert points <= set(parsed["point_to_net"]), (
+                f"{member} tips {sorted(points)} missing from point_to_net: "
+                f"{sorted(points - set(parsed['point_to_net']))}"
             )
+            for point in sorted(points):
+                resolved = net_name_leaf(parsed["point_to_net"][point])
+                assert resolved in nets, (
+                    f"{member} at {point} resolves to {resolved!r}, expected one of {sorted(nets)}"
+                )
+                assert point in endpoints, (
+                    f"{member} at {point} resolves to {resolved!r} but is not on a wire endpoint"
+                )
 
 
 ECC83_DEMO = os.path.join(
