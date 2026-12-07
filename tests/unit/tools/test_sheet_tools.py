@@ -13,6 +13,8 @@ from unittest.mock import patch
 import pytest
 import sexpdata
 
+from kcaa.utils.kicad_cli import find_kicad_cli
+
 SCHEMATIC_PATH = str(Path(__file__).parent / "fixtures/tools_test.kicad_sch")
 
 # Fixed UUIDs keep the generated fixtures readable in assertions.
@@ -971,6 +973,24 @@ class TestChildSchematic:
         assert '(paper "A4")' in child
         assert "(lib_symbols)" in child
 
+    def test_generated_sheetfile_is_a_cache_dependency(self, tools, tmp_path):
+        """The ``Sheetfile`` spelling the plugin writes must be recognised.
+
+        This guards the netlist export cache against drifting from the file
+        format produced by ``add_sheet_symbol``: a sub-sheet the tool creates
+        has to appear in the hierarchical cache fingerprint.
+        """
+        from kcaa.utils.netlist_parser import _hierarchical_dependencies
+
+        root = tmp_path / "root.kicad_sch"
+        _write_schematic(root, root_uuid=ROOT_UUID)
+
+        result = _add_sheet(tools, str(root), create_child=True, sheet_file="new_child.kicad_sch")
+        assert result.get("success") is True, result
+
+        dependencies = {os.path.realpath(path) for path in _hierarchical_dependencies(str(root))}
+        assert os.path.realpath(tmp_path / "new_child.kicad_sch") in dependencies
+
     def test_new_sheet_precedes_root_only_sections(self, tools, tmp_sch):
         result = _add_sheet(tools, tmp_sch, x=200.0, y=25.4)
         assert result.get("success") is True, result
@@ -1029,7 +1049,7 @@ class TestLegacySheetProperties:
         assert properties["sheetname"][2] == "Renamed Legacy"
 
 
-@pytest.mark.skipif(shutil.which("kicad-cli") is None, reason="kicad-cli is not installed")
+@pytest.mark.skipif(find_kicad_cli() is None, reason="kicad-cli is not installed")
 class TestKicadRoundTrip:
     """KiCad 10 must not rewrite any field of a generated sheet."""
 
@@ -1051,8 +1071,10 @@ class TestKicadRoundTrip:
         )
         before = sexpdata.dumps(_sheet_node(_load(str(root)), result["sheet_uuid"]))
 
+        kicad_cli = find_kicad_cli()
+        assert kicad_cli is not None
         subprocess.run(
-            ["kicad-cli", "sch", "upgrade", "--force", str(root)],
+            [kicad_cli, "sch", "upgrade", "--force", str(root)],
             check=True,
             capture_output=True,
             text=True,

@@ -26,6 +26,9 @@ Fixtures:
   the wires the CLI accepted.
 """
 
+from collections import defaultdict
+import contextlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -34,7 +37,8 @@ import pytest
 import sexpdata
 from sexpdata import Symbol
 
-from kcaa.utils.netlist_parser import SchematicParser
+from kcaa.utils.kicad_cli import find_kicad_cli
+from kcaa.utils.netlist_parser import SchematicParser, extract_netlist, net_name_leaf
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
 FIXTURE = FIXTURE_DIR / "multi_unit_three.kicad_sch"
@@ -67,9 +71,58 @@ def _golden_nets(path: Path) -> dict[str, set[tuple[str, str]]]:
     return nets
 
 
+def _golden_net_payload(
+    nets: dict[str, set[tuple[str, str]]], sheet_prefix: str = ""
+) -> dict[str, list[dict[str, str]]]:
+    """Render golden nets in the shape ``SchematicParser.apply_nets()`` takes.
+
+    ``sheet_prefix`` models KiCad's sheet-path prefix (``/UA``) so callers
+    can prove ``net_name_leaf()`` normalises both spellings to one name.
+    """
+    return {
+        f"{sheet_prefix}{name}": [{"component": ref, "pin": pin} for ref, pin in sorted(members)]
+        for name, members in nets.items()
+    }
+
+
+def _pin_world_positions(
+    geometry: dict,
+) -> dict[tuple[str, str], set[tuple[float, float]]]:
+    """Return every world point a ``(ref, pin)`` occupies in the geometry.
+
+    A unit-0 pin is drawn once per placed unit, so one ``(ref, pin)`` can
+    map to several points.
+    """
+    positions: dict[tuple[str, str], set[tuple[float, float]]] = defaultdict(set)
+    for ref, comp in geometry["components"].items():
+        for unit in comp.get("units", {}).values():
+            for pin in unit["pins"]:
+                positions[(ref, str(pin["num"]))].add(
+                    (round(float(pin["x"]), 4), round(float(pin["y"]), 4))
+                )
+    return positions
+
+
+def _wire_endpoints(geometry: dict) -> set[tuple[float, float]]:
+    """Return every wire endpoint as a rounded world point."""
+    endpoints: set[tuple[float, float]] = set()
+    for wire in geometry["wires"]:
+        endpoints.add((round(float(wire["start"]["x"]), 4), round(float(wire["start"]["y"]), 4)))
+        endpoints.add((round(float(wire["end"]["x"]), 4), round(float(wire["end"]["y"]), 4)))
+    return endpoints
+
+
 @pytest.fixture(scope="module")
 def parsed() -> dict:
-    return SchematicParser(str(FIXTURE)).parse()
+    return SchematicParser(str(FIXTURE)).parse_geometry()
+
+
+@pytest.fixture(scope="module")
+def netlist() -> dict:
+    """Nets now come from ``kicad-cli``; absent, only membership tests skip."""
+    if find_kicad_cli() is None:
+        pytest.skip("kicad-cli not installed")
+    return extract_netlist(str(FIXTURE))
 
 
 @pytest.fixture(scope="module")
@@ -171,29 +224,78 @@ class TestThreeUnitPins:
         assert float(pin["x"]) == pytest.approx(x, abs=1e-6)
         assert float(pin["y"]) == pytest.approx(y, abs=1e-6)
 
-    def test_net_count_matches_kicad_cli(self, parsed, golden):
+    @pytest.mark.requires_kicad
+    def test_net_count_matches_kicad_cli(self, netlist, golden):
         assert len(golden) == 3, "golden fixture should contain three nets"
-        assert parsed["net_count"] == len(golden)
-        # Correct per-unit coordinates produce one net per unit.  Ghost pins
-        # (all nine pin numbers placed at every anchor) leave the wires
-        # flapping and produce many more nets — the regression is visible.
-        assert parsed["net_count"] == 3
+        assert netlist["net_count"] == len(golden)
+        assert netlist["net_count"] == 3
 
-    def test_nets_match_kicad_cli(self, parsed, golden):
+    @pytest.mark.requires_kicad
+    def test_nets_match_kicad_cli(self, netlist, golden):
         got = {
-            name: {(pin["component"], pin["pin"]) for pin in pins}
-            for name, pins in parsed["nets"].items()
+            net_name_leaf(name): {(pin["component"], pin["pin"]) for pin in pins}
+            for name, pins in netlist["nets"].items()
         }
         assert got == golden
 
-    def test_key_net_members(self, parsed):
+    @pytest.mark.requires_kicad
+    def test_key_net_members(self, netlist):
         nets = {
-            name: {(pin["component"], pin["pin"]) for pin in pins}
-            for name, pins in parsed["nets"].items()
+            net_name_leaf(name): {(pin["component"], pin["pin"]) for pin in pins}
+            for name, pins in netlist["nets"].items()
         }
         assert nets["UA"] == {("U1", "1"), ("U1", "2"), ("U1", "3")}
         assert nets["UB"] == {("U1", "4"), ("U1", "5"), ("U1", "6")}
         assert nets["UC"] == {("U1", "7"), ("U1", "8"), ("U1", "9")}
+
+    @pytest.mark.parametrize("sheet_prefix", ["", "/"], ids=["leaf", "sheet-prefixed"])
+    def test_golden_nets_match_pin_geometry_without_cli(self, sheet_prefix):
+        """Committed golden nets must land on the per-unit pin tips.
+
+        No ``kicad-cli`` involved: the golden is the export's source of
+        truth, ``apply_nets()`` installs it, and ``point_to_net`` is derived
+        from ``parse_geometry()``.  Each pin is placed once here, so its tip
+        must be the exact wire endpoint KiCad drew for that net and
+        ``point_to_net`` at that point must carry the golden name.  A wrong
+        anchor moves the tip off the wire, failing both checks; a name-only
+        comparison would still pass because the pin's export membership is
+        installed by ``apply_nets()``.  ``sheet_prefix`` proves the
+        comparison is stable before and after ``net_name_leaf()``
+        normalisation.
+        """
+        golden_nets = _golden_nets(GOLDEN)
+        parser = SchematicParser(str(FIXTURE))
+        with contextlib.redirect_stdout(io.StringIO()):
+            geometry = parser.parse_geometry()
+            parser.apply_nets(_golden_net_payload(golden_nets, sheet_prefix))
+            parsed = parser.to_dict()
+
+        # Fixture guard; membership is installed verbatim by apply_nets(), so
+        # asserting net_count/nets here would only echo the input.
+        assert len(golden_nets) == 3, "golden fixture should contain three nets"
+
+        expected: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for net, members in golden_nets.items():
+            for member in members:
+                expected[member].add(net)
+
+        positions = _pin_world_positions(geometry)
+        endpoints = _wire_endpoints(geometry)
+        for member, nets in expected.items():
+            assert member in positions, f"{member} has no pin geometry"
+            points = positions[member]
+            assert points <= set(parsed["point_to_net"]), (
+                f"{member} tips {sorted(points)} missing from point_to_net: "
+                f"{sorted(points - set(parsed['point_to_net']))}"
+            )
+            for point in sorted(points):
+                resolved = net_name_leaf(parsed["point_to_net"][point])
+                assert resolved in nets, (
+                    f"{member} at {point} resolves to {resolved!r}, expected one of {sorted(nets)}"
+                )
+                assert point in endpoints, (
+                    f"{member} at {point} resolves to {resolved!r} but is not on a wire endpoint"
+                )
 
 
 ECC83_DEMO = os.path.join(
@@ -223,7 +325,7 @@ class TestEcc83DemoMultiUnit:
         workdir = tmp_path_factory.mktemp("ecc83-demo")
         copied = workdir / Path(ECC83_DEMO).name
         shutil.copyfile(ECC83_DEMO, copied)
-        return SchematicParser(str(copied)).parse()
+        return SchematicParser(str(copied)).parse_geometry()
 
     def test_unit_pin_sets(self, demo):
         units = demo["components"]["U1"]["units"]

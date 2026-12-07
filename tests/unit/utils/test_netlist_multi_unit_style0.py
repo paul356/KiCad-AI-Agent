@@ -38,6 +38,7 @@ so its net nodes cannot represent that repetition; see
 ``docs/skip_library_notes.md`` §7 known limitations.
 """
 
+from collections import defaultdict
 import contextlib
 import io
 import os
@@ -48,7 +49,8 @@ import pytest
 import sexpdata
 from sexpdata import Symbol
 
-from kcaa.utils.netlist_parser import SchematicParser
+from kcaa.utils.kicad_cli import find_kicad_cli
+from kcaa.utils.netlist_parser import SchematicParser, extract_netlist, net_name_leaf
 from kcaa.utils.skip_helpers import _lib_declares_demorgan, _lib_unit_pins
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
@@ -90,9 +92,51 @@ def _golden_ref_pins(nets: dict[str, set[tuple[str, str]]]) -> dict[str, set[str
     return refs
 
 
+def _golden_net_payload(
+    nets: dict[str, set[tuple[str, str]]], sheet_prefix: str = ""
+) -> dict[str, list[dict[str, str]]]:
+    """Render golden nets in the shape ``SchematicParser.apply_nets()`` takes.
+
+    ``sheet_prefix`` models KiCad's sheet-path prefix (``/COM_A``) so
+    callers can prove ``net_name_leaf()`` normalises both spellings to one
+    name.
+    """
+    return {
+        f"{sheet_prefix}{name}": [{"component": ref, "pin": pin} for ref, pin in sorted(members)]
+        for name, members in nets.items()
+    }
+
+
+def _pin_world_positions(
+    geometry: dict,
+) -> dict[tuple[str, str], set[tuple[float, float]]]:
+    """Return every world point a ``(ref, pin)`` occupies in the geometry.
+
+    A unit-0 pin is drawn once per placed unit, so one ``(ref, pin)`` can
+    map to several points (``U1`` pin 1 sits at both U1 units' anchors).
+    """
+    positions: dict[tuple[str, str], set[tuple[float, float]]] = defaultdict(set)
+    for ref, comp in geometry["components"].items():
+        for unit in comp.get("units", {}).values():
+            for pin in unit["pins"]:
+                positions[(ref, str(pin["num"]))].add(
+                    (round(float(pin["x"]), 4), round(float(pin["y"]), 4))
+                )
+    return positions
+
+
+def _wire_endpoints(geometry: dict) -> set[tuple[float, float]]:
+    """Return every wire endpoint as a rounded world point."""
+    endpoints: set[tuple[float, float]] = set()
+    for wire in geometry["wires"]:
+        endpoints.add((round(float(wire["start"]["x"]), 4), round(float(wire["start"]["y"]), 4)))
+        endpoints.add((round(float(wire["end"]["x"]), 4), round(float(wire["end"]["y"]), 4)))
+    return endpoints
+
+
 @pytest.fixture(scope="module")
 def parsed() -> dict:
-    return SchematicParser(str(FIXTURE)).parse()
+    return SchematicParser(str(FIXTURE)).parse_geometry()
 
 
 @pytest.fixture(scope="module")
@@ -184,6 +228,113 @@ class TestStyle0Views:
         # COM_A/B/C + VCC_A/B + 6 unconnected pins (U1 2/3/4/5, U2 6/7).
         assert len(golden) == 11
 
+    @pytest.mark.parametrize("sheet_prefix", ["", "/"], ids=["leaf", "sheet-prefixed"])
+    def test_golden_nets_match_pin_geometry_without_cli(self, sheet_prefix):
+        """Committed golden nets must land on the per-unit pin tips.
+
+        No ``kicad-cli`` involved: the golden is the export's source of
+        truth, ``apply_nets()`` installs it, and ``point_to_net`` is derived
+        from ``parse_geometry()``.  Every pin placement is registered as its
+        own point.  A pin with one golden net must name that net at its tip;
+        the shared unit-0 pin ``U1`` pin 1 is placed twice and must name
+        ``COM_A`` at one anchor and ``COM_B`` at the other, which a collapsed
+        ``(ref, pin)`` lookup cannot do.  Wired tips must also be the exact
+        wire endpoints KiCad drew, so a moved anchor fails even though the
+        pin's export membership would not change.  ``sheet_prefix`` proves
+        the comparison is stable before and after ``net_name_leaf()``
+        normalisation.
+        """
+        golden_nets = _golden_nets(GOLDEN)
+        parser = SchematicParser(str(FIXTURE))
+        with contextlib.redirect_stdout(io.StringIO()):
+            geometry = parser.parse_geometry()
+            parser.apply_nets(_golden_net_payload(golden_nets, sheet_prefix))
+            parsed = parser.to_dict()
+
+        # Fixture guard; membership is installed verbatim by apply_nets(), so
+        # asserting net_count/nets here would only echo the input.
+        assert len(golden_nets) == 11
+
+        expected: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for net, members in golden_nets.items():
+            for member in members:
+                expected[member].add(net)
+
+        positions = _pin_world_positions(geometry)
+        endpoints = _wire_endpoints(geometry)
+
+        # One (ref, pin), two placements, two nets: each tip must resolve to
+        # the net of the wire/label drawn at that placement.
+        shared_points: dict[tuple[str, str], dict[tuple[float, float], str]] = {
+            ("U1", "1"): {
+                (100.0, 107.62): "COM_A",
+                (150.0, 107.62): "COM_B",
+            },
+        }
+        for member, points_by_net in shared_points.items():
+            points = positions[member]
+            assert points == set(points_by_net), (
+                f"{member} tips {sorted(points)}, expected {sorted(points_by_net)}"
+            )
+            for point, expected_net in sorted(points_by_net.items()):
+                assert point in parsed["point_to_net"], (
+                    f"{member} tip {point} missing from point_to_net"
+                )
+                resolved = net_name_leaf(parsed["point_to_net"][point])
+                assert resolved == expected_net, (
+                    f"{member} at {point} resolves to {resolved!r}, expected {expected_net!r}"
+                )
+                assert point in endpoints, (
+                    f"{member} at {point} resolves to {resolved!r} but is not on a wire endpoint"
+                )
+
+        for member, nets in expected.items():
+            if member in shared_points:
+                continue
+            assert member in positions, f"{member} has no pin geometry"
+            assert len(nets) == 1, f"{member} has several nets but no per-point map"
+            expected_net = next(iter(nets))
+            points = positions[member]
+            assert points <= set(parsed["point_to_net"]), (
+                f"{member} tips {sorted(points)} missing from point_to_net: "
+                f"{sorted(points - set(parsed['point_to_net']))}"
+            )
+            for point in sorted(points):
+                resolved = net_name_leaf(parsed["point_to_net"][point])
+                assert resolved == expected_net, (
+                    f"{member} at {point} resolves to {resolved!r}, expected {expected_net!r}"
+                )
+                if not expected_net.startswith("unconnected-"):
+                    assert point in endpoints, (
+                        f"{member} at {point} resolves to {resolved!r} "
+                        "but is not on a wire endpoint"
+                    )
+
+    def test_shared_pin_placement_mid_wire_joins_its_group(self, tmp_path):
+        """Every placement of a shared unit-0 pin must enter the union-find set.
+
+        The golden fixture wires both ``U1`` pin 1 placements at their tips,
+        so the tip is a wire endpoint either way.  This copy moves the unit-1
+        wire's lower end away from the tip, leaving the pin mid-wire: only
+        registering every placement (rather than last-wins per ``(ref, pin)``)
+        puts that coordinate in ``point_to_net`` and joins it to ``COM_A``.
+        """
+        source = FIXTURE.read_text(encoding="utf-8")
+        wire = "(xy 100 107.62) (xy 100 110.49)"
+        assert wire in source
+        path = tmp_path / FIXTURE.name
+        path.write_text(source.replace(wire, "(xy 100 105) (xy 100 110.49)"), encoding="utf-8")
+
+        parser = SchematicParser(str(path))
+        with contextlib.redirect_stdout(io.StringIO()):
+            parser.parse_geometry()
+            parser.apply_nets(_golden_net_payload(_golden_nets(GOLDEN)))
+            parsed = parser.to_dict()
+
+        assert (100.0, 107.62) in parsed["point_to_net"], "mid-wire placement was not registered"
+        assert net_name_leaf(parsed["point_to_net"][(100.0, 107.62)]) == "COM_A"
+        assert net_name_leaf(parsed["point_to_net"][(150.0, 107.62)]) == "COM_B"
+
 
 def _load_official_lib(name: str, drop_declaration: bool = False):
     """Feed a real official library symbol to ``_lib_unit_pins``.
@@ -272,6 +423,7 @@ class TestUnrecognisedDemorganFixture:
         ["", "\t\t\t(body_styles DEMORGAN)\n"],
         ids=["removed", "uppercase-token"],
     )
+    @pytest.mark.requires_kicad
     def test_parser_matches_kicad_cli_when_declaration_not_recognised(self, tmp_path, replacement):
         """Removed or uppercase tokens must match kicad-cli 10.0.6.
 
@@ -287,15 +439,22 @@ class TestUnrecognisedDemorganFixture:
         stripped.write_text(text.replace(declaration, replacement), encoding="utf-8")
 
         with contextlib.redirect_stdout(io.StringIO()):
-            parsed = SchematicParser(str(stripped)).parse()
+            parsed = SchematicParser(str(stripped)).parse_geometry()
 
         assert set(_pins(parsed, "U1", "1")) == {"1", "2", "3", "8"}
         assert set(_pins(parsed, "U1", "2")) == {"1", "4", "5"}
         assert set(_pins(parsed, "U2", "1")) == {"1", "8"}
-        assert parsed["net_count"] == 9
+
+        if find_kicad_cli() is None:
+            pytest.skip("kicad-cli not installed")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            netlist = extract_netlist(str(stripped))
+
+        assert netlist["net_count"] == 9
         nets = {
-            name: {(pin["component"], pin["pin"]) for pin in pins}
-            for name, pins in parsed["nets"].items()
+            net_name_leaf(name): {(pin["component"], pin["pin"]) for pin in pins}
+            for name, pins in netlist["nets"].items()
         }
         assert nets["COM_C"] == {("U2", "1")}
         assert nets["VCC_B"] == {("U2", "8")}
