@@ -32,6 +32,7 @@ from kcaa.tools.render_board_tools import (  # noqa: E402
     _bounds,
     _draw_board_layers,
     _draw_shape,
+    _new_board_figure,
     _parse_shape,
     estimate_image_token_cost,
     parse_board,
@@ -833,6 +834,38 @@ class TestFootprintRefs:
         # is filtered out, so the ref is re-drawn above the pad centroid.
         _, _, report = render_board(_silk_ref_board_path(tmp_path), region=[8.0, -2.0, 22.0, 2.0])
         assert report["footprint_refs"] == 1
+
+
+class TestSilkTextRotation:
+    """Silk text is drawn at its stored angle mod 180 (#385).
+
+    KiCad draws ``(at x y a)`` text at ``a % 180``: 180 reads upright like 0,
+    and 270 is vertical like 90.  ``silk_text_angles.kicad_pcb`` was saved by
+    KiCad 10.0.6 pcbnew with its four Reference property angles set to
+    0/90/180/270, so these are exactly the angles KiCad itself writes.
+    """
+
+    FIXTURE = os.path.normpath(
+        os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "..",
+            "integration",
+            "fixtures",
+            "silk_text_angles.kicad_pcb",
+        )
+    )
+
+    def test_stored_angles_fold_to_upright_or_vertical(self):
+        board = parse_board(self.FIXTURE)
+        xmin, ymin, xmax, ymax = _bounds(board, [])
+        fig, ax, _, _ = _new_board_figure(xmin, ymin, xmax, ymax, 200)
+        try:
+            _draw_board_layers(ax, board, show_footprint_refs=False)
+            rotations = {t.get_text(): t.get_rotation() for t in ax.texts}
+        finally:
+            plt.close(fig)
+        assert rotations == {"R1": 0.0, "R2": 90.0, "R3": 0.0, "R4": 90.0}
 
 
 class TestToolRegistration:

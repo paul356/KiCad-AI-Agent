@@ -593,7 +593,11 @@ def _pad_drill(pad: list) -> float | None:
 def _parse_text(
     node: list, fp: tuple[float, float, float], ref: str = "", value: str = ""
 ) -> dict | None:
-    """Parse a silk text from an ``fp_text`` or ``property`` node."""
+    """Parse a silk text from an ``fp_text`` or ``property`` node.
+
+    The returned ``rot`` is the drawing angle in degrees, folded into
+    ``[0, 180)`` — see the normalization note at the end of this function.
+    """
     if len(node) < 3:
         return None
     head = _sym(node[0])
@@ -643,6 +647,13 @@ def _parse_text(
                                 pass
                         if isinstance(f, str) and f == "bold":
                             bold = True
+    # KiCad draws text at its stored angle folded into [0, 180): a 180°
+    # label reads upright exactly like 0°, and a 270° label is vertical
+    # like 90° (verified against ``kicad-cli pcb export pdf``).  It is
+    # mod 180, not mod 360, because the glyph is two-sided: an extra half
+    # turn must not render it upside down / bottom-to-top.  Position is
+    # unaffected — ``_wpt`` already applied the footprint rotation.
+    rot %= 180.0
     return {
         "kind": "text",
         "text_kind": text_kind,
