@@ -1227,7 +1227,9 @@ try:
                     text_parts.append(content)
                     emit("SSE-DATA", {"content": content})
                 reasoning_part = delta.get("reasoning_content")
-                if reasoning_part:
+                # Some shims send reasoning as blocks too; only strings can
+                # join into the accumulated text (#386).
+                if isinstance(reasoning_part, str) and reasoning_part:
                     reasoning.append(reasoning_part)
                 for tc_delta in delta.get("tool_calls") or []:
                     # Inlined copy of _tool_call_slot (the relay cannot import
@@ -4429,7 +4431,9 @@ class LLMClient:
                                 log.error("Text delta callback error in streaming: %s", e)
 
                         reasoning = delta.get("reasoning_content")
-                        if reasoning:
+                        # Some shims send reasoning as blocks too; only
+                        # strings can join into the accumulated text (#386).
+                        if isinstance(reasoning, str) and reasoning:
                             _current_reasoning.append(reasoning)
 
                         for tc_delta in delta.get("tool_calls") or []:
@@ -5007,6 +5011,13 @@ class LLMClient:
             return {"error": f"{label} response contained no choices"}
         choice = _choices[0]
         message = choice.get("message", {})
+        # Some providers return content as typed blocks even without
+        # streaming; keep history text-only so downstream slicing works
+        # (#386).  None/str keep their existing pass-through behavior.
+        if isinstance(message, dict):
+            content = message.get("content")
+            if content is not None and not isinstance(content, str):
+                message["content"] = _flatten_stream_content(content)
         # Ollama's OpenAI-compatible endpoint (/v1/chat/completions) returns
         # tool-call arguments as JSON objects; normalize the copy we hand back
         # so downstream json.loads(arguments) works.

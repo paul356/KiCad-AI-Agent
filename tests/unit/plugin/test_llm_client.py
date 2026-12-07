@@ -2802,6 +2802,53 @@ class TestOpenAICompatibleRequests:
 
         assert post.call_args.args[0] == "https://gateway.example/v1/chat/completions"
 
+    def test_call_openai_flattens_block_typed_content(self):
+        """A non-streaming reply can also carry typed content blocks (#386)."""
+        client = _make_client()
+        body = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": [{"type": "text", "text": "."}],
+                                "closed": True,
+                            },
+                            {"type": "text", "text": "OK"},
+                        ],
+                    },
+                }
+            ]
+        }
+        with patch(
+            "kicad_plugin.llm_client._https_post_json",
+            return_value=(200, json.dumps(body)),
+        ):
+            result = client._call_openai("sys", [])
+
+        assert "error" not in result, result.get("error")
+        assert result["message"]["content"] == "OK"
+
+    @pytest.mark.parametrize("content", ["plain", "", None])
+    def test_call_openai_keeps_string_and_none_content(self, content):
+        client = _make_client()
+        body = {
+            "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": content}}
+            ]
+        }
+        with patch(
+            "kicad_plugin.llm_client._https_post_json",
+            return_value=(200, json.dumps(body)),
+        ):
+            result = client._call_openai("sys", [])
+
+        assert "error" not in result, result.get("error")
+        assert result["message"]["content"] == content
+
     def test_custom_base_url_remains_available_on_anthropic_provider(self):
         client = _make_client()
         client._settings.llm_provider = "anthropic"
@@ -3297,6 +3344,25 @@ class TestStreaming:
         assert "error" not in result, result.get("error")
         assert chunks == ["A", "B", "C", "D"]
         assert result["message"]["content"] == "ABCD"
+
+    def test_stream_openai_ignores_block_typed_reasoning_content(self):
+        """reasoning_content sent as blocks must not reach the join (#386)."""
+        client = _make_client()
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":"OK","reasoning_content":'
+            '[{"type":"thinking","thinking":[{"type":"text","text":"x"}],'
+            '"closed":true}]},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        chunks = []
+        mock_resp = self._make_sse_response(sse_lines)
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            result = client._stream_openai("sys", [], on_stream_event=_on_event_collect(chunks))
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["OK"]
+        assert result["message"]["content"] == "OK"
+        assert "reasoning_content" not in result["message"]
 
     def test_stream_openai_emits_text_boundary_events(self):
         """text_start precedes the chunks and text_end follows the last one —
@@ -5679,6 +5745,21 @@ class TestSubprocessSSEStream:
         assert chunks == ["OK"]
         assert result["message"]["content"] == "OK"
         assert result["finish_reason"] == "stop"
+
+    def test_openai_block_typed_reasoning_content_is_ignored(self):
+        """The relay must not join block-typed reasoning_content (#386)."""
+        lines = [
+            'data: {"choices":[{"delta":{"content":"OK","reasoning_content":'
+            '[{"type":"thinking","thinking":[{"type":"text","text":"x"}],'
+            '"closed":true}]},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+        result, chunks = self._relay(lines, fmt="openai")
+
+        assert "error" not in result, result.get("error")
+        assert chunks == ["OK"]
+        assert result["message"]["content"] == "OK"
+        assert "reasoning_content" not in result["message"]
 
     def test_openai_tool_calls_and_reasoning_aggregated(self):
         lines = [
