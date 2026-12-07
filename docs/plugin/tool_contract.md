@@ -263,7 +263,7 @@ All tools in this group write a backup to `<schematic_path>.bak` before saving.
 - `x`, `y` (`float`) — placement coordinates in mm; snapped to 1.27 mm grid.
 - `rotation` (`int`) — `0`, `90`, `180`, or `270`.
 - `value` (`str | None`) — overrides the `Value` property; defaults to `symbol_name`.
-- `fields_autoplaced` (`bool`) — when `True`, KiCad will reflow field positions on next open.
+- `fields_autoplaced` (`bool`) — when `True` (the default) the placed symbol node gets `(fields_autoplaced yes)`; when `False` the node is omitted and every property the tool writes carries `(do_not_autoplace yes)`.  The Reference/Value coordinates are computed and written by the tool either way: `FIELD_GAP = 2.6` mm above the pin-inclusive world bbox for Reference, and Value a further `2.4` mm below it (`_FIELD_VALUE_PITCH`).  The flag records that those positions came from an autoplace pass; it does **not** make KiCad reflow fields when the schematic is opened — a schematic with `(fields_autoplaced yes)` and a Reference deliberately at `(at 200 200 90)` kept that position through a KiCad 10.0.6 load + save, which only added fields such as `(do_not_autoplace no)` and `(body_style 1)`.  The editor recomputes field positions only when the symbol is moved/rotated or autoplace is triggered again, and `do_not_autoplace` opts an individual field out of that recomputation.
 
 **Success response:** `{"success": true, "reference": "R3", "units_placed": 1, "position": {"x": ..., "y": ...}}`
 
