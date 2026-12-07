@@ -179,7 +179,7 @@ def _get_group_members(sch: Any, schematic_path: str, group_name: str) -> list[d
     Geometry only: group membership, bboxes and scoring never read net
     membership, so these tools keep working without a KiCad installation.
     """
-    geometry = SchematicParser(schematic_path).parse()
+    geometry = SchematicParser(schematic_path).parse_geometry()
 
     members: list[dict[str, Any]] = []
 

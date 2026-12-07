@@ -2519,7 +2519,7 @@ def register_wire_edit_tools(mcp: FastMCP) -> None:
 
         try:
             parser = SchematicParser(schematic_path)
-            parsed = parser.parse()
+            parsed = parser.parse_geometry()
         except Exception as exc:
             return {"error": f"Failed to open schematic: {exc}"}
 

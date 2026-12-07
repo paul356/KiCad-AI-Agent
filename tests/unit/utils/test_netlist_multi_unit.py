@@ -17,7 +17,7 @@ FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "multi_unit.kicad_
 
 @pytest.fixture(scope="module")
 def parsed():
-    return SchematicParser(FIXTURE).parse()
+    return SchematicParser(FIXTURE).parse_geometry()
 
 
 class TestMultiUnitMerge:

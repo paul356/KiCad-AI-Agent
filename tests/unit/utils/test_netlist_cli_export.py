@@ -197,6 +197,48 @@ class TestExportFailures:
         assert result["nets"] == {}
 
 
+class TestExportDecoding:
+    def test_subprocess_requests_utf8_with_replacement(self, monkeypatch, tmp_path):
+        schematic = tmp_path / "board.kicad_sch"
+        shutil.copy(MID_WIRE_FIXTURE, schematic)
+        captured: dict = {}
+
+        def fake_run(cmd, **kwargs):
+            captured.update(kwargs)
+            Path(cmd[cmd.index("-o") + 1]).write_text(_payload("mid_wire.net"), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(netlist_parser, "find_kicad_cli", lambda: FAKE_CLI)
+        monkeypatch.setattr(netlist_parser.subprocess, "run", fake_run)
+        clear_netlist_cache()
+
+        extract_netlist(str(schematic))
+
+        assert captured["encoding"] == "utf-8"
+        assert captured["errors"] == "replace"
+        assert "text" not in captured
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell fixture")
+    def test_non_utf8_stderr_does_not_raise(self, monkeypatch, tmp_path):
+        """A legacy-codepage diagnostic must not become a decode error."""
+        script = tmp_path / "fake-kicad-cli"
+        script.write_text(
+            "#!/bin/sh\nprintf '\\377\\376bad' >&2\nexit 7\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        monkeypatch.setattr(netlist_parser, "find_kicad_cli", lambda: str(script))
+        clear_netlist_cache()
+        schematic = tmp_path / "board.kicad_sch"
+        shutil.copy(MID_WIRE_FIXTURE, schematic)
+
+        result = extract_netlist(str(schematic))
+
+        assert "kicad-cli netlist export failed with exit code 7" in result["error"]
+        assert "\ufffd" in result["error"]
+        assert result["nets"] == {}
+
+
 class TestExportCache:
     def test_repeated_call_spawns_once(self, monkeypatch, tmp_path):
         schematic = tmp_path / "board.kicad_sch"
@@ -419,6 +461,7 @@ class TestHierarchicalFiltering:
 
         result = extract_netlist(str(schematic))
 
+        # Sheet-local view: a net with no node on this sheet is omitted entirely.
         assert list(result["nets"]) == ["LOCAL"]
 
 

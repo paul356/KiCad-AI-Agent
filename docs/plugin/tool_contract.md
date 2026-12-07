@@ -140,7 +140,9 @@ it). `${...}` paths are not expanded, matching the KiCad 10.0.6 CLI. A
 working `kicad-cli` is required —
 without one the tool returns
 `{"success": false, "error": "kicad-cli not found; set KICAD_APP_PATH or install KiCad"}`
-and never falls back to a geometry-derived netlist.
+and never falls back to a geometry-derived netlist. Only nets with at least
+one node on the requested sheet are returned; nets entirely inside
+sub-sheets are omitted, so `net_count` is sheet-local.
 
 **Power-name matching uses the sheet-local leaf.** `analysis.power_nets`
 compares the part after the last `/` with `startswith` over `VCC`, `VDD`,

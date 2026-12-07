@@ -4299,7 +4299,7 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
 
             # Geometry only: the anchor bbox never reads net membership.
-            comps = SchematicParser(schematic_path).parse().get("components", {}) or {}
+            comps = SchematicParser(schematic_path).parse_geometry().get("components", {}) or {}
         except Exception as exc:
             return {"error": f"Failed to read schematic geometry: {exc}"}
         anchor = comps.get(anchor_reference)
@@ -5716,7 +5716,7 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
 
                     # Geometry only: the overlap guard never reads net membership.
                     comp_info = (
-                        SchematicParser(schematic_path).parse().get("components") or {}
+                        SchematicParser(schematic_path).parse_geometry().get("components") or {}
                     ).get(reference)
                     bb_d = component_body_bbox(comp_info) if comp_info else None
                     if bb_d:

@@ -230,7 +230,9 @@ def _find_free_area_impl(
     # (avoiding double-counting and simplifying UUID-based exclusion).
     # Geometry only: this helper never reads net membership, so it must keep
     # working without a KiCad installation.
-    components: dict[str, Any] = SchematicParser(schematic_path).parse().get("components", {}) or {}
+    components: dict[str, Any] = (
+        SchematicParser(schematic_path).parse_geometry().get("components", {}) or {}
+    )
 
     occupied: list[BBox] = []
     ref_bboxes: dict[str, BBox] = {}

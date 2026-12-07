@@ -950,7 +950,7 @@ class TestParserSingleElementNormalization:
 
         path = _write(tmp_path / "design.kicad_sch", _no_connect(30.0, 40.0))
         parser = SchematicParser(path)
-        parser.parse()
+        parser.parse_geometry()
 
         assert parser.no_connects == [{"x": 30.0, "y": 40.0}]
 

@@ -13,6 +13,8 @@ from unittest.mock import patch
 import pytest
 import sexpdata
 
+from kcaa.utils.kicad_cli import find_kicad_cli
+
 SCHEMATIC_PATH = str(Path(__file__).parent / "fixtures/tools_test.kicad_sch")
 
 # Fixed UUIDs keep the generated fixtures readable in assertions.
@@ -1047,7 +1049,7 @@ class TestLegacySheetProperties:
         assert properties["sheetname"][2] == "Renamed Legacy"
 
 
-@pytest.mark.skipif(shutil.which("kicad-cli") is None, reason="kicad-cli is not installed")
+@pytest.mark.skipif(find_kicad_cli() is None, reason="kicad-cli is not installed")
 class TestKicadRoundTrip:
     """KiCad 10 must not rewrite any field of a generated sheet."""
 
@@ -1069,8 +1071,10 @@ class TestKicadRoundTrip:
         )
         before = sexpdata.dumps(_sheet_node(_load(str(root)), result["sheet_uuid"]))
 
+        kicad_cli = find_kicad_cli()
+        assert kicad_cli is not None
         subprocess.run(
-            ["kicad-cli", "sch", "upgrade", "--force", str(root)],
+            [kicad_cli, "sch", "upgrade", "--force", str(root)],
             check=True,
             capture_output=True,
             text=True,

@@ -91,7 +91,7 @@ def _collect_occupied_bboxes(
     # Symbol components (skip type="sheet" — already covered above).
     # Geometry only: occupancy never needs net membership, so it keeps working
     # without a KiCad installation.
-    components = SchematicParser(schematic_path).parse().get("components", {}) or {}
+    components = SchematicParser(schematic_path).parse_geometry().get("components", {}) or {}
     for ref, comp in components.items():
         if ref in _exclude_refs:
             continue

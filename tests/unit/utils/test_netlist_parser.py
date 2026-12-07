@@ -109,7 +109,7 @@ def _geometry_point_to_net(fixture: str) -> dict:
     landed in it.
     """
     parser = SchematicParser(fixture)
-    parser.parse()
+    parser.parse_geometry()
     nets: dict[str, list[dict[str, str]]] = {}
     for ref, comp in parser.component_info.items():
         if ref.startswith("#"):
@@ -141,7 +141,7 @@ def _pins_in(parsed: dict, net: str) -> set[tuple[str, str]]:
 @pytest.fixture(scope="module")
 def parsed():
     """Parse the fixture schematic once for the whole module."""
-    return SchematicParser(FIXTURE).parse()
+    return SchematicParser(FIXTURE).parse_geometry()
 
 
 class TestPinTouchConnectivity:
@@ -156,7 +156,7 @@ class TestPinTouchConnectivity:
     def test_touching_pins_share_a_world_position(self):
         """Fixture sanity: the two pins really do occupy the same coordinate,
         otherwise the connectivity assertion below would be vacuous."""
-        parsed = SchematicParser(PIN_TOUCH_FIXTURE).parse()
+        parsed = SchematicParser(PIN_TOUCH_FIXTURE).parse_geometry()
         by_ref = {}
         for ref in ("R1", "R2"):
             for unit in parsed["components"][ref]["units"].values():
@@ -188,7 +188,7 @@ class TestPowerSymbolConnectivity:
     """
 
     def test_power_symbols_are_collected(self):
-        parsed = SchematicParser(POWER_TOUCH_FIXTURE).parse()
+        parsed = SchematicParser(POWER_TOUCH_FIXTURE).parse_geometry()
         ps = parsed["power_symbols"]
         assert [p["type"] for p in ps] == ["PGND", "PGND"]
         positions = {(p["position"]["x"], p["position"]["y"]) for p in ps}
@@ -231,7 +231,7 @@ class TestMidWireAnchorConnectivity:
     """
 
     def test_fixture_label_is_mid_wire(self):
-        parsed = SchematicParser(MID_WIRE_FIXTURE).parse()
+        parsed = SchematicParser(MID_WIRE_FIXTURE).parse_geometry()
         label = next(label for label in parsed["labels"] if label["text"] == "MID")
         y = label["position"]["y"]
         assert 102.54 < y < 112.46

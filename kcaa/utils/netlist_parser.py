@@ -278,7 +278,11 @@ def export_kicad_netlist(schematic_path: str) -> dict[str, Any]:
         ]
         try:
             process = subprocess.run(  # nosec B603 -- controlled argv, no shell
-                cmd, capture_output=True, text=True, timeout=60
+                cmd,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise NetlistExportError(f"kicad-cli netlist export failed: {exc}") from exc
@@ -464,7 +468,7 @@ class SchematicParser:
             print(f"Error reading schematic file: {str(e)}")
             raise
 
-    def parse(self) -> dict[str, Any]:
+    def parse_geometry(self) -> dict[str, Any]:
         """Run the s-expression geometry pass.
 
         Connectivity is deliberately not built here: ``nets`` and
