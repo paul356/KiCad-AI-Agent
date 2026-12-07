@@ -232,6 +232,84 @@ ODrive v3 工程 `two_ax_PCB.kicad_sch`，U2A（`unit 1` @ (101.6, 93.8022, 90°
 
 ---
 
+## 7. 多单元符号：`Symbol.pin` 的 `symbol[unit - 1]` 索引错误导致引脚串单元
+
+### 问题描述
+
+`skip/eeschema/schematic/symbol.py` 的 `Symbol.pin` 在判断符号是多单元后这样取本单元引脚：
+
+```python
+lib_sym_pins = self.lib_symbol.symbol[self.unit.value - 1].pin
+```
+
+`LibSymbol.symbol` 是 **文件中所有** 子符号的列表，顺序为书写顺序。KiCad 生成的库符号通常先写共享图形子符号 `<NAME>_0_<style>`，再写各单元子符号；因此 `unit - 1` 完全对不上：
+
+| 实例 unit | `symbol[unit-1]` | 实际内容 | 结果 |
+|---|---|---|---|
+| 1 | `ECC83_0_1` | 单元 0 共享图形（无引脚） | wrapper 为空 → 旧 fallback 枚举全库 9 个引脚 |
+| 2 | `ECC83_1_0` | 单元 1 的 style-0 子符号（无引脚） | 同上 |
+| 3 | `ECC83_1_1` | **单元 1** 的 3 个引脚 | 输出单元 1 的 A/G/K |
+
+旧 fallback 用 `sym.lib_symbol.pin`（整个库符号）并按当前实例锚点摆放，于是 unit 1/2 各拿到 9 个“幽灵引脚”，且 `netlist_parser` 以 `(ref, number)` 建索引时后写覆盖前写，最终引脚位置取决于遍历顺序（issue #377 中 nets 25 vs `kicad-cli` 13）。
+
+### KiCad 子符号命名语义
+
+库/嵌入库中的子符号名为 `<NAME>_<unit>_<style>`：
+
+| 字段 | 语义 |
+|---|---|
+| `unit = 0` | 所有单元共享（`_0_0` 为所有单元、所有 body style 共享；`_0_1` 为所有单元 style 1 共享） |
+| `style = 0` | 所有 body style 共享（De Morgan 变体使用 style 2） |
+| `unit = U, style = B` | 仅单元 U、body style B |
+
+因此放置实例 `(unit U) (body_style B)`（缺省 `U=1, B=1`）的引脚集 = 所有 `unit ∈ {0, U}` 且 `style ∈ {0, B}` 的子符号引脚之并集。引脚号在同一库符号内唯一；若选中子符号出现重复编号，按 KiCad 的 jumper 语义去重（首次出现保留）。
+
+### 变通方案（`skip_helpers.py`）
+
+`sym_pin_world_coords` 优先使用 skip 已解析的 per-unit 子符号（`lib_symbol.symbol`），不手工按索引猜：
+
+- `_symbol_unit(sym)`：读 `sym.unit.value`；缺失/不可解析/`< 1` 时按 KiCad 缺省值 1 处理，同时返回 `known=False`。
+- `_symbol_body_style(sym)`：读 `sym.body_style.value`；缺失时取 1（KiCad 对普通符号会省略该 token）。
+- `_lib_unit_pins(lib_sym, unit, style)`：解析每个子符号名的 `_<unit>_<style>` 后缀，按 `allowed_styles` 公式筛选（见“已知限制”）；style 2 仅当 `body_styles` 中存在**原样小写** `demorgan` token 时参与（区分大小写，多值列表逐个比较）。该实现规则只对 **KiCad 自己写出的库**承诺与 `kicad-cli` 等价——KiCad 永远只写单个、不带引号的小写 token；手工编辑形式（大写、引号、多 token、其它取值）行为未承诺，实测偏差见“已知限制”。名字无法解析时返回 `None`，不猜索引。
+- 只有 `None`（库条目没有可解析的 per-unit 子符号，例如手工构造对象）才退回旧的 wrapper / 全库引脚路径；此时警告写明降级原因（“cannot determine the unit … per-unit filtering skipped” 或 “cannot scope … to unit N … using all M pins”），单引脚符号（VCC/GND/PWR_FLAG/TestPoint）仍只产出一个引脚且不告警。
+
+### 测试与 golden
+
+- 夹具：`tests/unit/utils/fixtures/multi_unit_three.kicad_sch`（`Fixture:SPLIT3`，`SPLIT3_0_0` 共享图形 + `SPLIT3_1_1`/`_2_1`/`_3_1` 各 3 引脚，三个实例不同锚点，真实导线 + 标签）。
+- 夹具：`tests/unit/utils/fixtures/multi_unit_style0.kicad_sch`（`Fixture:STYLE0`，`(body_styles demorgan)`；`STYLE0_0_0` 的 unit-0/style-0 引脚 `COM`、`STYLE0_1_0` 的 unit-1/style-0 引脚 `VCC`，以及 `_1_1`/`_2_1`/`_1_2`；实例 U1 unit1 style1、U1 unit2 style1、U2 unit1 style2 各带导线与标签。`COM` 覆盖 unit 0，`VCC` 覆盖“unit 特定 + style 0”并同时出现在 style1 与 De Morgan style2）。
+- golden：`tests/unit/utils/fixtures/multi_unit_three.netlist`、`multi_unit_style0.netlist`，均由 **KiCad 10.0.6** 的 `kicad-cli` 生成：
+
+  ```bash
+  kicad-cli sch export netlist --format kicadsexpr \
+      -o multi_unit_three.netlist multi_unit_three.kicad_sch
+  kicad-cli sch export netlist --format kicadsexpr \
+      -o multi_unit_style0.netlist multi_unit_style0.kicad_sch
+  ```
+
+  `multi_unit_three` 期望 3 个网 `UA/UB/UC`，成员分别为 U1 的 `1/2/3`、`4/5/6`、`7/8/9`。`multi_unit_style0` 期望 11 个网：`COM_A`/`COM_B` 都含 `U1 pin 1`、`COM_C` 含 `U2 pin 1`；`VCC_A` 含 `U1 pin 8`（unit1/style1）、`VCC_B` 含 `U2 pin 8`（unit1/style2），unit2 无 pin 8。CLI 节点集合 U1 = `{1,2,3,4,5,8}`、U2 = `{1,6,7,8}`（style 2 只取 `_1_2` 的 6/7）。
+- golden 的 `(source ...)` 只保留文件名、`(date ...)` 固定为 `1970-01-01T00:00:00`，避免本机路径泄漏和每次导出产生 diff；`test_golden_netlist_has_no_local_paths` 守卫两者。
+- 声明检查回归：`test_parser_matches_kicad_cli_when_declaration_not_recognised` 在临时副本删除声明或改成 `DEMORGAN`，两种情形都断言 9 网且 U2 仅 `{1,8}`（这两种形式与 CLI 实测一致；手工多 token 形式不在兼容范围，见“已知限制”）；`74LS00`/`74LS132` 两个官方符号通过 skip 的 `ParsedValue`/`LibSymbol` 直接喂给 `_lib_unit_pins`，验证有声明时 style 2 参与、删除声明后不参与。
+- 真实 demo：`ecc83-pp.kicad_sch` 的 `U1` 三个单元应为 `{6,7,8}`（A/G/K）、`{1,2,3}`（A/G/K）、`{4,5,9}`（F1/F2/F1），加热丝引脚尖端 `(60.96,86.36)`/`(63.5,86.36)`/`(66.04,86.36)`；测试在 `KICAD_APP_PATH` 不存在时跳过。
+
+### 已知限制
+
+- **body style ≠ 1**：`allowed_styles` 公式：body style 1 → `{0,1}`；body style 2 且存在原样小写 `demorgan` token → `{0,2}`；其它值 → `{0}`（含 style 2 未声明、`DEMORGAN` 等，只保留 style 0 引脚）。实例省略 `(body_style ...)` 时视为 1。未声明时 `_N_2` 子符号不参与选择，只保留 style 0 引脚（实测：删除声明或改成 `DEMORGAN` 后，CLI 与 parser 都是 9 网、unit 2 仅 `{1,8}`）。KiCad 10.0.6 官方库中不存在“有 `_N_2` 却无声明”的符号（32/32 均声明）。
+- **手工编辑的 `body_styles` 形式（非兼容目标）**：以下三类都不是 KiCad 会写出的形式，实测行为仅记录、不作为兼容承诺：
+  - 带引号的 `(body_styles "demorgan")`：skip 在 `ParsedValue.value` 层归一成 `demorgan`，parser 判为已声明；`kicad-cli` 判为未声明（9 网、U2 `{1,8}`）。
+  - 大写 `(body_styles DEMORGAN)`：两边都判为未声明（9 网、U2 `{1,8}`）。
+  - 多 token 且没有小写 `demorgan`（如 `(body_styles other DEMORGAN)`、`(body_styles other other)`）：`kicad-cli` 判为已声明（11 网、U2 `{1,6,7,8}`），parser 按实现规则判为未声明（9 网、U2 `{1,8}`）；`(body_styles alt)` 则两边都判为未声明。
+  这些形式 KiCad 自己不会产出，故不作为兼容目标。
+- **共享 unit-0 引脚与 `(ref, pin)` 键**：`_lib_unit_pins` 会在每个 unit 的 `pins` 里返回 unit-0 共享引脚（与 `kicad-cli` 一致：`multi_unit_style0` 的 `/COM_A` 和 `/COM_B` 都含 `U1 pin 1`）。但 `netlist_parser` 以 `(ref, pin)` 为键，网表节点只能保留其中一个 unit 的坐标（遍历时后写覆盖）。这是数据模型限制，本 issue 不修。
+- **子符号名不可解析时整体回退（三种实测行为）**：若有任一子符号名不匹配 `<NAME>_<unit>_<style>`，`_lib_unit_pins` 对整个符号返回 `None`，进入 legacy 路径：
+  - 有可用 wrapper：直接返回 wrapper 引脚（`skip_helpers.py` 的 `if results: return results`），**无告警**；但 wrapper 本身来自 skip 的 `symbol[unit - 1]` 索引，可能选到别的单元的引脚，所以“不丢引脚”并不成立（实测：畸形兄弟符号 + 可用 wrapper → 1 引脚、零告警）。
+  - 无 wrapper 且库定义有多个引脚：落到 raw-lib 兜底，发 `cannot scope the raw lib definition ... using all N pins` 告警（实测 2 个库引脚 → 1 条 warning）。
+  - 无 wrapper 且库定义仅 1 个引脚：raw-lib 兜底只写 `resolved 1 pin(s) ... (single-pin symbol)` debug，无告警。
+- **选中集合为空**：`unit_pins == []` 时返回 0 引脚且只写 debug（`unit N (body style B) of X has no pins`）。对越界 unit / 未定义 body style 符合 KiCad 语义（不回退成“所有引脚”），但畸形文件不会告警。
+- **非 KiCad 结构**：子符号可解析、同时顶层 `symbol` 直接挂引脚时，`unit_pins == []` 的提前返回会丢掉顶层引脚；KiCad 不产生这种文件。
+- 本条只修引脚几何。demo `ecc83-pp.kicad_sch` 修复后 nets 20（修复前 25），仍不等于 `kicad-cli` 的 13；差值来自两个**范围外既有问题**，与多单元引脚无关：(a) 自定义 `lib_id` 的电源符号（如 `ecc83-pp:GND`，reference `#PWR0n`）不参与命名网合并（#376）；(b) `(mirror y)` 的 `CP` 电容 C1 引脚 1/2 世界坐标互换（本次改动前后完全一致，属独立 mirror 语义问题）。
+
+---
+
 ## 参考
 
 - skip 仓库：https://github.com/psychogenic/skip

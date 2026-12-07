@@ -1,0 +1,642 @@
+(kicad_sch
+	(version 20260306)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "aaaaaaaa-0000-0000-0000-000000000378")
+	(paper "A4")
+	(lib_symbols
+		(symbol "Fixture:STYLE0"
+			(body_styles demorgan)
+			(pin_numbers
+				(hide yes)
+			)
+			(pin_names
+				(offset 0.254)
+			)
+			(exclude_from_sim no)
+			(in_bom yes)
+			(on_board yes)
+			(in_pos_files yes)
+			(duplicate_pin_numbers_are_jumpers no)
+			(property "Reference" "U"
+				(at 0 12.7 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Value" "STYLE0"
+				(at 0 -12.7 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Footprint" ""
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Datasheet" ""
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Description" "Style-0 and unit-0 pin test symbol"
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(embedded_fonts no)
+			(symbol "STYLE0_0_0"
+				(rectangle
+					(start -11.43 8.89)
+					(end 11.43 -8.89)
+					(stroke
+						(width 0.254)
+						(type default)
+					)
+					(fill
+						(type none)
+					)
+				)
+				(pin passive line
+					(at 0 -7.62 90)
+					(length 2.54)
+					(name "COM"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+			)
+			(symbol "STYLE0_1_0"
+				(pin passive line
+					(at -2.54 10.16 270)
+					(length 2.54)
+					(name "VCC"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "8"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+			)
+			(symbol "STYLE0_1_1"
+				(pin passive line
+					(at -7.62 2.54 0)
+					(length 2.54)
+					(name "A1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin passive line
+					(at -7.62 0 0)
+					(length 2.54)
+					(name "A2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "3"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+			)
+			(symbol "STYLE0_2_1"
+				(pin passive line
+					(at 7.62 2.54 180)
+					(length 2.54)
+					(name "B1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "4"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin passive line
+					(at 7.62 0 180)
+					(length 2.54)
+					(name "B2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "5"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+			)
+			(symbol "STYLE0_1_2"
+				(pin passive line
+					(at 0 7.62 270)
+					(length 2.54)
+					(name "D1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "6"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin passive line
+					(at 2.54 7.62 270)
+					(length 2.54)
+					(name "D2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "7"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Fixture:STYLE0")
+		(at 100 100 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(uuid "bbbbbbbb-0000-0000-0000-000000000011")
+		(property "Reference" "U1"
+			(at 100 85.09 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "STYLE0"
+			(at 100 82.55 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 100 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 100 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Style-0 and unit-0 pin test symbol"
+			(at 100 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "cccccccc-0000-0000-0000-000000000101")
+		)
+		(pin "2"
+			(uuid "cccccccc-0000-0000-0000-000000000102")
+		)
+		(pin "3"
+			(uuid "cccccccc-0000-0000-0000-000000000103")
+		)
+		(pin "4"
+			(uuid "cccccccc-0000-0000-0000-000000000104")
+		)
+		(pin "5"
+			(uuid "cccccccc-0000-0000-0000-000000000105")
+		)
+		(pin "6"
+			(uuid "cccccccc-0000-0000-0000-000000000106")
+		)
+		(pin "7"
+			(uuid "cccccccc-0000-0000-0000-000000000107")
+		)
+		(pin "8"
+			(uuid "cccccccc-0000-0000-0000-000000000108")
+		)
+		(instances
+			(project "multi-unit-style0"
+				(path "/aaaaaaaa-0000-0000-0000-000000000378"
+					(reference "U1")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Fixture:STYLE0")
+		(at 150 100 0)
+		(unit 2)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(uuid "bbbbbbbb-0000-0000-0000-000000000012")
+		(property "Reference" "U1"
+			(at 150 85.09 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "STYLE0"
+			(at 150 82.55 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 150 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 150 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Style-0 and unit-0 pin test symbol"
+			(at 150 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "cccccccc-0000-0000-0000-000000000201")
+		)
+		(pin "2"
+			(uuid "cccccccc-0000-0000-0000-000000000202")
+		)
+		(pin "3"
+			(uuid "cccccccc-0000-0000-0000-000000000203")
+		)
+		(pin "4"
+			(uuid "cccccccc-0000-0000-0000-000000000204")
+		)
+		(pin "5"
+			(uuid "cccccccc-0000-0000-0000-000000000205")
+		)
+		(pin "6"
+			(uuid "cccccccc-0000-0000-0000-000000000206")
+		)
+		(pin "7"
+			(uuid "cccccccc-0000-0000-0000-000000000207")
+		)
+		(pin "8"
+			(uuid "cccccccc-0000-0000-0000-000000000208")
+		)
+		(instances
+			(project "multi-unit-style0"
+				(path "/aaaaaaaa-0000-0000-0000-000000000378"
+					(reference "U1")
+					(unit 2)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Fixture:STYLE0")
+		(at 200 100 0)
+		(unit 1)
+		(body_style 2)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(uuid "bbbbbbbb-0000-0000-0000-000000000013")
+		(property "Reference" "U2"
+			(at 200 85.09 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "STYLE0"
+			(at 200 82.55 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 200 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 200 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "Style-0 and unit-0 pin test symbol"
+			(at 200 100 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "cccccccc-0000-0000-0000-000000000301")
+		)
+		(pin "2"
+			(uuid "cccccccc-0000-0000-0000-000000000302")
+		)
+		(pin "3"
+			(uuid "cccccccc-0000-0000-0000-000000000303")
+		)
+		(pin "4"
+			(uuid "cccccccc-0000-0000-0000-000000000304")
+		)
+		(pin "5"
+			(uuid "cccccccc-0000-0000-0000-000000000305")
+		)
+		(pin "6"
+			(uuid "cccccccc-0000-0000-0000-000000000306")
+		)
+		(pin "7"
+			(uuid "cccccccc-0000-0000-0000-000000000307")
+		)
+		(pin "8"
+			(uuid "cccccccc-0000-0000-0000-000000000308")
+		)
+		(instances
+			(project "multi-unit-style0"
+				(path "/aaaaaaaa-0000-0000-0000-000000000378"
+					(reference "U2")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 100 107.62) (xy 100 110.49)
+		)
+		(stroke
+			(width 0)
+			(type solid)
+		)
+		(uuid "dddddddd-0000-0000-0000-000000000101")
+	)
+	(wire
+		(pts
+			(xy 150 107.62) (xy 150 110.49)
+		)
+		(stroke
+			(width 0)
+			(type solid)
+		)
+		(uuid "dddddddd-0000-0000-0000-000000000102")
+	)
+	(wire
+		(pts
+			(xy 200 107.62) (xy 200 110.49)
+		)
+		(stroke
+			(width 0)
+			(type solid)
+		)
+		(uuid "dddddddd-0000-0000-0000-000000000103")
+	)
+	(label "COM_A"
+		(at 100 110.49 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "eeeeeeee-0000-0000-0000-000000000101")
+	)
+	(label "COM_B"
+		(at 150 110.49 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "eeeeeeee-0000-0000-0000-000000000102")
+	)
+	(label "COM_C"
+		(at 200 110.49 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "eeeeeeee-0000-0000-0000-000000000103")
+	)
+	(wire
+		(pts
+			(xy 97.46 89.84) (xy 97.46 87.31)
+		)
+		(stroke
+			(width 0)
+			(type solid)
+		)
+		(uuid "dddddddd-0000-0000-0000-000000000104")
+	)
+	(wire
+		(pts
+			(xy 197.46 89.84) (xy 197.46 87.31)
+		)
+		(stroke
+			(width 0)
+			(type solid)
+		)
+		(uuid "dddddddd-0000-0000-0000-000000000105")
+	)
+	(label "VCC_A"
+		(at 97.46 87.31 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "eeeeeeee-0000-0000-0000-000000000104")
+	)
+	(label "VCC_B"
+		(at 197.46 87.31 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "eeeeeeee-0000-0000-0000-000000000105")
+	)
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+	(embedded_fonts no)
+)
