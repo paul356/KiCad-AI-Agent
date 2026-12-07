@@ -38,6 +38,7 @@ so its net nodes cannot represent that repetition; see
 ``docs/skip_library_notes.md`` §7 known limitations.
 """
 
+from collections import defaultdict
 import contextlib
 import io
 import os
@@ -89,6 +90,39 @@ def _golden_ref_pins(nets: dict[str, set[tuple[str, str]]]) -> dict[str, set[str
         for ref, pin in members:
             refs.setdefault(ref, set()).add(pin)
     return refs
+
+
+def _golden_net_payload(
+    nets: dict[str, set[tuple[str, str]]], sheet_prefix: str = ""
+) -> dict[str, list[dict[str, str]]]:
+    """Render golden nets in the shape ``SchematicParser.apply_nets()`` takes.
+
+    ``sheet_prefix`` models KiCad's sheet-path prefix (``/COM_A``) so
+    callers can prove ``net_name_leaf()`` normalises both spellings to one
+    name.
+    """
+    return {
+        f"{sheet_prefix}{name}": [{"component": ref, "pin": pin} for ref, pin in sorted(members)]
+        for name, members in nets.items()
+    }
+
+
+def _pin_world_positions(
+    geometry: dict,
+) -> dict[tuple[str, str], set[tuple[float, float]]]:
+    """Return every world point a ``(ref, pin)`` occupies in the geometry.
+
+    A unit-0 pin is drawn once per placed unit, so one ``(ref, pin)`` can
+    map to several points (``U1`` pin 1 sits at both U1 units' anchors).
+    """
+    positions: dict[tuple[str, str], set[tuple[float, float]]] = defaultdict(set)
+    for ref, comp in geometry["components"].items():
+        for unit in comp.get("units", {}).values():
+            for pin in unit["pins"]:
+                positions[(ref, str(pin["num"]))].add(
+                    (round(float(pin["x"]), 4), round(float(pin["y"]), 4))
+                )
+    return positions
 
 
 @pytest.fixture(scope="module")
@@ -184,6 +218,45 @@ class TestStyle0Views:
     def test_golden_net_count(self, golden):
         # COM_A/B/C + VCC_A/B + 6 unconnected pins (U1 2/3/4/5, U2 6/7).
         assert len(golden) == 11
+
+    @pytest.mark.parametrize("sheet_prefix", ["", "/"], ids=["leaf", "sheet-prefixed"])
+    def test_golden_nets_match_pin_geometry_without_cli(self, sheet_prefix):
+        """Committed golden nets must land on the per-unit pin tips.
+
+        No ``kicad-cli`` involved: the golden is the export's source of
+        truth, ``apply_nets()`` installs it, and ``point_to_net`` is derived
+        from ``parse_geometry()``.  ``U1`` pin 1 is drawn in both U1 unit
+        placements, so one ``(ref, pin)`` resolves to both of its golden
+        nets; a wrong anchor moves a tip and breaks that mapping.
+        ``sheet_prefix`` proves the comparison is stable before and after
+        ``net_name_leaf()`` normalisation.
+        """
+        golden_nets = _golden_nets(GOLDEN)
+        parser = SchematicParser(str(FIXTURE))
+        with contextlib.redirect_stdout(io.StringIO()):
+            geometry = parser.parse_geometry()
+            parser.apply_nets(_golden_net_payload(golden_nets, sheet_prefix))
+            parsed = parser.to_dict()
+
+        # The golden has 11 nets: COM_A/B/C, VCC_A/B and six single-pin
+        # "unconnected-*" nets that kicad-cli still emits.
+        assert len(golden_nets) == 11
+        assert parsed["net_count"] == len(golden_nets) == 11
+        assert {net_name_leaf(name) for name in parsed["nets"]} == set(golden_nets)
+
+        expected: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for net, members in golden_nets.items():
+            for member in members:
+                expected[member].add(net)
+
+        positions = _pin_world_positions(geometry)
+        for member, nets in expected.items():
+            assert member in positions, f"{member} has no pin geometry"
+            resolved = {net_name_leaf(parsed["point_to_net"][point]) for point in positions[member]}
+            assert resolved == nets, (
+                f"{member} at {sorted(positions[member])} resolves to {sorted(resolved)}, "
+                f"expected {sorted(nets)}"
+            )
 
 
 def _load_official_lib(name: str, drop_declaration: bool = False):
