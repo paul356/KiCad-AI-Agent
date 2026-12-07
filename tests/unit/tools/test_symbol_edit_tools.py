@@ -1101,7 +1101,11 @@ class TestPlaceSymbolFieldPlacement:
     """Reference/Value follow the rotated body, not a constant offset (#380)."""
 
     @staticmethod
-    def _build(rotation: int, anchor: tuple[float, float] = (50.0, 60.0)) -> list:
+    def _build(
+        rotation: int,
+        anchor: tuple[float, float] = (50.0, 60.0),
+        fields_autoplaced: bool = True,
+    ) -> list:
         from kcaa.tools.symbol_edit_tools import _build_placed_symbol
 
         return _build_placed_symbol(
@@ -1115,12 +1119,14 @@ class TestPlaceSymbolFieldPlacement:
             "sch-uuid",
             "proj",
             _fixture_lib_symbol(),
+            fields_autoplaced=fields_autoplaced,
         )
 
+    @pytest.mark.parametrize("fields_autoplaced", [True, False])
     @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
-    def test_fields_sit_horizontally_above_the_rotated_body(self, rotation):
+    def test_fields_sit_horizontally_above_the_rotated_body(self, rotation, fields_autoplaced):
         anchor_x, anchor_y = 50.0, 60.0
-        raw = self._build(rotation, (anchor_x, anchor_y))
+        raw = self._build(rotation, (anchor_x, anchor_y), fields_autoplaced)
         half_height = _r_small_rotated_half_height(rotation)
 
         ref_x, ref_y, ref_rot = _raw_property_at(raw, "Reference")
@@ -1136,6 +1142,10 @@ class TestPlaceSymbolFieldPlacement:
         assert val_rot == 0
         assert _raw_property_justify(raw, "Reference") == []
         assert _raw_property_justify(raw, "Value") == []
+
+        expected_marker = None if fields_autoplaced else "yes"
+        for name in ("Reference", "Value"):
+            assert _flag_value(_raw_property_node(raw, name), "do_not_autoplace") == expected_marker
 
 
 class TestNonReferenceFieldRotation:
@@ -2854,8 +2864,12 @@ class TestSymbolText:
         assert _sexp_child(effects, "justify") is None
         assert self._get_property(tools, tmp_sch, "R1", "Value")["justify"] == []
 
-    def test_visible_true_clears_property_and_effects_level_hide(self, tools, tmp_sch):
-        # Footprint ships with (hide yes) inside (effects ...).
+    def test_visible_toggles_property_level_hide(self, tools, tmp_sch):
+        # R1's Footprint ships with a property-level (hide yes) after (at ...).
+        node = _disk_property_node(tmp_sch, "R1", "Footprint")
+        assert _sexp_child(node, "hide") is not None
+        assert _sexp_child(_sexp_child(node, "effects"), "hide") is None
+
         shown = self._set(
             tools,
             tmp_sch,
@@ -2882,6 +2896,29 @@ class TestSymbolText:
         assert effects is not None
         assert _sexp_child(effects, "hide") is None
         assert self._get_property(tools, tmp_sch, "R1", "Footprint")["visible"] is False
+
+    def test_visible_true_clears_effects_level_hide(self, tools, tmp_sch):
+        # R3's Description carries (hide yes) inside (effects ...), not on the
+        # property itself (tests/unit/tools/fixtures/tools_test.kicad_sch:91).
+        node = _disk_property_node(tmp_sch, "R3", "Description")
+        assert _sexp_child(node, "hide") is None
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is not None
+        assert self._get_property(tools, tmp_sch, "R3", "Description")["visible"] is False
+
+        shown = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R3", "property_name": "Description", "visible": True}],
+        )
+        assert shown["success"] is True, shown
+        node = _disk_property_node(tmp_sch, "R3", "Description")
+        assert _sexp_child(node, "hide") is None
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is None
+        assert self._get_property(tools, tmp_sch, "R3", "Description")["visible"] is True
 
     def test_custom_property_is_matched_case_insensitively_and_keeps_its_value(
         self, tools, tmp_sch
@@ -2936,8 +2973,13 @@ class TestSymbolText:
         assert "Value" in error
         assert not os.path.exists(tmp_sch + ".bak")
 
-    def test_marked_field_survives_rotation_while_unmarked_field_is_replaced(self, tools, tmp_sch):
-        """Regression lock: autoplace must skip (do_not_autoplace yes) fields."""
+    def test_marked_field_rotates_with_symbol_while_unmarked_is_replaced(self, tools, tmp_sch):
+        """A hand-placed field keeps its offset and rotates with the symbol.
+
+        ``(do_not_autoplace yes)`` only stops ``_place_symbol_fields`` from
+        re-deriving the position from the body bbox; it does not freeze the
+        field at fixed absolute sheet coordinates.
+        """
         result = self._set(
             tools,
             tmp_sch,
@@ -2953,8 +2995,7 @@ class TestSymbolText:
         assert result["success"] is True, result
         before_node = _disk_symbol_nodes(tmp_sch, "R1")[0]
         assert _raw_property_at(before_node, "Value") == (163.83, 106.68, 0)
-        reference_at = _raw_property_at(before_node, "Reference")
-        assert reference_at == (163.83, 104.1399, 0)
+        assert _raw_property_at(before_node, "Reference") == (163.83, 104.1399, 0)
         value_node = _disk_property_node(tmp_sch, "R1", "Value")
         assert _flag_count(value_node, "do_not_autoplace") == 1
         assert _flag_value(value_node, "do_not_autoplace") == "yes"
@@ -2965,8 +3006,74 @@ class TestSymbolText:
         assert rotated.get("success") is True, rotated
 
         after_node = _disk_symbol_nodes(tmp_sch, "R1")[0]
-        assert _raw_property_at(after_node, "Value") == (163.83, 106.68, 0)
-        assert _raw_property_at(after_node, "Reference") != reference_at
+        # Marked Value: anchor (161.29, 105.41) + offset (2.54, 1.27) rotated
+        # 90° CCW on screen -> (1.27, -2.54) -> (162.56, 102.87).
+        assert _raw_property_at(after_node, "Value") == (162.56, 102.87, 0)
+        # Unmarked Reference re-derived from the rotated body bbox: centred on
+        # the anchor X, 2.6 mm above the top edge (half-height 0.762 at 90°).
+        assert _raw_property_at(after_node, "Reference") == (161.29, 102.048, 0)
+
+    def test_marked_field_translates_with_symbol_without_rotation(self, tools, tmp_sch):
+        """A pure move shifts a hand-placed field by the same delta."""
+        result = self._set(
+            tools,
+            tmp_sch,
+            [
+                {
+                    "reference": "R1",
+                    "property_name": "Value",
+                    "relative_x": 2.54,
+                    "relative_y": 1.27,
+                }
+            ],
+        )
+        assert result["success"] is True, result
+
+        moved = asyncio.run(
+            tools["move_component"](schematic_path=tmp_sch, reference="R1", x=5.08, y=2.54, unit=1)
+        )
+        assert moved.get("success") is True, moved
+
+        after_node = _disk_symbol_nodes(tmp_sch, "R1")[0]
+        # Anchor (161.29, 105.41) + (5.08, 2.54) = (166.37, 107.95); the
+        # marked Value keeps its (2.54, 1.27) offset -> (168.91, 109.22).
+        assert _raw_property_at(after_node, "Value") == (168.91, 109.22, 0)
+        assert (
+            _raw_property_at(after_node, "Value")[0] - 166.37,
+            _raw_property_at(after_node, "Value")[1] - 107.95,
+        ) == pytest.approx((2.54, 1.27))
+
+    def test_marked_custom_property_moves_like_marked_reference_and_value(self, tools, tmp_sch):
+        """Uniformity: a pinned custom field keeps and rotates its offset too."""
+        result = self._set(
+            tools,
+            tmp_sch,
+            [
+                {
+                    "reference": "R1",
+                    "property_name": "Footprint",
+                    "relative_x": 3.81,
+                    "relative_y": 0.0,
+                }
+            ],
+        )
+        assert result["success"] is True, result
+        before_node = _disk_symbol_nodes(tmp_sch, "R1")[0]
+        # Anchor (161.29, 105.41) + offset (3.81, 0).
+        assert _raw_property_at(before_node, "Footprint") == (165.1, 105.41, 0)
+        footprint_node = _disk_property_node(tmp_sch, "R1", "Footprint")
+        assert _flag_value(footprint_node, "do_not_autoplace") == "yes"
+
+        rotated = asyncio.run(
+            tools["move_component"](schematic_path=tmp_sch, reference="R1", rotation=90)
+        )
+        assert rotated.get("success") is True, rotated
+
+        after_node = _disk_symbol_nodes(tmp_sch, "R1")[0]
+        # Offset (3.81, 0) rotated 90° CCW on screen -> (0, -3.81), so the
+        # marked custom field lands at (161.29, 101.6), exactly like a marked
+        # Reference/Value does.
+        assert _raw_property_at(after_node, "Footprint") == (161.29, 101.6, 0)
 
     def test_multi_unit_relative_offsets_use_each_anchor_and_absolute_is_rejected(
         self, tools, tmp_multi_sch
@@ -3010,7 +3117,7 @@ class TestSymbolText:
                 "left",
             ),
             (
-                [{"reference": "R1", "property_name": "Value", "justify": ["mirror"]}],
+                [{"reference": "R1", "property_name": "Value", "justify": ["diagonal"]}],
                 "justify",
             ),
             (
@@ -3034,6 +3141,14 @@ class TestSymbolText:
             ),
             (
                 [{"reference": "R1", "property_name": "Value", "relative_x": float("inf")}],
+                "finite",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "x": 10**400}],
+                "finite",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "rotation_deg": 10**400}],
                 "finite",
             ),
             (
@@ -3118,6 +3233,158 @@ class TestSymbolText:
         assert (value["x"], value["y"]) == (161.29, 105.41)
         assert (value["relative_x"], value["relative_y"]) == (0.0, 0.0)
         assert value["rotation_deg"] == 0
+
+    def test_geometry_write_inserts_at_after_value_when_property_has_no_at(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = '(property "Value" "R_Small" (at 163.83 106.6799 0)'
+        assert needle in text
+        Path(tmp_sch).write_text(text.replace(needle, '(property "Value" "R_Small"', 1))
+
+        result = self._set(
+            tools, tmp_sch, [{"reference": "R1", "property_name": "Value", "x": 170.0, "y": 110.0}]
+        )
+        assert result["success"] is True, result
+
+        node = _disk_property_node(tmp_sch, "R1", "Value")
+        _, _, value_atom = _property_parts(node)
+        assert _property_atom_text(value_atom) == "R_Small"
+        at = _sexp_child(node, "at")
+        assert at is not None
+        assert _flag_count(node, "at") == 1
+        # (property, name, value, at, ...): the new node must follow the value.
+        assert node.index(at) == 3
+        assert (at[1], at[2]) == (170.0, 110.0)
+
+    def test_relative_write_rejects_unit_without_anchor(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = '(symbol (lib_id "Device:R_Small") (at 161.29 105.41 0) (unit 1)'
+        assert needle in text
+        Path(tmp_sch).write_text(
+            text.replace(needle, '(symbol (lib_id "Device:R_Small") (unit 1)', 1)
+        )
+        before = Path(tmp_sch).read_bytes()
+
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "relative_x": 1.0}],
+        )
+        assert result["success"] is False, result
+        assert result["applied_count"] == 0
+        assert "no (at ...) anchor" in result["results"][0]["error"]
+        assert Path(tmp_sch).read_bytes() == before
+        assert not os.path.exists(tmp_sch + ".bak")
+
+    def test_repeated_identical_writes_are_idempotent_and_ordered(self, tools, tmp_sch):
+        items = [
+            {
+                "reference": "R1",
+                "property_name": "Value",
+                "x": 170.25,
+                "y": 110.5,
+                "rotation_deg": 90,
+                "justify": ["left"],
+                "visible": False,
+            }
+        ]
+        first = self._set(tools, tmp_sch, items)
+        assert first["success"] is True, first
+        after_first = Path(tmp_sch).read_bytes()
+
+        second = self._set(tools, tmp_sch, items)
+        assert second["success"] is True, second
+        assert Path(tmp_sch).read_bytes() == after_first
+
+        node = _disk_property_node(tmp_sch, "R1", "Value")
+        assert _child_tags(node) == [
+            "at",
+            "hide",
+            "show_name",
+            "do_not_autoplace",
+            "effects",
+        ]
+        assert _flag_count(node, "at") == 1
+        assert _flag_count(node, "hide") == 1
+        assert _flag_count(node, "do_not_autoplace") == 1
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _flag_count(effects, "justify") == 1
+
+    def test_existing_autoplace_marker_moves_before_effects(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = '(property "Value" "10k" (at 101.778 100.0 90) (effects (font (size 1.27 1.27))))'
+        assert needle in text
+        with_marker = needle[:-1] + " (do_not_autoplace no))"
+        Path(tmp_sch).write_text(text.replace(needle, with_marker, 1))
+
+        result = self._set(
+            tools, tmp_sch, [{"reference": "R2", "property_name": "Value", "x": 105.0}]
+        )
+        assert result["success"] is True, result
+
+        node = _disk_property_node(tmp_sch, "R2", "Value")
+        assert _child_tags(node) == ["at", "do_not_autoplace", "effects"]
+        assert _flag_value(node, "do_not_autoplace") == "yes"
+
+    def test_non_coordinate_writes_do_not_pin_the_field(self, tools, tmp_sch):
+        # R2's Value starts without (do_not_autoplace ...).
+        node = _disk_property_node(tmp_sch, "R2", "Value")
+        assert _sexp_child(node, "do_not_autoplace") is None
+
+        for item in (
+            {"visible": False},
+            {"justify": ["left"]},
+        ):
+            result = self._set(
+                tools, tmp_sch, [{"reference": "R2", "property_name": "Value", **item}]
+            )
+            assert result["success"] is True, result
+            node = _disk_property_node(tmp_sch, "R2", "Value")
+            assert _sexp_child(node, "do_not_autoplace") is None
+
+        moved = self._set(
+            tools, tmp_sch, [{"reference": "R2", "property_name": "Value", "x": 105.0}]
+        )
+        assert moved["success"] is True, moved
+        node = _disk_property_node(tmp_sch, "R2", "Value")
+        assert _flag_value(node, "do_not_autoplace") == "yes"
+
+    def test_justify_write_preserves_mirror_token(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = (
+            '(property "Value" "R_Small" (at 163.83 106.6799 0) (show_name no) '
+            "(do_not_autoplace no) (effects (font (size 1.27 1.27)) (justify left)))"
+        )
+        assert needle in text
+        Path(tmp_sch).write_text(
+            text.replace(needle, needle.replace("(justify left)", "(justify left mirror)"), 1)
+        )
+        read = self._get_property(tools, tmp_sch, "R1", "Value")
+        assert read["justify"] == ["left", "mirror"]
+
+        # Replaying get_symbol_text output must round-trip unchanged.
+        round_trip = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "justify": read["justify"]}],
+        )
+        assert round_trip["success"] is True, round_trip
+        assert _raw_property_justify(_disk_symbol_nodes(tmp_sch, "R1")[0], "Value") == [
+            "left",
+            "mirror",
+        ]
+
+        # A write that only names alignment flags still keeps the mirror token.
+        replaced = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "justify": ["right"]}],
+        )
+        assert replaced["success"] is True, replaced
+        assert _raw_property_justify(_disk_symbol_nodes(tmp_sch, "R1")[0], "Value") == [
+            "right",
+            "mirror",
+        ]
 
     def test_get_all_references_and_not_found(self, tools, tmp_sch):
         every = self._get(tools, tmp_sch, None)

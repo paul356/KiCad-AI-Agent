@@ -1719,11 +1719,11 @@ def _set_property_at(prop_node: list, x: float, y: float, rotation: int = 0) -> 
             else:
                 sub.append(rotation)
             return
-    # No `(at ...)` node: field grammar puts it before effects, after the
-    # name/value atoms (and the optional `private` marker).
-    prefix = 2
+    # No `(at ...)` node: field grammar puts it after the name and value atoms
+    # (and the optional `private` marker).
+    prefix = 3
     if isinstance(prop_node[1], sexpdata.Symbol) and prop_node[1].value() == "private":
-        prefix = 3
+        prefix = 4
     prop_node.insert(
         prefix, [sexpdata.Symbol("at"), round(float(x), 4), round(float(y), 4), rotation]
     )
@@ -1768,6 +1768,11 @@ def _clear_property_horizontal_justify(prop_node: list) -> None:
 # horizontal (left/right) or vertical (top/bottom) flag means "centred" on
 # that axis, so ``(justify ...)`` absent is fully centred.
 _PROPERTY_JUSTIFY_FLAGS: frozenset[str] = frozenset({"left", "right", "top", "bottom"})
+# Non-alignment tokens KiCad stores in the same node (``mirror`` is the only
+# current spelling).  They are preserved verbatim across a write and may be
+# passed through unchanged by callers replaying ``get_symbol_text`` output.
+_PROPERTY_JUSTIFY_PASSTHROUGH: frozenset[str] = frozenset({"mirror"})
+_PROPERTY_JUSTIFY_ALLOWED: frozenset[str] = _PROPERTY_JUSTIFY_FLAGS | _PROPERTY_JUSTIFY_PASSTHROUGH
 
 # set_symbol_text item grammar.  ``property_name`` is mandatory (no default):
 # the tool edits an existing property's text-field geometry by name.
@@ -1804,14 +1809,51 @@ def _property_child(prop_node: list, tag: str) -> list | None:
     return None
 
 
+# The order KiCad emits a property's list children.  ``effects`` always comes
+# last; a property-level ``hide`` sits directly after ``at``.
+_PROPERTY_CHILD_ORDER: tuple[str, ...] = (
+    "at",
+    "hide",
+    "show_name",
+    "do_not_autoplace",
+    "effects",
+)
+
+
+def _property_child_rank(child: object) -> int | None:
+    """Return a property child's rank in ``_PROPERTY_CHILD_ORDER``, if known."""
+    if not (isinstance(child, list) and child and isinstance(child[0], sexpdata.Symbol)):
+        return None
+    try:
+        return _PROPERTY_CHILD_ORDER.index(child[0].value())
+    except ValueError:
+        return None
+
+
+def _insert_property_child(prop_node: list, node: list, tag: str) -> None:
+    """Insert *node* into *prop_node* keeping KiCad's child order.
+
+    The new child is placed before the first known child with a later rank
+    (``at``, ``hide``, ``show_name``, ``do_not_autoplace``, ``effects``) and
+    appended when no such child exists.  Unknown children are skipped and
+    never reordered.
+    """
+    rank = _PROPERTY_CHILD_ORDER.index(tag)
+    for index, child in enumerate(prop_node):
+        child_rank = _property_child_rank(child)
+        if child_rank is not None and child_rank > rank:
+            prop_node.insert(index, node)
+            return
+    prop_node.append(node)
+
+
 def _ensure_property_effects(prop_node: list) -> list:
     """Return the property's ``(effects ...)`` child, creating a minimal one.
 
-    A missing effects node is inserted after ``(at ...)`` and after a
-    property-level ``(hide yes)`` if one is present (KiCad's field grammar
-    order: name, value, ``at``, ``hide``, ``effects``,
-    ``do_not_autoplace``) with the default 1.27 mm font so justify flags have
-    a home.
+    KiCad's field grammar order is name, value, ``at``, ``hide``,
+    ``show_name``, ``do_not_autoplace``, ``effects``; a missing effects node
+    is therefore appended last, with the default 1.27 mm font so justify
+    flags have a home.
     """
     effects = _property_child(prop_node, "effects")
     if effects is not None:
@@ -1820,33 +1862,19 @@ def _ensure_property_effects(prop_node: list) -> list:
         sexpdata.Symbol("effects"),
         [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
     ]
-    at_index = next(
-        (
-            index
-            for index, child in enumerate(prop_node)
-            if isinstance(child, list)
-            and len(child) >= 1
-            and isinstance(child[0], sexpdata.Symbol)
-            and child[0].value() == "at"
-        ),
-        None,
-    )
-    if at_index is None:
-        prop_node.append(effects)
-    else:
-        insert_at = at_index + 1
-        if _property_child(prop_node, "hide") is not None:
-            insert_at += 1
-        prop_node.insert(insert_at, effects)
+    _insert_property_child(prop_node, effects, "effects")
     return effects
 
 
 def _set_property_justify(prop_node: list, flags: list[str]) -> None:
-    """Write a property's ``(justify ...)`` atoms; ``[]`` removes the node.
+    """Write a property's ``(justify ...)`` atoms; ``[]`` removes alignment.
 
     Flags are stored as bare sexpdata symbols (``(justify left)``), never as
-    strings or nested lists.  An empty list means "fully centred", which the
-    file expresses by omitting the node.
+    strings or nested lists.  An empty list means "fully centred" for the
+    alignment axes, which the file expresses by omitting the node.  Tokens
+    outside ``left``/``right``/``top``/``bottom`` (e.g. ``mirror``) already
+    present are preserved after the requested flags, so a justify write never
+    drops a mirrored field's ``mirror`` token.
     """
     effects = _property_child(prop_node, "effects")
     if effects is None:
@@ -1860,8 +1888,25 @@ def _set_property_justify(prop_node: list, flags: list[str]) -> None:
             and isinstance(child[0], sexpdata.Symbol)
             and child[0].value() == "justify"
         ):
-            if flags:
-                child[:] = [sexpdata.Symbol("justify"), *(sexpdata.Symbol(flag) for flag in flags)]
+            preserved = [
+                token
+                for token in child[1:]
+                if not (
+                    isinstance(token, sexpdata.Symbol) and token.value() in _PROPERTY_JUSTIFY_FLAGS
+                )
+            ]
+            requested = set(flags)
+            preserved = [
+                token
+                for token in preserved
+                if not (isinstance(token, sexpdata.Symbol) and token.value() in requested)
+            ]
+            if flags or preserved:
+                child[:] = [
+                    sexpdata.Symbol("justify"),
+                    *(sexpdata.Symbol(flag) for flag in flags),
+                    *preserved,
+                ]
             else:
                 del effects[index]
             return
@@ -1928,22 +1973,7 @@ def _set_property_visible(prop_node: list, visible: bool) -> None:
     _clear_property_hide(prop_node)
     if visible:
         return
-    hide = [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]
-    at_index = next(
-        (
-            index
-            for index, child in enumerate(prop_node)
-            if isinstance(child, list)
-            and len(child) >= 1
-            and isinstance(child[0], sexpdata.Symbol)
-            and child[0].value() == "at"
-        ),
-        None,
-    )
-    if at_index is None:
-        prop_node.append(hide)
-    else:
-        prop_node.insert(at_index + 1, hide)
+    _insert_property_child(prop_node, [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")], "hide")
 
 
 def _property_visible(prop_node: list) -> bool:
@@ -1964,17 +1994,27 @@ def _property_do_not_autoplace(prop_node: list) -> bool:
 def _mark_property_do_not_autoplace(prop_node: list) -> None:
     """Set ``(do_not_autoplace yes)`` on a property, updating an existing node.
 
-    The node is appended at the end of the property when absent; an existing
-    ``(do_not_autoplace no)`` is flipped in place rather than duplicated.
+    An absent node is inserted before ``(effects ...)`` (KiCad's field order)
+    rather than appended after it; an existing ``(do_not_autoplace no)`` is
+    flipped in place rather than duplicated, and moved before ``effects`` if
+    it was emitted after it.
     """
     node = _property_child(prop_node, "do_not_autoplace")
     if node is None:
-        prop_node.append([sexpdata.Symbol("do_not_autoplace"), sexpdata.Symbol("yes")])
+        _insert_property_child(
+            prop_node,
+            [sexpdata.Symbol("do_not_autoplace"), sexpdata.Symbol("yes")],
+            "do_not_autoplace",
+        )
         return
     if len(node) > 1:
         node[1] = sexpdata.Symbol("yes")
     else:
         node.append(sexpdata.Symbol("yes"))
+    effects = _property_child(prop_node, "effects")
+    if effects is not None and prop_node.index(node) > prop_node.index(effects):
+        prop_node.remove(node)
+        _insert_property_child(prop_node, node, "do_not_autoplace")
 
 
 def _write_property_geometry(
@@ -1989,11 +2029,16 @@ def _write_property_geometry(
     every unit of a multi-unit symbol keeps its own world position.  Axes not
     named in *geometry* (and ``rotation_deg`` when omitted) keep their current
     values.  ``rotation_deg`` is rounded to an int and normalized to
-    ``[0, 360)``.  Any geometry write marks the property
+    ``[0, 360)``.  A coordinate write (``x``/``y``/``relative_x``/
+    ``relative_y``/``rotation_deg``) marks the property
     ``(do_not_autoplace yes)`` so KiCad's field auto-placer and this module's
-    ``_place_symbol_fields`` leave the hand-placed field alone.
+    ``_place_symbol_fields`` leave the hand-placed field alone; a
+    ``justify``-only or ``visible``-only write does not pin the field.
     """
-    if any(key in geometry for key in ("x", "y", "relative_x", "relative_y", "rotation_deg")):
+    coordinate_write = any(
+        key in geometry for key in ("x", "y", "relative_x", "relative_y", "rotation_deg")
+    )
+    if coordinate_write:
         if _property_child(prop_node, "at") is None:
             x, y, rot = float(anchor[0]), float(anchor[1]), 0
         else:
@@ -2013,7 +2058,8 @@ def _write_property_geometry(
         _set_property_justify(prop_node, list(geometry["justify"]))
     if "visible" in geometry:
         _set_property_visible(prop_node, bool(geometry["visible"]))
-    _mark_property_do_not_autoplace(prop_node)
+    if coordinate_write:
+        _mark_property_do_not_autoplace(prop_node)
 
 
 def _property_value_text(prop_node: list) -> str:
@@ -2068,13 +2114,25 @@ def _available_property_names(sym_raw: list) -> list[str]:
     return names
 
 
-def _symbol_anchor(symbol: Any) -> tuple[float, float]:
-    """Return a placed symbol's ``(at x y)`` anchor, defaulting to the origin."""
+def _try_symbol_anchor(symbol: Any) -> tuple[float, float] | None:
+    """Return a placed symbol's ``(at x y)`` anchor, or ``None`` when absent."""
     try:
         at_value = symbol.at.value
         return float(at_value[0]), float(at_value[1])
     except (AttributeError, IndexError, TypeError, ValueError):
-        return 0.0, 0.0
+        return None
+
+
+def _symbol_anchor(symbol: Any) -> tuple[float, float]:
+    """Return a placed symbol's ``(at x y)`` anchor, defaulting to the origin.
+
+    This fallback is for the read side (``get_symbol_text``): a symbol
+    without ``(at ...)`` is reported at the drawing origin.  Writers that
+    resolve ``relative_x``/``relative_y`` must use ``_try_symbol_anchor`` and
+    reject the write instead of placing near the origin.
+    """
+    anchor = _try_symbol_anchor(symbol)
+    return anchor if anchor is not None else (0.0, 0.0)
 
 
 def _symbol_unit(symbol: Any) -> int:
@@ -2101,10 +2159,12 @@ def _place_symbol_fields(
     the body's top edge; Value is ``_FIELD_VALUE_PITCH`` below Reference.
     Both lose any horizontal ``justify`` flag so KiCad renders them centred.
 
-    Fields carrying ``(do_not_autoplace yes)`` are left untouched: a
-    hand-placed field written by ``set_symbol_text`` must survive a
-    rotation/move, otherwise the geometry API would be undone by the next
-    autoplace pass.
+    Fields carrying ``(do_not_autoplace yes)`` are left untouched: the marker
+    only stops this function from re-deriving their position from the body
+    bbox, so a hand-placed field written by ``set_symbol_text`` is not undone
+    by a later autoplace pass.  It does not freeze the field in absolute
+    sheet coordinates — ``_reposition_symbol_fields`` still translates and
+    rotates it with the symbol, preserving its offset from the anchor.
 
     *lib_sym_raw* is the library ``(symbol ...)`` node for *sym_node*'s
     ``lib_id``; *anchor* is the member's world position, *unit* selects the
@@ -2152,12 +2212,15 @@ def _reposition_symbol_fields(
 ) -> None:
     """Move a placed symbol's fields to its new anchor and rotation.
 
-    Non-Reference/Value fields keep their offset from the anchor: they are
-    translated by ``(new - old)`` and, when the rotation changes, rotated in
-    the world frame by ``(new_rot - old_rot)``.  Reference/Value are re-placed
-    from the new body bbox when *reflow_fields* is true (the default);
-    otherwise they are translated like the other fields (pure moves keep the
-    old translate-only behaviour).
+    Every field keeps its offset from the anchor: it is translated by
+    ``(new - old)`` and, when the rotation changes, rotated in the world frame
+    by ``(new_rot - old_rot)``.  Reference/Value without
+    ``(do_not_autoplace yes)`` are instead re-placed from the new body bbox
+    when *reflow_fields* is true (the default).  A marked Reference/Value is
+    hand-placed, so it participates in the translate/rotate pass like every
+    other marked property; the marker only keeps ``_place_symbol_fields``
+    from re-deriving its position.  With *reflow_fields* false every field,
+    Reference/Value included, is translated by the delta.
     """
     rotation_delta = (float(new_rot) - float(old_rot)) % 360.0
     for child in raw_tree:
@@ -2169,7 +2232,11 @@ def _reposition_symbol_fields(
         ):
             continue
         prop_name = _property_name(child)
-        if reflow_fields and prop_name in ("Reference", "Value"):
+        if (
+            reflow_fields
+            and prop_name in ("Reference", "Value")
+            and not _property_do_not_autoplace(child)
+        ):
             continue
         for sub in child[2:]:
             if (
@@ -2290,7 +2357,6 @@ def _build_placed_symbol(
             x,
             y,
             0,
-            do_not_autoplace=not fields_autoplaced,
             hide=reference.startswith("#"),
             private=False,
         ),
@@ -2300,7 +2366,6 @@ def _build_placed_symbol(
             x,
             y,
             0,
-            do_not_autoplace=not fields_autoplaced,
             private=False,
         ),
     ]
@@ -2336,8 +2401,15 @@ def _build_placed_symbol(
 
     # Position Reference/Value from the rotated body bbox rather than a
     # constant offset; KiCad keeps the text horizontal and centred above the
-    # body at every placement rotation.
+    # body at every placement rotation.  The (do_not_autoplace yes) opt-out is
+    # attached *after* this pass: it tells later autoplace passes to leave the
+    # fields alone, and must not suppress their initial placement.
     _place_symbol_fields(entry, lib_sym_raw, rotation, (x, y), unit, body_style=body_style)
+    if not fields_autoplaced:
+        for name in ("Reference", "Value"):
+            node = _property_node_by_name(entry, name)
+            if node is not None:
+                _mark_property_do_not_autoplace(node)
 
     return entry
 
@@ -5778,12 +5850,16 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         symbol's ``(property ... (at 163.83 104.1399 0))`` in drawing
         coordinates, not as an offset from the symbol.  ``relative_x`` /
         ``relative_y`` are offsets from the unit's own ``(at x y)`` anchor
-        (``world = anchor + offset``); on a multi-unit symbol each unit
-        resolves them against its own anchor.  Absolute ``x``/``y`` is
-        rejected for a multi-unit symbol because one absolute point cannot
-        describe every unit — use ``relative_*`` there.  The absolute
-        (``x``/``y``) and relative (``relative_x``/``relative_y``) families
-        are mutually exclusive per item.
+        (``world = anchor + offset``); on a symbol with more than one unit
+        placed in this file each unit resolves them against its own anchor.
+        Absolute ``x``/``y`` is rejected when the reference has more than one
+        unit placed in this file because one absolute point cannot describe
+        every unit — use ``relative_*`` there (a multi-unit part with a single
+        unit placed here is accepted).  A ``relative_*`` item for a unit whose
+        ``(at ...)`` node is missing is a per-item error rather than being
+        written near the drawing origin.  The absolute (``x``/``y``) and
+        relative (``relative_x``/``relative_y``) families are mutually
+        exclusive per item.
 
         ``property_name`` is required and must match an **existing** property
         case-insensitively; the matched node's original spelling is kept.
@@ -5794,14 +5870,23 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         ``justify`` is a list drawn from ``left``/``right``/``top``/``bottom``
         (case-insensitive, stored lowercase); ``[]`` clears alignment to
         centred, and opposing flags (``left``+``right`` or
-        ``top``+``bottom``) are rejected.  ``mirror`` is not supported.
-        ``visible=False`` writes a **property-level** ``(hide yes)``
-        immediately after ``(at ...)`` (before ``(show_name ...)``/
-        ``(do_not_autoplace ...)``/``(effects ...)``); ``visible=True``
-        removes both property-level and effects-level hide markers.
+        ``top``+``bottom``) are rejected.  Non-alignment tokens already in
+        the node (``mirror``) are preserved across a justify write and may be
+        passed through unchanged.  ``visible=False`` writes a
+        **property-level** ``(hide yes)`` immediately after ``(at ...)``
+        (before ``(show_name ...)``/``(do_not_autoplace ...)``/
+        ``(effects ...)``); ``visible=True`` removes both property-level and
+        effects-level hide markers.  Emitted property children follow KiCad's
+        order: ``at``, ``hide``, ``show_name``, ``do_not_autoplace``,
+        ``effects``.
 
-        Every geometry write adds ``(do_not_autoplace yes)`` so the field
-        survives later symbol rotations/moves and KiCad's field auto-placer.
+        A coordinate write (``x``/``y``/``relative_x``/``relative_y``/
+        ``rotation_deg``) marks the field ``(do_not_autoplace yes)``: the
+        auto-placer then leaves that field alone instead of re-deriving its
+        position from the body bounding box.  The field still translates and
+        rotates with the symbol, keeping its offset from the unit anchor — it
+        is not frozen at fixed absolute sheet coordinates.  A
+        ``justify``-only or ``visible``-only write does not mark the field.
 
         All items are processed in one parse + one save (single ``.bak``).
         Partial-apply: because property presence and multi-unit checks need
@@ -5819,7 +5904,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 ``x``/``y`` (absolute drawing mm), ``relative_x``/
                 ``relative_y`` (mm offset from the unit anchor),
                 ``rotation_deg`` (int or float), ``justify`` (list of
-                ``left``/``right``/``top``/``bottom``), ``visible`` (bool).
+                ``left``/``right``/``top``/``bottom`` plus pass-through
+                tokens such as ``mirror``), ``visible`` (bool).
                 Each item must set at least one geometry key.
             ctx: MCP context (unused).
 
@@ -5827,8 +5913,9 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             dict with keys: success (bool — every item applied and count >
             0), results (list in item order: {success, reference,
             property_name, previous} where ``previous`` holds the original
-            values of only the keys that item changed, or {error,
-            reference, property_name}), count, applied_count, failure_count,
+            values of only the keys that item changed, read from the first
+            unit placed in this file, or {error, reference, property_name}),
+            count, applied_count, failure_count,
             backup_path (str or None), schematic_path.
         """
         if not schematic_path.endswith(".kicad_sch"):
@@ -5884,7 +5971,11 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 value = item[key]
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     return {"error": (f"{key} must be a number in mm, got {type(value).__name__}")}
-                if not math.isfinite(float(value)):
+                try:
+                    numeric = float(value)
+                except (OverflowError, ValueError):
+                    return {"error": f"{key} must be a finite number"}
+                if not math.isfinite(numeric):
                     return {"error": f"{key} must be a finite number"}
             if "rotation_deg" in item:
                 rotation = item["rotation_deg"]
@@ -5895,7 +5986,11 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                             f"{type(rotation).__name__}"
                         )
                     }
-                if not math.isfinite(float(rotation)):
+                try:
+                    numeric_rotation = float(rotation)
+                except (OverflowError, ValueError):
+                    return {"error": "rotation_deg must be a finite number"}
+                if not math.isfinite(numeric_rotation):
                     return {"error": "rotation_deg must be a finite number"}
             if "justify" in item:
                 justify = item["justify"]
@@ -5904,12 +5999,12 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 ):
                     return {"error": "justify must be a list of flag strings"}
                 flags = [flag.lower() for flag in justify]
-                invalid = set(flags) - _PROPERTY_JUSTIFY_FLAGS
+                invalid = set(flags) - _PROPERTY_JUSTIFY_ALLOWED
                 if invalid:
                     return {
                         "error": (
                             f"invalid justify flags: {sorted(invalid)}. "
-                            f"Valid: {sorted(_PROPERTY_JUSTIFY_FLAGS)}"
+                            f"Valid: {sorted(_PROPERTY_JUSTIFY_ALLOWED)}"
                         )
                     }
                 if "left" in flags and "right" in flags:
@@ -5950,13 +6045,25 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             if len(units) > 1 and ({"x", "y"} & set(item)):
                 return {
                     "error": (
-                        f"{ref}: absolute x/y is rejected for a multi-unit symbol "
-                        f"({len(units)} units) — each unit has its own anchor; "
-                        "use relative_x/relative_y instead"
+                        f"{ref}: absolute x/y is rejected because {len(units)} units "
+                        "of this reference are placed in this file — each unit has "
+                        "its own anchor; use relative_x/relative_y instead"
                     ),
                     "reference": ref,
                     "property_name": requested_name,
                 }
+            if {"relative_x", "relative_y"} & set(item):
+                for sym in units:
+                    if _try_symbol_anchor(sym) is None:
+                        return {
+                            "error": (
+                                f"{ref}: unit {_symbol_unit(sym)} has no (at ...) "
+                                "anchor; relative_x/relative_y cannot be resolved "
+                                "— use absolute x/y or repair the symbol first"
+                            ),
+                            "reference": ref,
+                            "property_name": requested_name,
+                        }
 
             property_nodes: list[list] = []
             canonical_name: str | None = None
@@ -5988,6 +6095,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             else:
                 first_x, first_y, first_rot = _get_property_at(first_node)
 
+            # ``previous`` reports the first unit placed in this file; the
+            # geometry is then applied to every placed unit of the reference.
             previous: dict[str, Any] = {}
             geometry: dict[str, Any] = {}
             if "x" in item:
@@ -6561,10 +6670,12 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 rotation_delta = float(rotation) if rotation is not None else 0.0
                 sym.at.value = _placement_at_value(at, new_x, new_y, new_rot)
                 # Translate every property, and when the symbol rotates,
-                # rotate the non-Reference/Value offsets around the anchor so
-                # those fields stay attached to their side of the body.
-                # Reference/Value are repositioned from the rotated body bbox
-                # below, matching KiCad's horizontal, centred-above placement.
+                # rotate the offsets around the anchor so the fields stay
+                # attached to their side of the body.  Unmarked Reference/
+                # Value are repositioned from the rotated body bbox instead,
+                # matching KiCad's horizontal, centred-above placement;
+                # hand-placed (do_not_autoplace yes) fields keep their offset
+                # and rotate like every other marked property.
                 # Also ensure fields_autoplaced is set so KiCad keeps the
                 # fields flagged as auto-placed for later move/rotate
                 # autoplace.

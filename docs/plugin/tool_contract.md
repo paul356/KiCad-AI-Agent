@@ -306,7 +306,9 @@ All tools in this group write a backup to `<schematic_path>.bak` before saving.
   load + save, which only added fields such as `(do_not_autoplace no)` and
   `(body_style 1)`.  The editor recomputes field positions only when the symbol is
   moved/rotated or autoplace is triggered again, and `do_not_autoplace` opts an
-  individual field out of that recomputation.
+  individual field out of that recomputation. That marker does **not** freeze a
+  field in absolute sheet coordinates: a hand-placed field still translates and
+  rotates with the symbol, keeping its offset from the anchor.
 
 **Success response:** `{"success": true, "reference_assigned": "R3", "units_added": 1, "position": {"x": ..., "y": ...}}`
 
@@ -577,7 +579,7 @@ All four `attributes` keys are always present; each is `true` / `false`, or `nul
 
 **Success response:** `{"items": [{"reference": "R1", "unit": 1, "property_name": "Value", "text": "10k", "x": 163.83, "y": 106.68, "relative_x": 2.54, "relative_y": 1.27, "rotation_deg": 0, "justify": ["left"], "visible": true, "do_not_autoplace": true}], "count": 1, "not_found": []}`
 
-`x`/`y` are the field **text's own** absolute schematic coordinates in mm (**+Y down**), exactly as stored in the property's `(at x y rot)` node — not an offset from the symbol. `relative_x`/`relative_y` are `x`/`y` minus that unit's own `(at x y)` anchor. `rotation_deg` is the raw file angle as an int. `justify` preserves file order and is empty when centred. `visible` is `false` when either the property-level or effects-level `(hide yes)` is present. A property without an `(at ...)` node is reported at its unit's anchor with rotation `0`.
+`x`/`y` are the field **text's own** absolute schematic coordinates in mm (**+Y down**), exactly as stored in the property's `(at x y rot)` node — not an offset from the symbol. `relative_x`/`relative_y` are `x`/`y` minus that unit's own `(at x y)` anchor. `rotation_deg` is the raw file angle as an int. `justify` preserves file order and is empty when centred. `visible` is `false` when either the property-level or effects-level `(hide yes)` is present. A property without an `(at ...)` node is reported at its unit's anchor with rotation `0`; a unit whose own `(at ...)` is missing is reported at the drawing origin (`0, 0`). This read-side fallback is informational — `set_symbol_text` rejects relative writes on such a unit instead of writing near the origin.
 
 ---
 
@@ -587,16 +589,18 @@ All four `attributes` keys are always present; each is `true` / `false`, or `nul
 
 **Key parameters:**
 - `items` (`list[dict]`) — each entry is `{"reference", "property_name", "x", "y", "relative_x", "relative_y", "rotation_deg", "justify", "visible"}`. `reference` and `property_name` are required; `property_name` has **no default**, must be a non-empty string, and must match an existing property case-insensitively (the file's original spelling is kept for writes). Symbol flags (`dnp`, `in_bom`, `on_board`, `exclude_from_sim`) are rejected — use `set_symbol_property`'s `attributes`. At least one geometry key is required.
-- **Coordinates:** `x`/`y` are the field text's **own absolute** schematic coordinates in mm (**+Y down**) — the property's `(at ...)` node already stores drawing coordinates, not a symbol-relative offset. `relative_x`/`relative_y` are offsets from the unit's own `(at x y)` anchor (`world = anchor + offset`). The absolute and relative families are **mutually exclusive as a group**: an item may use `x`/`y` or `relative_x`/`relative_y`, never both. Absolute `x`/`y` is rejected for a multi-unit symbol because each unit has its own anchor; use `relative_*` there.
+- **Coordinates:** `x`/`y` are the field text's **own absolute** schematic coordinates in mm (**+Y down**) — the property's `(at ...)` node already stores drawing coordinates, not a symbol-relative offset. `relative_x`/`relative_y` are offsets from the unit's own `(at x y)` anchor (`world = anchor + offset`). The absolute and relative families are **mutually exclusive as a group**: an item may use `x`/`y` or `relative_x`/`relative_y`, never both. Absolute `x`/`y` is rejected when **more than one unit of the reference is placed in this file** (each placed unit has its own anchor); a multi-unit part with only one unit placed here is accepted. A `relative_*` item whose unit has no `(at ...)` anchor is a per-item error — it is never resolved against the drawing origin. (`get_symbol_text`, by contrast, reports such a symbol at the drawing origin for reads.)
 - `rotation_deg` — int or float (`90.0` is valid), rounded to an int and normalized to `[0, 360)`.
-- `justify` — list of `left`/`right`/`top`/`bottom` (case-insensitive, stored lowercase); `[]` clears alignment to centred; `left`+`right` or `top`+`bottom` is rejected; `mirror` is not supported.
+- `justify` — list of `left`/`right`/`top`/`bottom` (case-insensitive, stored lowercase); `[]` clears alignment to centred; `left`+`right` or `top`+`bottom` is rejected. Tokens outside those four (e.g. `mirror`) already in the node are preserved across the write and may also be passed through unchanged, so `get_symbol_text` output round-trips mirrored fields.
 - `visible` — bool. `false` writes a **property-level** `(hide yes)` immediately after `(at ...)`, before `(show_name ...)`, `(do_not_autoplace ...)` and `(effects ...)`; `true` removes both property-level and effects-level hide markers.
 
-Every geometry write marks the property `(do_not_autoplace yes)` (an existing `(do_not_autoplace no)` is flipped in place) so the field survives `move_component`/rotations and KiCad's field auto-placer.
+Emitted property children follow KiCad's order: `(at ...)`, `(hide ...)`, `(show_name ...)`, `(do_not_autoplace ...)`, `(effects ...)` last.
+
+Only a coordinate write (`x`/`y`/`relative_x`/`relative_y`/`rotation_deg`) marks the property `(do_not_autoplace yes)` (an existing `(do_not_autoplace no)` is flipped in place). The auto-placer then leaves that field alone instead of re-deriving its position from the body bounding box, but the field still **translates and rotates with the symbol**, keeping its offset from the anchor — it is not frozen at fixed absolute sheet coordinates. A `justify`-only or `visible`-only write leaves `do_not_autoplace` untouched.
 
 **Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "property_name": "Value", "previous": {"relative_x": 2.54, "rotation_deg": 0, "visible": true}}], "count": 1, "applied_count": 1, "failure_count": 0, "backup_path": "...", "schematic_path": "..."}`
 
-`previous` holds the original values of only the keys that item changed. A failed item is `{"error": "...", "reference": "R1", "property_name": "Value"}`; a missing property error lists the symbol's available property names in file order.
+`previous` holds the original values of only the keys that item changed, read from the first unit of the reference placed in this file. A failed item is `{"error": "...", "reference": "R1", "property_name": "Value"}`; a missing property error lists the symbol's available property names in file order.
 
 ---
 
@@ -608,7 +612,7 @@ Every geometry write marks the property `(do_not_autoplace yes)` (an existing `(
 
 #### `move_component(schematic_path, reference, x, y, rotation=None, unit=None)`
 
-**Purpose:** Shifts a component by a delta, optionally updating rotation. `x`/`y` are **deltas** in mm (each snapped to the 1.27 mm grid, **+Y is down**); `rotation` is a **delta** in degrees applied as `old + rotation` per unit (0/90/180/270). Omitted axes are left unchanged. All units of the reference share the same shift; `unit=N` limits the move/rotate to that unit of a multi-unit symbol (no overlap-avoidance search).
+**Purpose:** Shifts a component by a delta, optionally updating rotation. `x`/`y` are **deltas** in mm (each snapped to the 1.27 mm grid, **+Y is down**); `rotation` is a **delta** in degrees applied as `old + rotation` per unit (0/90/180/270). Omitted axes are left unchanged. All units of the reference share the same shift; `unit=N` limits the move/rotate to that unit of a multi-unit symbol (no overlap-avoidance search). Fields marked `(do_not_autoplace yes)` by `set_symbol_text` are not re-derived by the auto-placer, but they still move with the symbol: a pure delta translates them and a rotation rotates their offset around the anchor.
 
 **Key parameters:**
 - `x`, `y` (`float | None`) — delta in mm.
