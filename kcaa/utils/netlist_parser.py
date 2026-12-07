@@ -1055,15 +1055,21 @@ class SchematicParser:
         A group is named from, in order:
 
         * the single KiCad net its member pins export, when they export one;
-        * the group's own declared name — a local/global/hierarchical label,
-          sheet-pin name or power-symbol value — when the pin exports several
-          nets and that name's leaf matches one of them;
-        * ``pin_net`` for the lowest ``(ref, pin)`` member when the pin
-          exports several nets but the group has no matching declared name;
-          ``pin_net`` is last-wins over the export order, so distinct
-          unlabeled placements of one shared pin can report the same name;
-        * the declared name alone when no member pin exports a net, which
-          keeps pure label/power groups named.
+        * the group's own declared name — the single name per group retained
+          from a local/global/hierarchical label, sheet-pin name or
+          power-symbol value — when the pin exports several nets and that
+          name's leaf matches one of them;
+        * ``pin_net`` for the lowest ``(ref, pin)`` member among those that
+          appear in ``pin_net``, when the pin exports several nets but the
+          group has no matching declared name (e.g. the placement has no
+          label at all, or the group's retained name matches none of the
+          candidates).  Members absent from the exported nets — sheet-symbol
+          pins join the geometry but not the net nodes — are skipped, so the
+          lookup cannot raise ``KeyError``.  ``pin_net`` is last-wins over the
+          export order, so distinct placements of one shared pin can report
+          the same name;
+        * the group's declared name alone — possibly none — when no member pin
+          exports a net, which keeps pure label/power groups named.
 
         Groups with neither produce no entries.
         """
