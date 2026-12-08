@@ -88,6 +88,14 @@ def _get_tools() -> dict:
     return mock.tools
 
 
+def _get_symbol_edit_tools() -> dict:
+    from kcaa.tools.symbol_edit_tools import register_symbol_edit_tools
+
+    mock = _MockMCP()
+    register_symbol_edit_tools(mock)
+    return mock.tools
+
+
 def _run(coro):
     return asyncio.run(coro)
 
@@ -1039,6 +1047,81 @@ class TestRotateSymbolGroup:
             assert val_rot == 0, ref
             assert _symbol_property_justify(sym, "Reference") == [], ref
             assert _symbol_property_justify(sym, "Value") == [], ref
+
+    def test_marked_field_rotates_with_group(self, tools, tmp_path):
+        """A pinned Value keeps its rotated offset through group rotation.
+
+        ``rotate_symbol_group`` delegates field geometry to
+        ``_reposition_symbol_fields``: an unmarked Reference/Value is
+        re-derived from the new body bbox, while a field that
+        ``set_symbol_text`` marked ``(do_not_autoplace yes)`` is rotated with
+        the symbol instead.
+        """
+        path = tmp_path / "group_marked_field.kicad_sch"
+        _write_asym_group_schematic(path)
+        assigned = _run(tools["assign_symbols_to_group"](str(path), ["U1", "U2"], "marked_fields"))
+        assert "error" not in assigned, assigned
+
+        # Move the group to a clear part of the sheet first; its rigid-body
+        # rotation check uses the union bbox and would reject the fixture
+        # positions, which sit under the R symbols.
+        moved_clear = _run(tools["move_symbol_group"](str(path), "marked_fields", 30.0, 150.0))
+        assert "error" not in moved_clear, moved_clear
+
+        edit_tools = _get_symbol_edit_tools()
+        marked = _run(
+            edit_tools["set_symbol_text"](
+                schematic_path=str(path),
+                items=[
+                    {
+                        "reference": "U1",
+                        "property_name": "Value",
+                        "relative_x": 5.08,
+                        "relative_y": -2.54,
+                    }
+                ],
+            )
+        )
+        assert marked.get("success") is True, marked
+
+        before = safe_schematic(str(path))
+        u1 = next(
+            sym for sym in _iter_symbols(before) if _get_sym_property(sym, "Reference") == "U1"
+        )
+        # U1 sits at (10.16, 149.86), so the pinned Value lands at (15.24, 147.32).
+        assert _get_sym_at(u1) == pytest.approx((10.16, 149.86, 0.0), abs=1e-6)
+        assert _symbol_property_at(u1, "Value")[:2] == pytest.approx((15.24, 147.32), abs=1e-6)
+        value_node = next(
+            child
+            for child in u1._pv._tree
+            if _sexp_tag(child) == "property" and child[1] == "Value"
+        )
+        assert _sexp_child(value_node, "do_not_autoplace")[1].value() == "yes"
+
+        rotated = _run(tools["rotate_symbol_group"](str(path), "marked_fields", 90.0))
+        assert "error" not in rotated, rotated
+
+        after = safe_schematic(str(path))
+        u1 = next(
+            sym for sym in _iter_symbols(after) if _get_sym_property(sym, "Reference") == "U1"
+        )
+        # U2 stays the anchor (pin-count tie broken by reference sort); 90°
+        # CCW puts U1 at (30.48, 170.18).  The pinned offset (5.08, -2.54)
+        # rotates to (-2.54, -5.08): (27.94, 165.1).
+        assert _get_sym_at(u1) == pytest.approx((30.48, 170.18, 90.0), abs=1e-6)
+        assert _symbol_property_at(u1, "Value") == pytest.approx((27.94, 165.1, 0), abs=1e-6)
+
+        moved = _run(tools["move_symbol_group"](str(path), "marked_fields", 30.0, 30.0))
+        assert "error" not in moved, moved
+
+        after_move = safe_schematic(str(path))
+        u1 = next(
+            sym for sym in _iter_symbols(after_move) if _get_sym_property(sym, "Reference") == "U1"
+        )
+        # The anchor snaps to (30.48, 50.8); pure translation keeps the
+        # rotated (-2.54, -5.08) offset -> (27.94, 45.72).
+        assert _get_sym_at(u1) == pytest.approx((30.48, 50.8, 90.0), abs=1e-6)
+        assert _symbol_property_at(u1, "Value") == pytest.approx((27.94, 45.72, 0), abs=1e-6)
 
     @pytest.mark.parametrize("body_style", [1, 2])
     @pytest.mark.parametrize("rotation", [0, 90, 180, 270])

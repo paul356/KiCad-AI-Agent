@@ -292,6 +292,8 @@ kcaa
 | `update_schematic_symbol_from_library` | Refresh a schematic's cached `lib_symbols` definition from the library (graphics, pins, unit sub-symbols and definition properties; placements keep their fields) |
 | `rename_symbol` | Rename a placed symbol's reference designator |
 | `list_symbol_properties` | List properties (name → value) of placed schematic symbols — no geometry, position, or nets |
+| `get_symbol_text` | Read a placed symbol property's text-field geometry (position, rotation, justify, visibility) |
+| `set_symbol_text` | Set a placed symbol property's text-field geometry (position, rotation, justify, visibility) |
 | `delete_symbol_property` | Delete a property from a placed symbol |
 | `check_reference_conflicts` | Check for duplicate reference designators |
 | `connect_points_with_wire` | Route a smart orthogonal wire between two points |

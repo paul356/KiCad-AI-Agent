@@ -81,6 +81,12 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
+    "set_symbol_text": ToolPolicy(
+        kind="file_mutation",
+        path_arg="schematic_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
     "update_schematic_symbol_pin": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
@@ -100,6 +106,7 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         mark_dirty=True,
     ),
     "list_symbol_properties": ToolPolicy(kind="query"),
+    "get_symbol_text": ToolPolicy(kind="query"),
     "delete_symbol_property": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",

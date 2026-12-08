@@ -286,6 +286,8 @@ kcaa
 | `update_schematic_symbol_from_library` | 从符号库刷新原理图缓存 `lib_symbols` 中的符号定义（图形、引脚、单元子符号和定义属性；已放置元件保留自身字段） |
 | `rename_symbol` | 重命名已放置符号的位号 |
 | `list_symbol_properties` | 列出已放置原理图符号的属性（名称 → 值），不含几何、位置或网络 |
+| `get_symbol_text` | 读取已放置符号属性的文本字段几何信息（位置、旋转、对齐、可见性） |
+| `set_symbol_text` | 设置已放置符号属性的文本字段几何信息（位置、旋转、对齐、可见性） |
 | `delete_symbol_property` | 删除已放置符号的属性 |
 | `check_reference_conflicts` | 检查重复的位号 |
 | `connect_points_with_wire` | 在两点之间智能正交布线 |

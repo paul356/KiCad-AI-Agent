@@ -9,10 +9,14 @@ profile advertises; prompts, resources and resource templates are gone.
 """
 
 import asyncio
+from pathlib import Path
+import re
 
 import pytest
 
 from kcaa.server import ServerProfile, create_server
+
+README_PATH = Path(__file__).resolve().parents[2] / "kicad_plugin" / "README.md"
 
 
 def _tool_names(profile: ServerProfile) -> set[str]:
@@ -34,6 +38,33 @@ def test_plugin_profile_exposes_project_structure_only():
     assert asyncio.run(server.list_prompts()) == []
     assert asyncio.run(server.list_resources()) == []
     assert asyncio.run(server.list_resource_templates()) == []
+
+
+def test_plugin_tool_count_matches_readme():
+    """The README's advertised plugin total must match the real tool set."""
+    readme = README_PATH.read_text()
+    documented = {int(count) for count in re.findall(r"(\d+) tools(?: in total|;)", readme)}
+    assert documented == {len(_tool_names("plugin"))}
+
+
+def test_readme_milestone_one_count_matches_its_bullets():
+    """The README's milestone-1 total must match the listed tool names."""
+    readme = README_PATH.read_text()
+    milestone = readme.split("## Available Tools (Milestone 1)", 1)[1]
+    milestone = milestone.split("\n## ", 1)[0]
+
+    advertised = re.search(r"The (\d+) tools below", milestone)
+    assert advertised is not None
+
+    listed = 0
+    for line in milestone.splitlines():
+        if not line.startswith("- **"):
+            continue
+        listed += len(re.findall(r"`[^`]+`", line))
+        more = re.search(r"\+ (\d+) more", line)
+        if more is not None:
+            listed += int(more.group(1))
+    assert listed == int(advertised.group(1))
 
 
 def test_full_profile_registers_all_project_tools():
