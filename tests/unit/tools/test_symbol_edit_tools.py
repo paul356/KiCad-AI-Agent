@@ -1144,8 +1144,17 @@ class TestPlaceSymbolFieldPlacement:
         assert _raw_property_justify(raw, "Value") == []
 
         expected_marker = None if fields_autoplaced else "yes"
-        for name in ("Reference", "Value"):
-            assert _flag_value(_raw_property_node(raw, name), "do_not_autoplace") == expected_marker
+        for name in ("Reference", "Value", "Footprint"):
+            node = _raw_property_node(raw, name)
+            assert _flag_value(node, "do_not_autoplace") == expected_marker
+            tags = _child_tags(node)
+            if fields_autoplaced:
+                assert tags[-1] == "effects"
+            else:
+                # Every property -- not just Reference/Value -- must follow
+                # KiCad's canonical order: (at ...) (do_not_autoplace ...)
+                # (effects ...).
+                assert tags[-2:] == ["do_not_autoplace", "effects"]
 
 
 class TestNonReferenceFieldRotation:
@@ -3253,6 +3262,39 @@ class TestSymbolText:
         assert _flag_count(node, "at") == 1
         # (property, name, value, at, ...): the new node must follow the value.
         assert node.index(at) == 3
+        assert (at[1], at[2]) == (170.0, 110.0)
+
+    def test_private_grammar_write_inserts_at_after_value(self, tools, tmp_sch):
+        """The ``private`` marker shifts the at-node insertion index to 4.
+
+        KiCad's library grammar is ``(property private "Name" "Value" ...)``,
+        so the name is at index 2 and the value at index 3.  Inserting
+        ``(at ...)`` at index 3 would split the name/value pair.
+        """
+        text = Path(tmp_sch).read_text()
+        needle = '(property "Value" "R_Small" (at 163.83 106.6799 0)'
+        assert needle in text
+        Path(tmp_sch).write_text(
+            text.replace(needle, '(property private "KLC_X" "private value text"', 1)
+        )
+
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "KLC_X", "x": 170.0, "y": 110.0}],
+        )
+        assert result["success"] is True, result
+
+        node = _disk_property_node(tmp_sch, "R1", "KLC_X")
+        is_private, name_atom, value_atom = _property_parts(node)
+        assert is_private is True
+        assert _property_atom_text(name_atom) == "KLC_X"
+        assert _property_atom_text(value_atom) == "private value text"
+        at = _sexp_child(node, "at")
+        assert at is not None
+        assert _flag_count(node, "at") == 1
+        # (property, private, name, value, at, ...): index 4, not 3.
+        assert node.index(at) == 4
         assert (at[1], at[2]) == (170.0, 110.0)
 
     def test_relative_write_rejects_unit_without_anchor(self, tools, tmp_sch):

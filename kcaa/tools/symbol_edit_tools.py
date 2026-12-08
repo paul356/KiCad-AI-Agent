@@ -1623,17 +1623,16 @@ def _build_property(
     rot: int,
     hide: bool = False,
     justify: str | None = None,
-    do_not_autoplace: bool = False,
     *,
     private: bool,
 ) -> list:
     """Build a (property "name" "value" (at x y rot) (effects ...)) raw list.
 
-    When *do_not_autoplace* is True, ``(do_not_autoplace yes)`` is appended
-    after the effects node so that KiCad's field auto-placer leaves this
-    property at its specified coordinates.  When *private* is True, the
-    ``private`` marker is inserted between ``property`` and the name, matching
-    KiCad's library-field grammar.
+    When *private* is True, the ``private`` marker is inserted between
+    ``property`` and the name, matching KiCad's library-field grammar.  The
+    ``(do_not_autoplace yes)`` opt-out is applied afterwards with
+    :func:`_mark_property_do_not_autoplace`, which keeps KiCad's canonical
+    child order (before ``effects``) for every property.
     """
     effects: list = [
         sexpdata.Symbol("effects"),
@@ -1664,8 +1663,6 @@ def _build_property(
             effects,
         ]
     )
-    if do_not_autoplace:
-        node.append([sexpdata.Symbol("do_not_autoplace"), sexpdata.Symbol("yes")])
     return node
 
 
@@ -2152,7 +2149,7 @@ def _place_symbol_fields(
     mirror: str | None = None,
     body_style: int = 1,
 ) -> None:
-    """Reposition Reference/Value above the rotated body, KiCad style.
+    """Reposition Reference/Value above the rotated body.
 
     The fields stay horizontal (angle ``0``) at every rotation.  Reference is
     centred on the body's world-space X centre and sits ``FIELD_GAP`` above
@@ -2160,11 +2157,17 @@ def _place_symbol_fields(
     Both lose any horizontal ``justify`` flag so KiCad renders them centred.
 
     Fields carrying ``(do_not_autoplace yes)`` are left untouched: the marker
-    only stops this function from re-deriving their position from the body
-    bbox, so a hand-placed field written by ``set_symbol_text`` is not undone
-    by a later autoplace pass.  It does not freeze the field in absolute
-    sheet coordinates — ``_reposition_symbol_fields`` still translates and
-    rotates it with the symbol, preserving its offset from the anchor.
+    only stops this function (and KiCad's field auto-placer) from re-deriving
+    their position from the body bbox, so a hand-placed field written by
+    ``set_symbol_text`` is not undone by a later autoplace pass.  It does not
+    freeze such a field in absolute sheet coordinates:
+    ``_reposition_symbol_fields`` translates its offset with the symbol and
+    rotates that offset when the symbol rotates, preserving its position
+    relative to the body.  This deliberately differs from KiCad 10.0, whose
+    rotate path applies only the symbol-position delta to a suppressed field
+    and therefore keeps its absolute position through a rotation; a schematic
+    written here and then rotated in KiCad can place a marked field
+    differently than KiCad would, and vice versa.
 
     *lib_sym_raw* is the library ``(symbol ...)`` node for *sym_node*'s
     ``lib_id``; *anchor* is the member's world position, *unit* selects the
@@ -2214,13 +2217,21 @@ def _reposition_symbol_fields(
 
     Every field keeps its offset from the anchor: it is translated by
     ``(new - old)`` and, when the rotation changes, rotated in the world frame
-    by ``(new_rot - old_rot)``.  Reference/Value without
-    ``(do_not_autoplace yes)`` are instead re-placed from the new body bbox
-    when *reflow_fields* is true (the default).  A marked Reference/Value is
-    hand-placed, so it participates in the translate/rotate pass like every
-    other marked property; the marker only keeps ``_place_symbol_fields``
-    from re-deriving its position.  With *reflow_fields* false every field,
-    Reference/Value included, is translated by the delta.
+    by ``(new_rot - old_rot)``.  This is a deliberate divergence from KiCad
+    10.0, whose rotate path applies only the symbol-position delta to a field
+    with autoplace suppressed (``(do_not_autoplace yes)``) and therefore
+    keeps that field's absolute position through a rotation; here the marker
+    stops only the auto-placer, not this translate/rotate pass.  Consequently
+    a schematic written here and then rotated in KiCad can place a marked
+    field differently than KiCad would, and vice versa.
+
+    Reference/Value without ``(do_not_autoplace yes)`` are instead re-placed
+    from the new body bbox when *reflow_fields* is true (the default).  A
+    marked Reference/Value is hand-placed, so it participates in the
+    translate/rotate pass like every other marked property; the marker only
+    keeps ``_place_symbol_fields`` from re-deriving its position.  With
+    *reflow_fields* false every field, Reference/Value included, is
+    translated by the delta.
     """
     rotation_delta = (float(new_rot) - float(old_rot)) % 360.0
     for child in raw_tree:
@@ -2326,7 +2337,6 @@ def _build_placed_symbol(
                 world_y,
                 prop_rot,
                 hide=parsed.is_private or (pname not in _STANDARD_VISIBLE_PROPERTIES),
-                do_not_autoplace=not fields_autoplaced,
                 private=parsed.is_private,
             )
         )
@@ -2403,13 +2413,20 @@ def _build_placed_symbol(
     # constant offset; KiCad keeps the text horizontal and centred above the
     # body at every placement rotation.  The (do_not_autoplace yes) opt-out is
     # attached *after* this pass: it tells later autoplace passes to leave the
-    # fields alone, and must not suppress their initial placement.
+    # fields alone, and must not suppress their initial placement.  Applying it
+    # to every property (not just Reference/Value) keeps KiCad's canonical
+    # child order -- (at ...) (do_not_autoplace ...) (effects ...) -- for all
+    # of them, including library-supplied fields.
     _place_symbol_fields(entry, lib_sym_raw, rotation, (x, y), unit, body_style=body_style)
     if not fields_autoplaced:
-        for name in ("Reference", "Value"):
-            node = _property_node_by_name(entry, name)
-            if node is not None:
-                _mark_property_do_not_autoplace(node)
+        for child in entry:
+            if (
+                isinstance(child, list)
+                and len(child) >= 2
+                and isinstance(child[0], sexpdata.Symbol)
+                and child[0].value() == "property"
+            ):
+                _mark_property_do_not_autoplace(child)
 
     return entry
 
@@ -5883,9 +5900,16 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         A coordinate write (``x``/``y``/``relative_x``/``relative_y``/
         ``rotation_deg``) marks the field ``(do_not_autoplace yes)``: the
         auto-placer then leaves that field alone instead of re-deriving its
-        position from the body bounding box.  The field still translates and
-        rotates with the symbol, keeping its offset from the unit anchor — it
-        is not frozen at fixed absolute sheet coordinates.  A
+        position from the body bounding box.  The field is still translated
+        with the symbol and, when the symbol rotates, its offset is rotated
+        around the anchor, preserving its position relative to the body — it
+        is not frozen at fixed absolute sheet coordinates.  This deliberately
+        differs from KiCad 10.0, where a field with autoplace suppressed keeps
+        its absolute position through a rotation because only the
+        symbol-position delta is applied; a schematic written here and then
+        rotated in KiCad can place a marked field differently than KiCad
+        would, and vice versa.  An **unmarked** Reference/Value is re-derived
+        from the new body bounding box when the symbol rotates.  A
         ``justify``-only or ``visible``-only write does not mark the field.
 
         All items are processed in one parse + one save (single ``.bak``).
@@ -6397,9 +6421,17 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         may be nudged to the nearest free area when the target region is
         occupied — see ``position_adjusted``). With ``unit=N`` only that
         unit moves/rotates (equivalent to moving a single symbol; no
-        overlap-avoidance search). Reference / Value field positions shift
-        by the same delta as the moved unit(s). A backup (.kicad_sch.bak)
-        is written before saving.
+        overlap-avoidance search). A field marked
+        ``(do_not_autoplace yes)`` by ``set_symbol_text`` is not re-derived:
+        a pure translation moves it by the same delta, and a rotation rotates
+        its offset around the anchor. An **unmarked** Reference/Value is
+        re-derived from the new body bounding box when the symbol rotates.
+        This marked-field rule deliberately differs from KiCad 10.0, where a
+        field with autoplace suppressed keeps its absolute position through a
+        rotation because only the symbol-position delta is applied; a
+        schematic written here and then rotated in KiCad can place a marked
+        field differently than KiCad would, and vice versa. A backup
+        (.kicad_sch.bak) is written before saving.
 
         Tip: to move a component to sit relative to another, prefer
         ``place_symbol_relative`` (handles bbox + clearance for you). To find
