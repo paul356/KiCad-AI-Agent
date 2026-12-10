@@ -500,8 +500,9 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
         ``Description``.  Custom user fields (for example ``LCSC Part #``)
         are created when absent: the new ``(property ...)`` node is cloned
         from the footprint's own ``Value`` property, given a fresh uuid,
-        marked hidden like KiCad's other user fields, and appended as a
-        direct child of the footprint.  Existing properties are updated
+        marked hidden like KiCad's other user fields, and inserted after the
+        footprint's last existing property child, still as a direct child of
+        the footprint.  Existing properties are updated
         in place and keep their current visibility.
 
         Note the parameter naming difference between the two sibling

@@ -368,22 +368,22 @@ def create_fp_property(fp_node: list[Any], name: str, value: str) -> bool:
     on the canvas).  The clone's ``at``/``layer``/``effects`` shape is kept.
 
     The new node is inserted as a **direct child of the footprint**, right
-    after the last existing ``property`` child (KiCad's writer order), or
-    at the end when the footprint has no property children.  It is never
-    nested inside an existing property.
+    after the last existing ``property`` child (KiCad's writer order).  It
+    is never nested inside an existing property.
 
     :returns: True if the property was added; False if the footprint has no
         ``Value`` node to clone.
     """
     template = None
-    insert_at = len(fp_node)
+    last_property_index = -1
     for index, sub in enumerate(fp_node):
         if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "property":
-            insert_at = index + 1
+            last_property_index = index
             if template is None and _sym(sub[1]) == "Value":
                 template = sub
     if template is None:
         return False
+    insert_at = last_property_index + 1
 
     new_prop = copy.deepcopy(template)
     new_prop[1] = name

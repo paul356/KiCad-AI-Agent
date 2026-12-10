@@ -400,6 +400,24 @@ class TestSetFootprintProperty:
         )
         assert created_uuid != value_uuid
 
+        # Placement: directly after the last pre-existing property child,
+        # closing the contiguous property block.  A plain append would fail.
+        created_index = fp.index(created)
+        existing_property_indices = [
+            index
+            for index, sub in enumerate(fp)
+            if sub is not created
+            and isinstance(sub, list)
+            and len(sub) >= 3
+            and _sym(sub[0]) == "property"
+        ]
+        assert created_index == existing_property_indices[-1] + 1
+        # This fixture's footprints have no pads; the equivalent boundary is
+        # that the created node closes the contiguous property block.
+        next_node = fp[created_index + 1]
+        assert isinstance(next_node, list) and len(next_node) > 0
+        assert _sym(next_node[0]) != "property"
+
     def test_batch_create_and_update(self, tools, board_copy):
         """One call creates a new property and updates an existing one."""
         result = _run(
