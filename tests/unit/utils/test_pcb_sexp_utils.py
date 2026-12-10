@@ -96,11 +96,35 @@ def test_load_pcb_rejects_gbk_with_guidance(tmp_path: Path) -> None:
 _BOARD_WITH_TEXT = (
     Path(__file__).resolve().parents[1] / "tools" / "fixtures" / "test_board_with_text.kicad_pcb"
 )
+_TESTS_ROOT = Path(__file__).resolve().parents[2]
+_KICAD_PCB_FIXTURES = sorted(_TESTS_ROOT.rglob("*.kicad_pcb"))
+
+# Local copy of the pre-fix element list and algorithm: the oracle must not
+# depend on the module under test.
+_PRE_FIX_NEWLINE_ELEMENTS = [
+    "footprint",
+    "net",
+    "segment",
+    "via",
+    "zone",
+    "gr_line",
+    "gr_arc",
+    "gr_text",
+    "gr_rect",
+    "gr_circle",
+    "gr_curve",
+    "arc",
+    "generated",
+    "embedded_fonts",
+    "layers",
+    "setup",
+    "general",
+]
 
 
 def _pre_fix_serialize(data: list) -> str:
     text = sexpdata.dumps(data)
-    for elname in pcb_sexp_utils._NEWLINE_ELEMENTS:
+    for elname in _PRE_FIX_NEWLINE_ELEMENTS:
         text = re.sub(r"\(\s*" + elname + r"\b", f"\n({elname}", text)
     return text
 
@@ -130,10 +154,18 @@ def test_save_pcb_round_trips_element_names_in_text(tmp_path: Path) -> None:
     assert "\n(gr_text " in path.read_text(encoding="utf-8")
 
 
-def test_serialize_unchanged_for_real_board() -> None:
-    data = load_pcb(str(_BOARD_WITH_TEXT))
+@pytest.mark.parametrize(
+    "board",
+    _KICAD_PCB_FIXTURES,
+    ids=[str(path.relative_to(_TESTS_ROOT)) for path in _KICAD_PCB_FIXTURES],
+)
+def test_serialize_unchanged_for_real_board(board: Path) -> None:
+    data = load_pcb(str(board))
+    serialized = pcb_sexp_utils._serialize(data)
 
-    assert pcb_sexp_utils._serialize(data) == _pre_fix_serialize(data)
+    assert serialized == _pre_fix_serialize(data)
+    # Reparse-then-serialise is idempotent.
+    assert pcb_sexp_utils._serialize(sexpdata.loads(serialized)) == serialized
 
 
 def test_save_is_idempotent_for_real_board(tmp_path: Path) -> None:

@@ -884,3 +884,78 @@ def test_update_refuses_stored_subminimum_silk_thickness(tools, tmp_path):
     accepted = _run(tools["pcb_update_text"](pcb_path=str(board), uuid="u-auto", text="Y"))
     assert "error" not in accepted
     assert _item(tools, str(board), "u-auto")["text"] == "Y"
+
+
+def test_update_layer_move_preserves_mirror_when_omitted(tools, board_copy):
+    front = _run(
+        tools["pcb_add_text"](pcb_path=board_copy, text="FRONT", layer="F.SilkS", x=10, y=10)
+    )
+    assert _item(tools, board_copy, front["uuid"])["mirror"] is False
+
+    moved = _run(tools["pcb_update_text"](pcb_path=board_copy, uuid=front["uuid"], layer="B.SilkS"))
+    assert "mirror" not in moved["updated"]
+    assert _item(tools, board_copy, front["uuid"])["mirror"] is False
+
+    back = _run(
+        tools["pcb_add_text"](pcb_path=board_copy, text="BACK", layer="B.SilkS", x=20, y=10)
+    )
+    assert _item(tools, board_copy, back["uuid"])["mirror"] is True
+
+    moved_back = _run(
+        tools["pcb_update_text"](pcb_path=board_copy, uuid=back["uuid"], layer="F.SilkS")
+    )
+    assert "mirror" not in moved_back["updated"]
+    assert _item(tools, board_copy, back["uuid"])["mirror"] is True
+
+    # An explicit mirror wins over the preserved value, both ways.
+    explicit_on = _run(
+        tools["pcb_update_text"](
+            pcb_path=board_copy, uuid=front["uuid"], layer="B.SilkS", mirror=True
+        )
+    )
+    assert explicit_on["updated"]["mirror"] is True
+    assert _item(tools, board_copy, front["uuid"])["mirror"] is True
+
+    explicit_off = _run(
+        tools["pcb_update_text"](pcb_path=board_copy, uuid=front["uuid"], mirror=False)
+    )
+    assert explicit_off["updated"]["mirror"] is False
+    assert _item(tools, board_copy, front["uuid"])["mirror"] is False
+
+
+def test_update_with_unchanged_values_writes_nothing(tools, board_copy):
+    added = _run(
+        tools["pcb_add_text"](pcb_path=board_copy, text="NOOP", layer="F.SilkS", x=10, y=10)
+    )
+    backup = board_copy + ".bak"
+    assert os.path.exists(backup)
+    os.remove(backup)  # start from a state with no backup present
+
+    before_bytes = open(board_copy, "rb").read()
+    before_mtime = os.stat(board_copy).st_mtime_ns
+
+    result = _run(
+        tools["pcb_update_text"](
+            pcb_path=board_copy,
+            uuid=added["uuid"],
+            text="NOOP",
+            layer="F.SilkS",
+            x=10,
+            y=10,
+            rotation=0,
+            size=(1.0, 1.0),
+            thickness=0.15,
+            bold=False,
+            italic=False,
+            justify="center",
+            mirror=False,
+            locked=False,
+        )
+    )
+
+    assert "error" not in result
+    assert result["updated"] == {}
+    assert result["backup_path"] is None
+    assert open(board_copy, "rb").read() == before_bytes
+    assert os.stat(board_copy).st_mtime_ns == before_mtime
+    assert not os.path.exists(backup)

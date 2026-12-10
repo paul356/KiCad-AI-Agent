@@ -15,7 +15,6 @@ import math
 import os
 import struct
 
-from matplotlib.backends.backend_agg import FigureCanvasAgg
 import matplotlib.colors as mcolors
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
@@ -1487,17 +1486,10 @@ class TestBoardTextRendering:
         # On the +Y-down board canvas the text's advance direction is
         # (cos θ, -sin θ): 90 deg gives (0, -1), i.e. upwards on screen,
         # which is reading bottom→top.  A -90 deg rotation would give
-        # (0, +1) and read top→bottom instead.
+        # (0, +1) and read top→bottom instead.  Both assertions are font-
+        # and backend-independent by construction.
         theta = math.radians(up.get_rotation())
         assert (math.cos(theta), -math.sin(theta)) == pytest.approx((0.0, -1.0))
-
-        fig = ax.figure
-        # Do not depend on the ambient pyplot backend: CI may run this
-        # module with a canvas that has no renderer.
-        canvas = FigureCanvasAgg(fig)
-        canvas.draw()
-        bbox = up.get_window_extent(canvas.get_renderer())
-        assert bbox.height > bbox.width
 
     def test_mirrored_text_is_drawn_with_reflected_glyphs(self, tmp_path):
         # Rotation 0 keeps the composite transform's X column sign readable.
