@@ -12,9 +12,11 @@ PCB coordinate convention (all tools here):
 All mutation tools create a ``.kicad_pcb.bak`` backup before writing.
 """
 
+import copy
 import logging
 import math
 from typing import Any
+import uuid
 
 from fastmcp import Context, FastMCP
 import sexpdata
@@ -28,6 +30,7 @@ from kcaa.utils.pcb_board_utils import (
 )
 from kcaa.utils.pcb_footprint_utils import (
     _fp_property_is_hidden,
+    _set_fp_property_hidden,
     find_footprint,
     find_fp_text_field,
     fp_world_to_local,
@@ -220,6 +223,49 @@ def _apply_text_rotation(node: list[Any], rotation: float) -> None:
         while len(at) < 3:
             at.append(0)
         at.append(normalize_number(rotation))
+
+
+def _create_fp_property(fp_node: list[Any], name: str, value: str) -> bool:
+    """Append a new property to a footprint, cloned from its ``Value`` node.
+
+    KiCad accepts a ``(property ...)`` node as a direct child of the
+    footprint, so the new entry is appended there — never nested inside an
+    existing property.  Cloning ``Value`` (which every footprint carries)
+    gives it the same ``at``/``layer``/``effects`` shape as a
+    KiCad-authored field; the clone is renamed, gets *value*, a fresh uuid,
+    and the ``(hide yes)`` marker KiCad writes for user fields (only
+    Reference and Value are visible on the canvas).
+
+    :returns: True if the property was added; False if the footprint has no
+        ``Value`` node to clone.
+    """
+    template = next(
+        (
+            sub
+            for sub in fp_node
+            if isinstance(sub, list)
+            and len(sub) >= 3
+            and _sym(sub[0]) == "property"
+            and _sym(sub[1]) == "Value"
+        ),
+        None,
+    )
+    if template is None:
+        return False
+
+    new_prop = copy.deepcopy(template)
+    new_prop[1] = name
+    new_prop[2] = value
+    fresh_uuid = str(uuid.uuid4())
+    for sub in new_prop:
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "uuid":
+            sub[1] = fresh_uuid
+            break
+    else:
+        new_prop.append([sexpdata.Symbol("uuid"), fresh_uuid])
+    _set_fp_property_hidden(new_prop)
+    fp_node.append(new_prop)
+    return True
 
 
 def register_pcb_edit_tools(mcp: FastMCP) -> None:
@@ -493,18 +539,26 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
         items: list[dict[str, Any]],
         ctx: Context | None,
     ) -> dict[str, Any]:
-        """Update a property on footprints of the PCB board.
+        """Create or update a property on footprints of the PCB board.
 
         Common property names: ``Reference``, ``Value``, ``Datasheet``,
-        ``Description``.  Custom user fields are also supported.
+        ``Description``.  Custom user fields (for example ``LCSC Part #``)
+        are created when absent: the new ``(property ...)`` node is cloned
+        from the footprint's own ``Value`` property, given a fresh uuid,
+        marked hidden like KiCad's other user fields, and appended as a
+        direct child of the footprint.  Existing properties are updated
+        in place and keep their current visibility.
+
+        Note the parameter naming difference between the two sibling
+        property tools: this tool takes the new text as ``value``, while
+        ``set_symbol_property`` (schematic) takes ``property_value``.
 
         Each item in *items* carries its own property and value
         (``{"reference": ..., "property_name": ..., "value": ...}``).
         All items are processed in one parse + one save (single ``.bak``).
-        Partial-apply: a footprint that cannot be found or lacks the
-        property keeps its own error in ``results`` while the remaining
-        footprints are still applied and saved.  Empty, duplicate, or
-        malformed items are rejected up front.
+        Partial-apply: a footprint that cannot be found keeps its own error
+        in ``results`` while the remaining footprints are still applied and
+        saved.  Empty, duplicate, or malformed items are rejected up front.
 
         A .kicad_pcb.bak backup is created before writing.
 
@@ -518,7 +572,10 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
 
         Returns:
             dict with: results (per-footprint {reference, property_name,
-            previous_value, new_value} or {reference, error}),
+            previous_value, new_value, created} or {reference, error};
+            ``created`` is True when the property did not exist and was
+            added, False when an existing property was updated;
+            ``previous_value`` is None for a created property),
             success (all applied), count, applied_count, failure_count,
             backup_path, pcb_path.
         """
@@ -556,17 +613,19 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
                 return {"error": str(exc), "reference": ref}
 
             old_value = get_fp_property(fp, name)
-            if old_value is None:
-                return {
-                    "error": (
-                        f"Property '{name}' not found on footprint '{ref}'. "
-                        f"Use get_footprint to see available properties."
-                    ),
-                    "reference": ref,
-                }
-
-            updated = set_fp_property(fp, name, val)
-            if not updated:
+            created = old_value is None
+            if created:
+                # A later round may thread a create-missing flag through here;
+                # the decision is isolated to this branch.
+                if not _create_fp_property(fp, name, val):
+                    return {
+                        "error": (
+                            f"Footprint '{ref}' has no Value property to clone "
+                            f"when creating '{name}'."
+                        ),
+                        "reference": ref,
+                    }
+            elif not set_fp_property(fp, name, val):
                 return {
                     "error": f"Failed to update property '{name}' on '{ref}'.",
                     "reference": ref,
@@ -578,6 +637,7 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
                 "property_name": name,
                 "previous_value": old_value,
                 "new_value": val,
+                "created": created,
             }
 
         results: list[dict[str, Any]] = []
