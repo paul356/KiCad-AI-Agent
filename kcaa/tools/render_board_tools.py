@@ -113,15 +113,25 @@ def _node_coord(node: list, name: str) -> tuple[float, float] | None:
     return None
 
 
-def _arc_points(start: tuple, mid: tuple, end: tuple, n: int = 32) -> list[tuple[float, float]]:
-    """Sample a KiCad ``gr_arc`` (start/mid/end convention) as points."""
+def _arc_geometry(
+    start: tuple, mid: tuple, end: tuple
+) -> tuple[float, float, float, float, float] | None:
+    """Circumcentre, radius, start azimuth and signed sweep of a 3-point arc.
+
+    Returns ``(ux, uy, r, a1, sweep)``: ``a1`` is the azimuth of ``start``
+    about the circumcentre and ``sweep`` the signed sweep to ``end`` —
+    positive counter-clockwise, negative clockwise.  The sign is decided by
+    the side of the ``start``→``end`` chord that ``mid`` falls on, so a
+    clockwise fillet is not mistaken for its ``2pi - sweep`` complement.
+    ``None`` for collinear input (no circumcircle).
+    """
     x1, y1 = start
     x2, y2 = mid
     x3, y3 = end
     # Circumcenter of the three points.
     d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
     if abs(d) < 1e-12:
-        return [start, end]
+        return None
     ux = (
         (x1 * x1 + y1 * y1) * (y2 - y3)
         + (x2 * x2 + y2 * y2) * (y3 - y1)
@@ -133,20 +143,32 @@ def _arc_points(start: tuple, mid: tuple, end: tuple, n: int = 32) -> list[tuple
         + (x3 * x3 + y3 * y3) * (x2 - x1)
     ) / d
 
-    def ang(px, py):
-        return math.atan2(py - uy, px - ux)
-
-    a1 = ang(x1, y1)
-    am = ang(x2, y2)
-    a2 = ang(x3, y3)
-    # Choose direction so the arc passes through mid.
-    span = (a2 - a1) % (2 * math.pi)
-    mid_off = (am - a1) % (2 * math.pi)
-    if mid_off > span or abs(span) < 1e-9:
-        span = span - 2 * math.pi
     r = math.hypot(x1 - ux, y1 - uy)
+    a1 = math.atan2(y1 - uy, x1 - ux)
+    am = math.atan2(y2 - uy, x2 - ux)
+    a2 = math.atan2(y3 - uy, x3 - ux)
+    # Lift the end and mid azimuths into [a1, a1 + 2pi): the counter-clockwise
+    # sweep runs from a1, so everything else is measured against it.
+    while a2 < a1:
+        a2 += 2 * math.pi
+    while am < a1:
+        am += 2 * math.pi
+    sweep = a2 - a1
+    if am - a1 > sweep or abs(sweep) < 1e-9:
+        # mid sits off the counter-clockwise sweep (or start == end): run
+        # clockwise by the complement of the counter-clockwise sweep.
+        sweep -= 2 * math.pi
+    return ux, uy, r, a1, sweep
+
+
+def _arc_points(start: tuple, mid: tuple, end: tuple, n: int = 32) -> list[tuple[float, float]]:
+    """Sample a KiCad ``gr_arc`` (start/mid/end convention) as points."""
+    geom = _arc_geometry(start, mid, end)
+    if geom is None:
+        return [start, end]
+    ux, uy, r, a1, sweep = geom
     return [
-        (ux + r * math.cos(a1 + span * k / n), uy + r * math.sin(a1 + span * k / n))
+        (ux + r * math.cos(a1 + sweep * k / n), uy + r * math.sin(a1 + sweep * k / n))
         for k in range(n + 1)
     ]
 
@@ -1099,34 +1121,13 @@ def _draw_arc(ax, entry: dict, color: str, lw: float, alpha: float, zorder: int)
     s, m, e = entry.get("start"), entry.get("mid"), entry.get("end")
     if s is None or m is None or e is None:
         return
-    (x1, y1), (x2, y2), (x3, y3) = s, m, e
-    d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-    if abs(d) < 1e-12:
+    geom = _arc_geometry(s, m, e)
+    if geom is None:
         ax.plot([s[0], e[0]], [s[1], e[1]], color=color, linewidth=lw, alpha=alpha, zorder=zorder)
         return
-    ux = (
-        (x1 * x1 + y1 * y1) * (y2 - y3)
-        + (x2 * x2 + y2 * y2) * (y3 - y1)
-        + (x3 * x3 + y3 * y3) * (y1 - y2)
-    ) / d
-    uy = (
-        (x1 * x1 + y1 * y1) * (x3 - x2)
-        + (x2 * x2 + y2 * y2) * (x1 - x3)
-        + (x3 * x3 + y3 * y3) * (x2 - x1)
-    ) / d
-    r = math.hypot(x1 - ux, y1 - uy)
-    t1 = math.atan2(y1 - uy, x1 - ux)
-    t2 = math.atan2(y3 - uy, x3 - ux)
-    tm = math.atan2(y2 - uy, x2 - ux)
-    # Sweep so the arc passes through mid.
-    while tm < t1:
-        tm += 2 * math.pi
-    while t2 < t1:
-        t2 += 2 * math.pi
-    if tm > t2:
-        t2 = tm
-    n = max(8, int(abs(t2 - t1) / (math.pi / 90)))
-    ts = [t1 + (t2 - t1) * i / n for i in range(n + 1)]
+    ux, uy, r, t1, sweep = geom
+    n = max(8, int(abs(sweep) / (math.pi / 90)))
+    ts = [t1 + sweep * i / n for i in range(n + 1)]
     pts = [(ux + r * math.cos(t), uy + r * math.sin(t)) for t in ts]
     ax.plot(
         [p[0] for p in pts],
