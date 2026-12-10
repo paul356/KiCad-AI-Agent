@@ -33,9 +33,9 @@ _NEWLINE_ELEMENTS = [
     "general",
 ]
 
-# A double-quoted string with backslash escapes, as emitted by sexpdata.
-# The outer group keeps the strings in ``re.split`` output.
-_QUOTED_STRING_RE = re.compile(r'("(?:[^"\\]|\\.)*")')
+# Characters the reflow scanner must stop at: quoted strings, escapes and
+# element openings.
+_SCAN_RE = re.compile(r'["\\()]')
 
 # ``(`` + optional whitespace + one of the readability element names.
 _REFLOW_RE = re.compile(
@@ -83,13 +83,53 @@ def _serialize(data: list[Any]) -> str:
     before top-level PCB elements so the file remains readable (same
     technique used by skip's writeTree).
 
-    The reflow only touches text outside double-quoted strings: a string
-    literal such as ``"see (gr_line …) here"`` must survive verbatim, so
-    the dump is split on quoted strings and only the gaps are rewritten.
-    Output is unchanged whenever no string contains an element name.
+    The reflow is a small scanner, not a blind regex: it copies quoted
+    strings verbatim (honouring backslash escapes) and only rewrites text
+    outside them.  Backslash-escaped characters outside strings cover
+    bare atoms that sexpdata quotes (e.g. a symbol containing ``\"``), so
+    a ``"`` there never opens a string.  Output is unchanged whenever no
+    string contains an element name.
     """
     text = sexpdata.dumps(data)
-    parts = _QUOTED_STRING_RE.split(text)
-    for index in range(0, len(parts), 2):
-        parts[index] = _REFLOW_RE.sub(r"\n(\1", parts[index])
-    return "".join(parts)
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        special = _SCAN_RE.search(text, index)
+        if special is None:
+            out.append(text[index:])
+            break
+        start = special.start()
+        if start > index:
+            out.append(text[index:start])
+        index = start
+        char = text[index]
+        if char == "\\":
+            # Escaped character in a bare atom; copy the pair verbatim.
+            out.append(text[index : index + 2])
+            index += 2
+        elif char == '"':
+            # Copy the whole quoted string, skipping escaped characters.
+            end = index + 1
+            while end < length:
+                if text[end] == "\\":
+                    end += 2
+                    continue
+                if text[end] == '"':
+                    end += 1
+                    break
+                end += 1
+            out.append(text[index:end])
+            index = end
+        elif char == "(":
+            element = _REFLOW_RE.match(text, index)
+            if element is not None:
+                out.append("\n(" + element.group(1))
+                index = element.end()
+            else:
+                out.append("(")
+                index += 1
+        else:  # ")" — never a reflow start, copy as-is
+            out.append(char)
+            index += 1
+    return "".join(out)

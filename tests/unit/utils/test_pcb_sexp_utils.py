@@ -145,3 +145,36 @@ def test_save_is_idempotent_for_real_board(tmp_path: Path) -> None:
     save_pcb(str(second), load_pcb(str(first)))
 
     assert second.read_bytes() == first.read_bytes()
+
+
+def test_serialize_handles_escaped_quote_inside_bare_atom() -> None:
+    """A quoted-away ``"`` in a bare atom must not open a string.
+
+    sexpdata emits a symbol containing a quote as ``a\\"b`` without
+    delimiters.  A split-on-strings reflow would pair that escape with the
+    next real delimiter and corrupt the following literal.
+    """
+    data = [
+        sexpdata.Symbol("kicad_pcb"),
+        [sexpdata.Symbol("foo"), sexpdata.Symbol('a"b')],
+        [sexpdata.Symbol("gr_text"), "keep (net 3) literal"],
+    ]
+
+    out = pcb_sexp_utils._serialize(data)
+
+    parsed = sexpdata.loads(out)
+    assert parsed[2][1] == "keep (net 3) literal"
+    assert out.count("\n") == 1  # only the top-level gr_text reflow
+
+
+def test_save_pcb_round_trips_escaped_quote_in_bare_atom(tmp_path: Path) -> None:
+    data = [
+        sexpdata.Symbol("kicad_pcb"),
+        [sexpdata.Symbol("foo"), sexpdata.Symbol('a"b')],
+        [sexpdata.Symbol("gr_text"), "keep (net 3) literal"],
+    ]
+    path = tmp_path / "board.kicad_pcb"
+
+    save_pcb(str(path), data)
+
+    assert load_pcb(str(path))[2][1] == "keep (net 3) literal"
