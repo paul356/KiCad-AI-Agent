@@ -2,10 +2,11 @@
 Self-contained PCB board renderer (no kicad-cli dependency).
 
 Renders a composite image of a KiCad board with the KiCad default theme
-(dark background): courtyards, copper layers, board edge, silkscreen text,
-pad labels (``ref.number``, default on for VLM-facing renders, with
-collision avoidance in dense areas), and — when requested — the green
-ratsnest of user-specified pads that are not yet routed.
+(dark background): courtyards, copper layers, board edge, silkscreen text
+(footprint fields and board-level ``gr_text``), pad labels (``ref.number``,
+default on for VLM-facing renders, with collision avoidance in dense
+areas), and — when requested — the green ratsnest of user-specified pads
+that are not yet routed.
 
 Renders can be restricted to a board-coordinate ``region`` (mm) and can
 report machine-usable pad coordinates alongside the image.
@@ -27,13 +28,17 @@ import matplotlib
 matplotlib.use("Agg")
 from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
+from matplotlib.font_manager import FontProperties  # noqa: E402
 import matplotlib.patches as mpatches  # noqa: E402
 import matplotlib.patheffects as mpatheffects  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.textpath import TextPath  # noqa: E402
+from matplotlib.transforms import Affine2D  # noqa: E402
 
 from kcaa.tools.render_lock import render_locked
 from kcaa.utils.config import model_supports_vision
 from kcaa.utils.pcb_sexp_utils import load_pcb
+from kcaa.utils.pcb_text_utils import LINE_PITCH_FACTOR, canonical_layer, is_text_layer
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 # KiCad default theme approximations (same palette as scripts/vlm_route_feedback.py).
@@ -693,6 +698,70 @@ def _parse_text(
     }
 
 
+def _parse_board_text(node: list) -> dict | None:
+    """Parse a top-level ``gr_text`` into a board-level text entry.
+
+    Only layers accepted by the PCB text tools are reported; copper or
+    Edge.Cuts text is not silkscreen and stays out of the render.
+    """
+    layer = _layer_of(node)
+    if layer is None or not is_text_layer(layer):
+        return None
+    at = _node_coord(node, "at")
+    if at is None:
+        return None
+    label = str(node[1]) if len(node) > 1 and isinstance(node[1], str) else ""
+
+    rot = 0.0
+    size = 1.0
+    bold = False
+    italic = False
+    flags: list[str] = []
+    for sub in node:
+        if not isinstance(sub, list) or not sub:
+            continue
+        key = _sym(sub[0])
+        if key == "at" and len(sub) >= 4:
+            try:
+                rot = float(sub[3])
+            except (TypeError, ValueError):
+                pass
+        elif key == "effects":
+            for effect in sub[1:]:
+                if not isinstance(effect, list) or not effect:
+                    continue
+                effect_key = _sym(effect[0])
+                if effect_key == "font":
+                    for f in effect[1:]:
+                        if isinstance(f, list) and f and _sym(f[0]) == "size":
+                            try:
+                                size = float(f[1])
+                            except (TypeError, ValueError, IndexError):
+                                pass
+                        elif isinstance(f, str):
+                            token = _sym(f)
+                            if token == "bold":  # nosec B105 — font style token
+                                bold = True
+                            elif token == "italic":  # nosec B105 — font style token
+                                italic = True
+                elif effect_key == "justify":
+                    flags = [_sym(value) for value in effect[1:]]
+
+    return {
+        "kind": "text",
+        "text_kind": "board",
+        "label": label,
+        "at": at,
+        "rot": rot % 360.0,
+        "size": size,
+        "bold": bold,
+        "italic": italic,
+        "layer": layer,
+        "justify": [flag for flag in flags if flag != "mirror"],
+        "mirror": "mirror" in flags,
+    }
+
+
 def _parse_shape(shape: list, fp: tuple[float, float, float]) -> dict | None:
     kind = _sym(shape[0])
     if kind not in (
@@ -819,6 +888,12 @@ def parse_board(pcb_path: str) -> BoardData:
                     t = _parse_text(sub, fp_at, ref, value)
                     if t is not None:
                         board.texts.append(t)
+            continue
+
+        if kind == "gr_text":
+            board_text = _parse_board_text(node)
+            if board_text is not None:
+                board.texts.append(board_text)
             continue
 
         if kind == "segment":
@@ -1364,6 +1439,146 @@ def _bbox_overlaps(
     return a[0] - gap < b[2] and a[2] + gap > b[0] and a[1] - gap < b[3] and a[3] + gap > b[1]
 
 
+def _board_text_alignment(item: dict) -> tuple[str, str]:
+    """Map KiCad justify flags to matplotlib ``ha``/``va`` values."""
+    flags = item.get("justify") or []
+    if "left" in flags:
+        ha = "left"
+    elif "right" in flags:
+        ha = "right"
+    else:
+        ha = "center"
+    if "top" in flags:
+        va = "top"
+    elif "bottom" in flags:
+        va = "bottom"
+    else:
+        va = "center"
+    return ha, va
+
+
+def _draw_mirrored_text(
+    ax: Any,
+    item: dict,
+    ha: str,
+    va: str,
+    weight: str,
+    style: str,
+) -> list[Any]:
+    """Draw a board text with horizontally mirrored glyphs.
+
+    Matplotlib text cannot reflect glyphs, so each line is converted to a
+    :class:`~matplotlib.textpath.TextPath` and placed with an affine that
+    flips its local X axis before rotating by the file angle (CCW-positive
+    on screen) and translating to the anchor.
+    """
+    mm_per_pt = 1.0 / _PT_PER_MM
+    size_pt = item["size"] * _PT_PER_MM
+    pitch_pt = LINE_PITCH_FACTOR * size_pt
+    prop = FontProperties(weight=weight, style=style)
+
+    entries: list[tuple[Any, Any, float]] = []
+    for index, line in enumerate(str(item["label"]).split("\n")):
+        if not line:
+            # Empty lines advance the cursor but have no glyphs; TextPath
+            # rejects an empty string in this matplotlib version.
+            continue
+        path = TextPath((0.0, 0.0), line, size=size_pt, prop=prop)
+        entries.append((path, path.get_extents(), -index * pitch_pt))
+    if not entries:
+        return []
+
+    x0 = min(b.x0 for _, b, _ in entries)
+    x1 = max(b.x1 for _, b, _ in entries)
+    y0 = min(b.y0 + dy for _, b, dy in entries)
+    y1 = max(b.y1 + dy for _, b, dy in entries)
+    if ha == "left":
+        dx = -x0
+    elif ha == "right":
+        dx = -x1
+    else:
+        dx = -(x0 + x1) / 2.0
+    if va == "top":
+        dy0 = -y1
+    elif va == "bottom":
+        dy0 = -y0
+    else:
+        dy0 = -(y0 + y1) / 2.0
+
+    rotation = item["rot"]
+    x, y = item["at"]
+    patches: list[Any] = []
+    for path, _bbox, line_dy in entries:
+        transform = (
+            Affine2D()
+            .translate(dx, dy0 + line_dy)
+            # points -> mm and local Y-up -> board Y-down
+            .scale(mm_per_pt, -mm_per_pt)
+            # mirror the glyphs horizontally
+            .scale(-1.0, 1.0)
+            # the file angle is CCW on screen; matplotlib's rotate_deg is
+            # CCW in its Y-up space, so negate it in this Y-down frame
+            .rotate_deg(-rotation)
+            .translate(x, y)
+        )
+        patch = mpatches.PathPatch(
+            path,
+            transform=transform + ax.transData,
+            facecolor=_SILK_COLOR,
+            edgecolor="none",
+            alpha=_SILK_ALPHA,
+            zorder=_Z_SILK,
+        )
+        ax.add_patch(patch)
+        patches.append(patch)
+    return patches
+
+
+def _draw_board_text(ax: Any, item: dict) -> Any:
+    """Draw one board-level ``gr_text`` item in the silk pass."""
+    ha, va = _board_text_alignment(item)
+    weight = "bold" if item.get("bold") else "normal"
+    style = "italic" if item.get("italic") else "normal"
+    if item.get("mirror"):
+        return _draw_mirrored_text(ax, item, ha, va, weight, style)
+
+    return ax.text(
+        item["at"][0],
+        item["at"][1],
+        item["label"],
+        rotation=item["rot"],
+        rotation_mode="anchor",
+        fontsize=item["size"] * _PT_PER_MM,
+        color=_SILK_COLOR,
+        alpha=_SILK_ALPHA,
+        ha=ha,
+        va=va,
+        multialignment=ha,
+        fontweight=weight,
+        fontstyle=style,
+        linespacing=LINE_PITCH_FACTOR,
+        zorder=_Z_SILK,
+    )
+
+
+def _board_text_visible(text_layer: str, requested_layer: str | None) -> bool:
+    """Whether a board text item belongs in a render of *requested_layer*.
+
+    A full render keeps everything.  A copper render keeps that side's
+    silkscreen as reference — the same rule the footprint silk text below
+    uses — while silk, fab and user-layer renders show exactly their own
+    layer (``User.Drawings``/``Dwgs.User`` resolve to the same layer).
+    """
+    if requested_layer is None:
+        return True
+    text_layer = canonical_layer(text_layer)
+    requested = canonical_layer(requested_layer)
+    if requested.endswith(".Cu"):
+        side = requested.split(".")[0]
+        return _is_silk(text_layer) and text_layer.startswith(side + ".")
+    return text_layer == requested
+
+
 def _draw_board_layers(
     ax: Any,
     board: BoardData,
@@ -1522,7 +1737,15 @@ def _draw_board_layers(
         _draw_shape(ax, e, _layer_color("Edge.Cuts"), 1.0, 1.0, _Z_EDGE)
 
     # 6. Silkscreen text (top of the visual stack), only on its own side.
+    # Board-level gr_text follows _board_text_visible: copper renders keep
+    # that side's silk as reference; silk/fab/user renders show only their
+    # own layer so fab text cannot leak into a silkscreen export.
     for t in board.texts:
+        if t.get("text_kind") == "board":
+            if not _board_text_visible(t["layer"], layer):
+                continue
+            _draw_board_text(ax, t)
+            continue
         if layer is not None and t["layer"].split(".")[0] != layer.split(".")[0]:
             continue
         ax.text(

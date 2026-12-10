@@ -302,6 +302,25 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
+    "pcb_add_text": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_list_text": ToolPolicy(kind="query"),
+    "pcb_update_text": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_delete_text": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
     "get_footprint_bbox": ToolPolicy(kind="query"),
     "get_board_bounding_box": ToolPolicy(kind="query"),
     "align_footprints": ToolPolicy(

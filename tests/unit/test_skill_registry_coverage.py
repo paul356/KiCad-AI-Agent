@@ -43,7 +43,7 @@ def test_every_declared_tool_exists_in_registry():
 
 
 def test_author_declared_length_for_known_skills():
-    """All twelve shipped skill files carry a non-empty ``tools:`` field."""
+    """All shipped skill files carry a non-empty ``tools:`` field."""
     names = []
     for path in sorted(_SKILLS_DIR.glob("*.md")):
         meta = llm_client._parse_skill_front_matter(path.read_text(encoding="utf-8"))
