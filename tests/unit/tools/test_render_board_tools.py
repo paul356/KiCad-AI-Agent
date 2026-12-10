@@ -32,6 +32,7 @@ from kcaa.tools.render_board_tools import (  # noqa: E402
     BoardData,
     _board_outline,
     _bounds,
+    _draw_arc,
     _draw_board_layers,
     _draw_shape,
     _new_board_figure,
@@ -1192,3 +1193,236 @@ def test_net_exclusion_helper_stays_in_sync():
     assert _net_exclusion_helper_dump(_render_module) == _net_exclusion_helper_dump(
         _pcb_query_module
     )
+
+
+# --- #401: gr_arc sweep direction -------------------------------------------
+# A KiCad arc carries start/mid/end; the mid point alone decides whether the
+# arc runs counter-clockwise or clockwise.  The drawing path used to normalise
+# the end azimuth into [t1, t1 + 2pi) and stretch it to mid, which can only
+# express counter-clockwise sweeps, so a clockwise 90 deg fillet was drawn as
+# its 315 deg complement and stopped at mid.  The tests below pin the direction
+# against literal sweep angles, not against the code under test.
+
+
+class _RecordingAxes:
+    """Minimal Axes stand-in that records every plotted polyline."""
+
+    def __init__(self) -> None:
+        self.lines: list[tuple[list[float], list[float]]] = []
+
+    def plot(self, xs, ys, **kwargs) -> None:
+        self.lines.append((list(xs), list(ys)))
+
+
+def _plotted_arc(entry: dict) -> list[tuple[float, float]]:
+    ax = _RecordingAxes()
+    _draw_arc(ax, entry, "green", 1.0, 1.0, 1)
+    assert len(ax.lines) == 1, f"expected one polyline, got {len(ax.lines)}"
+    xs, ys = ax.lines[0]
+    return list(zip(xs, ys))
+
+
+def _signed_sweep_deg(pts: list[tuple[float, float]], center: tuple[float, float]) -> float:
+    """Total signed angular travel of a sampled arc about ``center``.
+
+    Positive is counter-clockwise.  Each step is wrapped into (-180, 180] so
+    the sum is the real accumulated sweep rather than a net displacement.
+    """
+    cx, cy = center
+    prev = math.atan2(pts[0][1] - cy, pts[0][0] - cx)
+    total = 0.0
+    for x, y in pts[1:]:
+        cur = math.atan2(y - cy, x - cx)
+        step = cur - prev
+        while step > math.pi:
+            step -= 2 * math.pi
+        while step < -math.pi:
+            step += 2 * math.pi
+        total += step
+        prev = cur
+    return math.degrees(total)
+
+
+def _circle_point(center: tuple[float, float], radius: float, deg: float) -> tuple[float, float]:
+    a = math.radians(deg)
+    return (center[0] + radius * math.cos(a), center[1] + radius * math.sin(a))
+
+
+def _arc_triplet(
+    center: tuple[float, float], radius: float, start_deg: float, mid_deg: float, end_deg: float
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
+    return (
+        _circle_point(center, radius, start_deg),
+        _circle_point(center, radius, mid_deg),
+        _circle_point(center, radius, end_deg),
+    )
+
+
+def _min_distance(pt: tuple[float, float], pts: list[tuple[float, float]]) -> float:
+    return min(math.hypot(pt[0] - x, pt[1] - y) for x, y in pts)
+
+
+def test_draw_arc_clockwise_quarter_sweeps_90_degrees():
+    """#401: an R1 clockwise corner fillet renders as 90 deg, not 315 deg."""
+    start = (100.33, 11.16)
+    mid = (100.037107, 10.452893)
+    end = (99.33, 10.16)
+    center = (99.33, 11.16)
+
+    pts = _plotted_arc({"start": start, "mid": mid, "end": end})
+
+    # n = max(8, int((pi/2) / (pi/90))) = 45, so 46 sampled points.
+    assert len(pts) == 46
+    assert math.isclose(pts[0][0], start[0], abs_tol=1e-9)
+    assert math.isclose(pts[0][1], start[1], abs_tol=1e-9)
+    assert math.isclose(pts[-1][0], end[0], abs_tol=1e-9)
+    assert math.isclose(pts[-1][1], end[1], abs_tol=1e-9)
+    sweep = _signed_sweep_deg(pts, center)
+    assert math.isclose(sweep, -90.0, abs_tol=0.5), f"swept {sweep:.3f} deg, expected -90"
+
+
+def _pre_fix_draw_arc_points(
+    start: tuple[float, float],
+    mid: tuple[float, float],
+    end: tuple[float, float],
+) -> list[tuple[float, float]]:
+    """Sampling arithmetic of ``_draw_arc`` at commit 2c6bae8 — the oracle.
+
+    Frozen on purpose.  It normalises the end azimuth into [t1, t1 + 2pi)
+    and stretches it to mid, which is only correct where mid already lies on
+    the counter-clockwise sweep; it exists solely to prove that
+    counter-clockwise output is unchanged bit-for-bit.
+    """
+    (x1, y1), (x2, y2), (x3, y3) = start, mid, end
+    d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-12:
+        return [start, end]
+    ux = (
+        (x1 * x1 + y1 * y1) * (y2 - y3)
+        + (x2 * x2 + y2 * y2) * (y3 - y1)
+        + (x3 * x3 + y3 * y3) * (y1 - y2)
+    ) / d
+    uy = (
+        (x1 * x1 + y1 * y1) * (x3 - x2)
+        + (x2 * x2 + y2 * y2) * (x1 - x3)
+        + (x3 * x3 + y3 * y3) * (x2 - x1)
+    ) / d
+    r = math.hypot(x1 - ux, y1 - uy)
+    t1 = math.atan2(y1 - uy, x1 - ux)
+    t2 = math.atan2(y3 - uy, x3 - ux)
+    tm = math.atan2(y2 - uy, x2 - ux)
+    while tm < t1:
+        tm += 2 * math.pi
+    while t2 < t1:
+        t2 += 2 * math.pi
+    if tm > t2:
+        t2 = tm
+    n = max(8, int(abs(t2 - t1) / (math.pi / 90)))
+    ts = [t1 + (t2 - t1) * i / n for i in range(n + 1)]
+    return [(ux + r * math.cos(t), uy + r * math.sin(t)) for t in ts]
+
+
+_CCW_ARCS = [
+    # 90 deg, from -90 to 0.
+    _arc_triplet((0.0, 0.0), 10.0, -90.0, -45.0, 0.0),
+    # 45 deg, from 0 to 45.
+    _arc_triplet((0.0, 0.0), 10.0, 0.0, 22.5, 45.0),
+    # 30 deg whose start is not at angle 0.
+    _arc_triplet((0.0, 0.0), 10.0, 180.0, 195.0, 210.0),
+    # 20 deg crossing the atan2 branch cut: the raw end azimuth is below the
+    # start azimuth even though the arc runs counter-clockwise.
+    _arc_triplet((0.0, 0.0), 10.0, 170.0, 180.0, 190.0),
+]
+
+
+@pytest.mark.parametrize("start,mid,end", _CCW_ARCS)
+def test_draw_arc_counter_clockwise_matches_previous_sampling(start, mid, end):
+    """Counter-clockwise arcs must sample exactly as they did before #401."""
+    pts = _plotted_arc({"start": start, "mid": mid, "end": end})
+    assert pts == _pre_fix_draw_arc_points(start, mid, end)
+    assert _signed_sweep_deg(pts, (0.0, 0.0)) > 0
+
+
+_DIRECTION_ARCS = [
+    # 60 deg clockwise about the origin, R5: mid sits 30 deg after start.
+    ((0.0, 0.0), *_arc_triplet((0.0, 0.0), 5.0, 60.0, 30.0, 0.0), -60.0),
+    # The same 60 deg arc traversed counter-clockwise.
+    ((10.0, 5.0), *_arc_triplet((10.0, 5.0), 5.0, -30.0, 0.0, 30.0), 60.0),
+    # 120 deg clockwise whose start is not at angle 0.
+    ((10.0, 5.0), *_arc_triplet((10.0, 5.0), 5.0, 200.0, 140.0, 80.0), -120.0),
+]
+
+
+@pytest.mark.parametrize("center,start,mid,end,expected_sweep", _DIRECTION_ARCS)
+def test_draw_arc_direction_follows_mid_side(center, start, mid, end, expected_sweep):
+    """The sweep sign must follow the side of the start->end chord mid is on."""
+    pts = _plotted_arc({"start": start, "mid": mid, "end": end})
+
+    assert math.isclose(pts[0][0], start[0], abs_tol=1e-9)
+    assert math.isclose(pts[0][1], start[1], abs_tol=1e-9)
+    assert math.isclose(pts[-1][0], end[0], abs_tol=1e-9)
+    assert math.isclose(pts[-1][1], end[1], abs_tol=1e-9)
+    sweep = _signed_sweep_deg(pts, center)
+    assert math.isclose(sweep, expected_sweep, abs_tol=0.5), (
+        f"swept {sweep:.3f} deg, expected {expected_sweep:.0f}"
+    )
+    # A dropped or mirrored direction would leave mid off the polyline.
+    assert _min_distance(mid, pts) < 1e-6, "mid point is not on the sampled arc"
+
+
+# 10 x 6 mm board with R1 fillets at every corner, in KiCad's 3-point form.
+_ROUNDED_BOARD = """(kicad_pcb
+  (version 20260206)
+  (generator "pcbnew")
+  (generator_version "10.0")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (gr_line (start 1 0) (end 9 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 10 1) (end 10 5) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 9 6) (end 1 6) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 0 5) (end 0 1) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_arc (start 1 0) (mid 0.292893218813452 0.292893218813452) (end 0 1)
+    (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_arc (start 10 1) (mid 9.707106781186548 0.292893218813452) (end 9 0)
+    (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_arc (start 9 6) (mid 9.707106781186548 5.707106781186548) (end 10 5)
+    (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_arc (start 0 5) (mid 0.292893218813452 5.707106781186548) (end 1 6)
+    (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+)
+"""
+
+
+def test_rounded_board_outline_arcs_meet_straight_edges(tmp_path):
+    """#401: every fillet must end on the straight edge it joins."""
+    board_path = tmp_path / "rounded.kicad_pcb"
+    board_path.write_text(_ROUNDED_BOARD, encoding="utf-8")
+    board = parse_board(str(board_path))
+
+    fig, ax = plt.subplots()
+    try:
+        _draw_board_layers(ax, board)
+        arc_lines: list[list[tuple[float, float]]] = []
+        straight_ends: list[tuple[float, float]] = []
+        for line in ax.lines:
+            xs = [float(v) for v in line.get_xdata()]
+            ys = [float(v) for v in line.get_ydata()]
+            if len(xs) > 2:
+                arc_lines.append(list(zip(xs, ys)))
+            else:
+                straight_ends.extend([(xs[0], ys[0]), (xs[-1], ys[-1])])
+    finally:
+        plt.close(fig)
+
+    assert len(arc_lines) == 4, f"expected four fillets, drew {len(arc_lines)}"
+    assert len(straight_ends) == 8
+    worst = 0.0
+    for arc in arc_lines:
+        for p in (arc[0], arc[-1]):
+            worst = max(worst, _min_distance(p, straight_ends))
+    assert worst < 1e-6, f"arc endpoint is {worst:.6f} mm from the nearest straight edge end"
