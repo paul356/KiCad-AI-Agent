@@ -110,7 +110,7 @@ def test_add_then_list_round_trip(tools, board_copy):
     # 5 chars at 1.1 × size plus half the 0.15 mm stroke on each side.
     assert item["bbox"]["x2"] - item["bbox"]["x1"] == pytest.approx(5 * 1.1 + 0.15)
     assert _item(tools, board_copy, result["uuid"])["uuid"] == result["uuid"]
-    assert listed["count"] == 5
+    assert listed["count"] == 8
 
     # center emits no justify clause at all.
     raw = _read_text(board_copy)
@@ -580,15 +580,19 @@ def test_user_drawings_alias_writes_canonical_layer(tools, board_copy):
 
     raw = _read_text(board_copy)
     # The file must use the canonical token; kicad-cli rejects the alias.
+    # The fixture already carries one Dwgs.User text, so the added item
+    # makes two canonical layer clauses and no alias spelling.
     assert '(layer "Dwgs.User")' in raw
+    assert raw.count('(layer "Dwgs.User")') == 2
+    assert '(layer "User.Drawings")' not in raw
     assert '(17 "Dwgs.User" user "User.Drawings")' in raw
 
-    # Both the UI name and the file token filter to the same item.
+    # Both the UI name and the file token filter to the same items.
     by_alias = _run(tools["pcb_list_text"](pcb_path=board_copy, layer="User.Drawings"))
     by_canonical = _run(tools["pcb_list_text"](pcb_path=board_copy, layer="Dwgs.User"))
-    assert [item["uuid"] for item in by_alias["items"]] == [result["uuid"]]
-    assert by_alias["count"] == by_canonical["count"] == 1
-    assert by_alias["items"][0]["layer"] == "User.Drawings"
+    assert result["uuid"] in {item["uuid"] for item in by_alias["items"]}
+    assert by_alias["count"] == by_canonical["count"] == 2
+    assert all(item["layer"] == "User.Drawings" for item in by_alias["items"])
 
 
 def test_user_layer_declared_once_and_round_trips(tools, board_copy):
@@ -765,3 +769,118 @@ def test_update_rolls_back_on_verification_failure(tools, board_copy, monkeypatc
     assert "text is 'TAMPERED'" in result["error"]
     assert "the change was rolled back" in result["error"]
     assert open(board_copy, "rb").read() == original
+
+
+# ---------------------------------------------------------------------------
+# Every style flag is verified and rolled back on tamper
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("field", "stripped"),
+    [
+        ("italic", " italic"),
+        ("justify", "(justify left top)"),
+        ("locked", "(locked yes)"),
+    ],
+)
+def test_style_field_tamper_is_rejected_and_rolled_back(
+    tools, board_copy, monkeypatch, field, stripped
+):
+    from kcaa.tools import pcb_text_tools
+
+    real_save_pcb = pcb_text_tools.save_pcb
+    original = open(board_copy, "rb").read()
+
+    def tampering_save(path, data):
+        backup = real_save_pcb(path, data)
+        raw = _read_text(path).replace(stripped, "", 1)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+        return backup
+
+    monkeypatch.setattr(pcb_text_tools, "save_pcb", tampering_save)
+
+    result = _run(
+        tools["pcb_add_text"](
+            pcb_path=board_copy,
+            text="STYLE",
+            layer="F.SilkS",
+            x=10,
+            y=10,
+            italic=True,
+            justify="left top",
+            locked=True,
+        )
+    )
+    assert "Post-write verification failed" in result["error"]
+    assert f"{field} is" in result["error"]
+    assert "the change was rolled back" in result["error"]
+    assert open(board_copy, "rb").read() == original
+
+
+# ---------------------------------------------------------------------------
+# Stored (not just requested) silk thickness is validated on update
+# ---------------------------------------------------------------------------
+
+_THIN_SILK_BOARD = """(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(5 "F.SilkS" user "F.Silkscreen")
+	)
+	(gr_text "THIN"
+		(at 10 10)
+		(layer "F.SilkS")
+		(uuid "u-thin")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.05)
+			)
+		)
+	)
+	(gr_text "AUTO"
+		(at 20 10)
+		(layer "F.SilkS")
+		(uuid "u-auto")
+		(effects
+			(font
+				(size 1 1)
+			)
+		)
+	)
+	(embedded_fonts no)
+)
+"""
+
+
+def test_update_refuses_stored_subminimum_silk_thickness(tools, tmp_path):
+    board = tmp_path / "thin.kicad_pcb"
+    board.write_text(_THIN_SILK_BOARD, encoding="utf-8")
+    (tmp_path / "thin.kicad_pro").write_text(
+        json.dumps(
+            {
+                "board": {
+                    "design_settings": {
+                        "rules": {"min_text_height": 0.8, "min_text_thickness": 0.08}
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    before = open(board, "rb").read()
+
+    refused = _run(tools["pcb_update_text"](pcb_path=str(board), uuid="u-thin", text="X"))
+    assert "thickness 0.05 mm is below the silkscreen minimum 0.08 mm" in refused["error"]
+    assert "min_text_thickness" in refused["error"]
+    assert open(board, "rb").read() == before
+
+    # A stored 0 thickness means KiCad's automatic stroke and is accepted.
+    accepted = _run(tools["pcb_update_text"](pcb_path=str(board), uuid="u-auto", text="Y"))
+    assert "error" not in accepted
+    assert _item(tools, str(board), "u-auto")["text"] == "Y"

@@ -14,6 +14,8 @@
 		(27 "Margin" user)
 		(31 "F.CrtYd" user "F.Courtyard")
 		(29 "B.CrtYd" user "B.Courtyard")
+		(17 "Dwgs.User" user "User.Drawings")
+		(39 "User.1" user)
 	)
 	(setup
 		(pad_to_mask_clearance 0)
@@ -404,6 +406,39 @@
 		(at 40 20)
 		(layer "F.Fab")
 		(uuid "aaaaaaaa-0000-0000-0000-000000000004")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "B SILK"
+		(at 30 30)
+		(layer "B.SilkS")
+		(uuid "aaaaaaaa-0000-0000-0000-000000000005")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "DWG"
+		(at 20 30)
+		(layer "Dwgs.User")
+		(uuid "aaaaaaaa-0000-0000-0000-000000000006")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(gr_text "U1"
+		(at 10 30)
+		(layer "User.1")
+		(uuid "aaaaaaaa-0000-0000-0000-000000000007")
 		(effects
 			(font
 				(size 1 1)

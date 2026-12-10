@@ -1474,11 +1474,10 @@ class TestBoardTextRendering:
 
     def test_silk_layer_draws_board_text(self):
         _board, ax = _board_text_layer(layer="F.SilkS")
-        labels = {t.get_text(): t for t in ax.texts if t.get_text()}
-        assert "SILK TOP" in labels
-        assert "UP" in labels
-        # Back-side text is filtered out of an F.SilkS render.
-        assert "SILK BOTTOM" not in labels
+        labels = {t.get_text() for t in ax.texts}
+        assert {"SILK TOP", "UP"} <= labels
+        # Back-side, fab and user text are filtered out of an F.SilkS render.
+        assert not {"SILK BOTTOM", "B SILK", "FAB NOTE", "DWG", "U1"} & labels
 
     def test_ninety_degree_text_reads_bottom_to_top(self):
         _board, ax = _board_text_layer(layer="F.SilkS")
@@ -1582,19 +1581,60 @@ def test_fab_text_not_drawn_in_silk_render():
     labels = {t.get_text() for t in ax.texts}
     assert "SILK TOP" in labels
     assert "FAB NOTE" not in labels
+    assert not {"DWG", "U1"} & labels
 
 
 def test_fab_text_drawn_in_fab_render_only():
     _board, ax = _board_text_layer(layer="F.Fab")
     labels = {t.get_text() for t in ax.texts}
     assert "FAB NOTE" in labels
-    assert "SILK TOP" not in labels
+    # Neither the other-side silk nor any user-layer board text is drawn.
+    assert not {"SILK TOP", "UP", "SILK BOTTOM", "B SILK", "DWG", "U1"} & labels
 
 
 def test_full_board_render_draws_all_board_text():
     _board, ax = _board_text_layer(layer=None)
     labels = {t.get_text() for t in ax.texts}
-    assert {"SILK TOP", "UP", "FAB NOTE"} <= labels
+    assert {"SILK TOP", "UP", "FAB NOTE", "B SILK", "DWG", "U1"} <= labels
+
+
+def _silk_text_patches(ax):
+    return [
+        p
+        for p in ax.patches
+        if isinstance(p, mpatches.PathPatch)
+        and mcolors.to_hex(p.get_facecolor()).lower() == _SILK_COLOR.lower()
+    ]
+
+
+def test_front_copper_render_keeps_front_silk_text():
+    _board, ax = _board_text_layer(layer="F.Cu")
+    labels = {t.get_text() for t in ax.texts}
+    assert {"SILK TOP", "UP"} <= labels
+    # The opposite side, fab and user text are not reference silkscreen.
+    assert not {"B SILK", "SILK BOTTOM", "FAB NOTE", "DWG", "U1"} & labels
+    # No mirrored back-side silk path is drawn either.
+    assert _silk_text_patches(ax) == []
+
+
+def test_back_copper_render_keeps_back_silk_text():
+    _board, ax = _board_text_layer(layer="B.Cu")
+    labels = {t.get_text() for t in ax.texts}
+    assert "B SILK" in labels
+    assert not {"SILK TOP", "UP", "FAB NOTE", "DWG", "U1"} & labels
+    # The mirrored back-side silk item is kept as reference (drawn as a path).
+    assert _silk_text_patches(ax)
+
+
+def test_user_drawings_render_shows_only_its_layer():
+    for requested in ("User.Drawings", "Dwgs.User"):
+        _board, ax = _board_text_layer(layer=requested)
+        assert {t.get_text() for t in ax.texts} == {"DWG"}
+
+
+def test_user_1_render_shows_only_its_layer():
+    _board, ax = _board_text_layer(layer="User.1")
+    assert {t.get_text() for t in ax.texts} == {"U1"}
 
 
 def test_mirrored_text_at_ninety_degrees():
