@@ -33,6 +33,15 @@ _NEWLINE_ELEMENTS = [
     "general",
 ]
 
+# A double-quoted string with backslash escapes, as emitted by sexpdata.
+# The outer group keeps the strings in ``re.split`` output.
+_QUOTED_STRING_RE = re.compile(r'("(?:[^"\\]|\\.)*")')
+
+# ``(`` + optional whitespace + one of the readability element names.
+_REFLOW_RE = re.compile(
+    r"\(\s*(" + "|".join(re.escape(name) for name in _NEWLINE_ELEMENTS) + r")\b"
+)
+
 
 def load_pcb(path: str) -> list[Any]:
     """Parse a .kicad_pcb file and return its S-expression tree.
@@ -73,8 +82,14 @@ def _serialize(data: list[Any]) -> str:
     Uses sexpdata.dumps for the base serialisation, then inserts newlines
     before top-level PCB elements so the file remains readable (same
     technique used by skip's writeTree).
+
+    The reflow only touches text outside double-quoted strings: a string
+    literal such as ``"see (gr_line …) here"`` must survive verbatim, so
+    the dump is split on quoted strings and only the gaps are rewritten.
+    Output is unchanged whenever no string contains an element name.
     """
     text = sexpdata.dumps(data)
-    for elname in _NEWLINE_ELEMENTS:
-        text = re.sub(r"\(\s*" + elname + r"\b", f"\n({elname}", text)
-    return text
+    parts = _QUOTED_STRING_RE.split(text)
+    for index in range(0, len(parts), 2):
+        parts[index] = _REFLOW_RE.sub(r"\n(\1", parts[index])
+    return "".join(parts)

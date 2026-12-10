@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
+import sexpdata
 
 from kcaa.utils import atomic_io, pcb_sexp_utils
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
@@ -82,3 +84,67 @@ def test_load_pcb_rejects_gbk_with_guidance(tmp_path: Path) -> None:
     message = str(excinfo.value)
     assert "not valid UTF-8" in message
     assert ".bak" in message
+
+
+# --- Reflow must never rewrite string literals ------------------------------
+# The readability pass inserts newlines before top-level element names.  It
+# used to run that regex over the whole dump, so a text literal containing
+# "(gr_line" / "(net 3)" / "(uuid" gained a line break and the board text
+# changed.  The oracle below is the pre-fix implementation, frozen to prove
+# that ordinary boards still serialise byte-for-byte identically.
+
+_BOARD_WITH_TEXT = (
+    Path(__file__).resolve().parents[1]
+    / "tools"
+    / "fixtures"
+    / "test_board_with_text.kicad_pcb"
+)
+
+
+def _pre_fix_serialize(data: list) -> str:
+    text = sexpdata.dumps(data)
+    for elname in pcb_sexp_utils._NEWLINE_ELEMENTS:
+        text = re.sub(r"\(\s*" + elname + r"\b", f"\n({elname}", text)
+    return text
+
+
+def test_serialize_keeps_element_names_inside_strings() -> None:
+    text = 'see (gr_line (start 0 0)) (net 3) (uuid abc) here\nq"\\'
+    node = [sexpdata.Symbol("kicad_pcb"), [sexpdata.Symbol("gr_text"), text]]
+
+    out = pcb_sexp_utils._serialize(node)
+
+    # Exactly one reflow newline (before the top-level gr_text); none may
+    # appear inside the quoted string.
+    assert out.count("\n") == 1
+    assert out.startswith("(kicad_pcb \n(gr_text ")
+    assert sexpdata.loads(out)[1][1] == text
+
+
+def test_save_pcb_round_trips_element_names_in_text(tmp_path: Path) -> None:
+    path = tmp_path / "board.kicad_pcb"
+    text = 'see (gr_line (start 0 0)) (net 3) (uuid abc)\nq"\\'
+    data = [sexpdata.Symbol("kicad_pcb"), [sexpdata.Symbol("gr_text"), text]]
+
+    save_pcb(str(path), data)
+
+    assert load_pcb(str(path))[1][1] == text
+    # The top-level element still starts its own line.
+    assert "\n(gr_text " in path.read_text(encoding="utf-8")
+
+
+def test_serialize_unchanged_for_real_board() -> None:
+    data = load_pcb(str(_BOARD_WITH_TEXT))
+
+    assert pcb_sexp_utils._serialize(data) == _pre_fix_serialize(data)
+
+
+def test_save_is_idempotent_for_real_board(tmp_path: Path) -> None:
+    data = load_pcb(str(_BOARD_WITH_TEXT))
+    first = tmp_path / "first.kicad_pcb"
+    save_pcb(str(first), data)
+
+    second = tmp_path / "second.kicad_pcb"
+    save_pcb(str(second), load_pcb(str(first)))
+
+    assert second.read_bytes() == first.read_bytes()
