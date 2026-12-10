@@ -677,6 +677,12 @@ class TestSetFootprintProperty:
         assert result["results"][0]["previous_value"] is None
         assert result["results"][0]["new_value"] == "x"
 
+        read_back = _call_tool(
+            port, sid, "get_footprint", {"pcb_path": str(pcb), "references": ["R1"]}
+        )
+        assert read_back.get("success") is True, read_back
+        assert read_back["results"][0]["properties"]["NonExistentProp"] == "x"
+
     def test_missing_reference_returns_error(self, mcp_server, tmp_path):
         port, sid = mcp_server
         pcb = tmp_path / "board.kicad_pcb"

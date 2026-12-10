@@ -12,11 +12,9 @@ PCB coordinate convention (all tools here):
 All mutation tools create a ``.kicad_pcb.bak`` backup before writing.
 """
 
-import copy
 import logging
 import math
 from typing import Any
-import uuid
 
 from fastmcp import Context, FastMCP
 import sexpdata
@@ -30,7 +28,7 @@ from kcaa.utils.pcb_board_utils import (
 )
 from kcaa.utils.pcb_footprint_utils import (
     _fp_property_is_hidden,
-    _set_fp_property_hidden,
+    create_fp_property,
     find_footprint,
     find_fp_text_field,
     fp_world_to_local,
@@ -223,49 +221,6 @@ def _apply_text_rotation(node: list[Any], rotation: float) -> None:
         while len(at) < 3:
             at.append(0)
         at.append(normalize_number(rotation))
-
-
-def _create_fp_property(fp_node: list[Any], name: str, value: str) -> bool:
-    """Append a new property to a footprint, cloned from its ``Value`` node.
-
-    KiCad accepts a ``(property ...)`` node as a direct child of the
-    footprint, so the new entry is appended there — never nested inside an
-    existing property.  Cloning ``Value`` (which every footprint carries)
-    gives it the same ``at``/``layer``/``effects`` shape as a
-    KiCad-authored field; the clone is renamed, gets *value*, a fresh uuid,
-    and the ``(hide yes)`` marker KiCad writes for user fields (only
-    Reference and Value are visible on the canvas).
-
-    :returns: True if the property was added; False if the footprint has no
-        ``Value`` node to clone.
-    """
-    template = next(
-        (
-            sub
-            for sub in fp_node
-            if isinstance(sub, list)
-            and len(sub) >= 3
-            and _sym(sub[0]) == "property"
-            and _sym(sub[1]) == "Value"
-        ),
-        None,
-    )
-    if template is None:
-        return False
-
-    new_prop = copy.deepcopy(template)
-    new_prop[1] = name
-    new_prop[2] = value
-    fresh_uuid = str(uuid.uuid4())
-    for sub in new_prop:
-        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "uuid":
-            sub[1] = fresh_uuid
-            break
-    else:
-        new_prop.append([sexpdata.Symbol("uuid"), fresh_uuid])
-    _set_fp_property_hidden(new_prop)
-    fp_node.append(new_prop)
-    return True
 
 
 def register_pcb_edit_tools(mcp: FastMCP) -> None:
@@ -615,9 +570,7 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
             old_value = get_fp_property(fp, name)
             created = old_value is None
             if created:
-                # A later round may thread a create-missing flag through here;
-                # the decision is isolated to this branch.
-                if not _create_fp_property(fp, name, val):
+                if not create_fp_property(fp, name, val):
                     return {
                         "error": (
                             f"Footprint '{ref}' has no Value property to clone "
