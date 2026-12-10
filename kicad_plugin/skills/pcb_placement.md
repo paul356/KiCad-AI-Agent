@@ -27,8 +27,8 @@ tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip
   graphics, text position and mirror flag, footprint rotation), so the
   component's board position is unchanged — only the pad-relative geometry
   reflects across the footprint origin.
-- Update a footprint property (Reference, Value, Datasheet, or custom field)
-  on one or more footprints: **set_footprint_property(pcb_path, items)**.
+- Set or create a footprint property (Reference, Value, Datasheet, or custom
+  field) on one or more footprints: **set_footprint_property(pcb_path, items)**.
   Each ``items`` entry is ``{"reference", "property_name", "value"}``, so
   targets can carry different property/value pairs in one call.
 - Inspect and fix silkscreen text geometry: **get_footprint_text(pcb_path,

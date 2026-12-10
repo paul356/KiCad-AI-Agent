@@ -389,7 +389,7 @@ kcaa
 | `pcb_list_text` | List board-level text items, optionally filtered by layer |
 | `pcb_update_text` | Change a board text item's content, layer, position, angle or style |
 | `pcb_delete_text` | Delete a board text item by uuid |
-| `set_footprint_property` | Set a property field on a footprint |
+| `set_footprint_property` | Set or create a property field on a footprint |
 | `get_footprint_text` | Read a footprint text field's size, thickness, position, rotation, alignment, layer, and visibility |
 | `set_footprint_text` | Set a footprint text field's size, thickness, position, rotation, alignment, or visibility |
 | `add_footprints_to_pcb` | Import footprints from footprint libraries onto the board at given positions, assigning every pad's net |
