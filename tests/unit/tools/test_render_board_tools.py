@@ -29,6 +29,7 @@ from kcaa.tools import render_board_tools as _render_module  # noqa: E402
 from kcaa.tools.render_board_tools import (  # noqa: E402
     _BG_COLOR,
     _MAX_RENDER_WIDTH_PX,
+    _SILK_COLOR,
     BoardData,
     _board_outline,
     _bounds,
@@ -1426,3 +1427,151 @@ def test_rounded_board_outline_arcs_meet_straight_edges(tmp_path):
         for p in (arc[0], arc[-1]):
             worst = max(worst, _min_distance(p, straight_ends))
     assert worst < 1e-6, f"arc endpoint is {worst:.6f} mm from the nearest straight edge end"
+
+
+# --- #402: board-level gr_text rendering -----------------------------------
+# Board-level text (gr_text) is not a footprint property, so the footprint
+# text parser never saw it.  These tests pin the parse (layer, anchor, file
+# angle) and the drawn rotation sign: the file angle is CCW-positive on
+# screen, so a 90 deg item must advance upwards on a +Y-down canvas.
+
+TEXT_FIXTURE = os.path.join(FIXTURE_DIR, "test_board_with_text.kicad_pcb")
+
+
+def _board_text_layer(layer=None, xmax=50.0, ymax=40.0):
+    board = parse_board(TEXT_FIXTURE)
+    fig, ax, _, _ = _new_board_figure(0.0, 0.0, xmax, ymax, 100)
+    try:
+        _draw_board_layers(
+            ax,
+            board,
+            layer=layer,
+            show_pad_labels=False,
+            show_footprint_refs=False,
+        )
+    finally:
+        plt.close(fig)
+    return board, ax
+
+
+class TestBoardTextRendering:
+    def test_parse_board_text_items(self):
+        board = parse_board(TEXT_FIXTURE)
+        texts = {
+            (t["layer"], t["label"]): t
+            for t in board.texts
+            if t.get("text_kind") == "board"
+        }
+        assert ("F.SilkS", "SILK TOP") in texts
+        top = texts[("F.SilkS", "SILK TOP")]
+        assert top["at"] == (25.0, 10.0)
+        assert top["rot"] == 0.0
+        assert top["size"] == 1.0
+        assert top["mirror"] is False
+
+        assert ("B.SilkS", "SILK BOTTOM") in texts
+        bottom = texts[("B.SilkS", "SILK BOTTOM")]
+        assert bottom["at"] == (25.0, 30.0)
+        assert bottom["rot"] == 90.0
+        assert bottom["mirror"] is True
+
+    def test_silk_layer_draws_board_text(self):
+        _board, ax = _board_text_layer(layer="F.SilkS")
+        labels = {t.get_text(): t for t in ax.texts if t.get_text()}
+        assert "SILK TOP" in labels
+        assert "UP" in labels
+        # Back-side text is filtered out of an F.SilkS render.
+        assert "SILK BOTTOM" not in labels
+
+    def test_ninety_degree_text_reads_bottom_to_top(self):
+        _board, ax = _board_text_layer(layer="F.SilkS")
+        up = next(t for t in ax.texts if t.get_text() == "UP")
+        assert up.get_rotation() == 90.0
+
+        # On the +Y-down board canvas the text's advance direction is
+        # (cos θ, -sin θ): 90 deg gives (0, -1), i.e. upwards on screen,
+        # which is reading bottom→top.  A -90 deg rotation would give
+        # (0, +1) and read top→bottom instead.
+        theta = math.radians(up.get_rotation())
+        assert (math.cos(theta), -math.sin(theta)) == pytest.approx((0.0, -1.0))
+
+        fig = ax.figure
+        fig.canvas.draw()
+        bbox = up.get_window_extent(fig.canvas.get_renderer())
+        assert bbox.height > bbox.width
+
+    def test_mirrored_text_is_drawn_with_reflected_glyphs(self, tmp_path):
+        # Rotation 0 keeps the composite transform's X column sign readable.
+        source = open(TEXT_FIXTURE, encoding="utf-8").read()
+        board_path = tmp_path / "mirrored.kicad_pcb"
+        board_path.write_text(source.replace("(at 25 30 90)", "(at 25 30)"), encoding="utf-8")
+
+        board = parse_board(str(board_path))
+        fig, ax, _, _ = _new_board_figure(0.0, 0.0, 50.0, 40.0, 100)
+        try:
+            _draw_board_layers(
+                ax,
+                board,
+                layer=None,
+                show_pad_labels=False,
+                show_footprint_refs=False,
+            )
+            # Mirrored text cannot be a Text artist: it is a reflected path.
+            assert not any(t.get_text() == "SILK BOTTOM" for t in ax.texts)
+            silk = [
+                p
+                for p in ax.patches
+                if isinstance(p, mpatches.PathPatch)
+                and mcolors.to_hex(p.get_facecolor()).lower() == _SILK_COLOR.lower()
+            ]
+            assert silk, "mirrored board text was not drawn as a path patch"
+            matrix = silk[0].get_transform().get_matrix()
+            assert matrix[0][0] < 0, "glyphs are not reflected horizontally"
+        finally:
+            plt.close(fig)
+
+    def test_justify_maps_to_text_alignment(self, tmp_path):
+        board_path = tmp_path / "justify.kicad_pcb"
+        board_path.write_text(_JUSTIFIED_BOARD, encoding="utf-8")
+        board = parse_board(str(board_path))
+        assert board.texts[0]["justify"] == ["left", "top"]
+
+        fig, ax, _, _ = _new_board_figure(0.0, 0.0, 40.0, 30.0, 100)
+        try:
+            _draw_board_layers(
+                ax,
+                board,
+                layer="F.SilkS",
+                show_pad_labels=False,
+                show_footprint_refs=False,
+            )
+            text = next(t for t in ax.texts if t.get_text() == "J")
+            assert text.get_ha() == "left"
+            assert text.get_va() == "top"
+        finally:
+            plt.close(fig)
+
+
+_JUSTIFIED_BOARD = """(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(25 "Edge.Cuts" user)
+	)
+	(gr_text "J"
+		(at 10 20)
+		(layer "F.SilkS")
+		(uuid "aaaaaaaa-0000-0000-0000-0000000000ff")
+		(effects
+			(font
+				(size 1 1)
+			)
+			(justify left top)
+		)
+	)
+	(embedded_fonts no)
+)
+"""
