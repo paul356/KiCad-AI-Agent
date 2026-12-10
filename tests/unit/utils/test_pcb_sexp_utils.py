@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
+import re
 
 import pytest
 import sexpdata
@@ -94,10 +94,7 @@ def test_load_pcb_rejects_gbk_with_guidance(tmp_path: Path) -> None:
 # that ordinary boards still serialise byte-for-byte identically.
 
 _BOARD_WITH_TEXT = (
-    Path(__file__).resolve().parents[1]
-    / "tools"
-    / "fixtures"
-    / "test_board_with_text.kicad_pcb"
+    Path(__file__).resolve().parents[1] / "tools" / "fixtures" / "test_board_with_text.kicad_pcb"
 )
 
 

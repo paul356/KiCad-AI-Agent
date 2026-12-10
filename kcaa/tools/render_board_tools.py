@@ -28,10 +28,10 @@ import matplotlib
 matplotlib.use("Agg")
 from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
+from matplotlib.font_manager import FontProperties  # noqa: E402
 import matplotlib.patches as mpatches  # noqa: E402
 import matplotlib.patheffects as mpatheffects  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.font_manager import FontProperties  # noqa: E402
 from matplotlib.textpath import TextPath  # noqa: E402
 from matplotlib.transforms import Affine2D  # noqa: E402
 
@@ -740,9 +740,9 @@ def _parse_board_text(node: list) -> dict | None:
                                 pass
                         elif isinstance(f, str):
                             token = _sym(f)
-                            if token == "bold":
+                            if token == "bold":  # nosec B105 — font style token
                                 bold = True
-                            elif token == "italic":
+                            elif token == "italic":  # nosec B105 — font style token
                                 italic = True
                 elif effect_key == "justify":
                     flags = [_sym(value) for value in effect[1:]]

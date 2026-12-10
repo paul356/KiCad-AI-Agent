@@ -22,8 +22,8 @@ no backup).  Invalid input never writes anything: errors come back as
 
 import logging
 import math
-import uuid as _uuid
 from typing import Any
+import uuid as _uuid
 
 from fastmcp import Context, FastMCP
 
@@ -73,11 +73,7 @@ _ALLOWED_LAYERS_TEXT = ", ".join(sorted(ALLOWED_TEXT_LAYERS))
 
 
 def _layer_error(layer: str) -> dict[str, Any]:
-    return {
-        "error": (
-            f"Layer '{layer}' is not a text layer; allowed: {_ALLOWED_LAYERS_TEXT}"
-        )
-    }
+    return {"error": (f"Layer '{layer}' is not a text layer; allowed: {_ALLOWED_LAYERS_TEXT}")}
 
 
 def _silk_minimums(pcb_path: str) -> tuple[float, float]:
@@ -138,12 +134,17 @@ def _resolve_style(
         if height <= 0 or width <= 0:
             return 0.0, 0.0, 0.0, {"error": "size values must be > 0"}
         if layer in SILK_TEXT_LAYERS and height < min_height:
-            return 0.0, 0.0, 0.0, {
-                "error": (
-                    f"size {height:g} mm is below the silkscreen minimum "
-                    f"{min_height:g} mm (board.design_settings.rules.min_text_height)"
-                )
-            }
+            return (
+                0.0,
+                0.0,
+                0.0,
+                {
+                    "error": (
+                        f"size {height:g} mm is below the silkscreen minimum "
+                        f"{min_height:g} mm (board.design_settings.rules.min_text_height)"
+                    )
+                },
+            )
 
     if thickness is None:
         thickness = max(_DEFAULT_TEXT_THICKNESS, min_thickness)
@@ -154,13 +155,18 @@ def _resolve_style(
         if thickness < 0:
             return 0.0, 0.0, 0.0, {"error": "thickness must be >= 0"}
         if layer in SILK_TEXT_LAYERS and thickness < min_thickness:
-            return 0.0, 0.0, 0.0, {
-                "error": (
-                    f"thickness {thickness:g} mm is below the silkscreen minimum "
-                    f"{min_thickness:g} mm "
-                    "(board.design_settings.rules.min_text_thickness)"
-                )
-            }
+            return (
+                0.0,
+                0.0,
+                0.0,
+                {
+                    "error": (
+                        f"thickness {thickness:g} mm is below the silkscreen minimum "
+                        f"{min_thickness:g} mm "
+                        "(board.design_settings.rules.min_text_thickness)"
+                    )
+                },
+            )
 
     return height, width, thickness, None
 
@@ -220,16 +226,12 @@ def _verify_written_item(pcb_path: str, uuid: str, expected: dict[str, Any]) -> 
             f"expected ({expected['size']['height']}, {expected['size']['width']})"
         )
     if not _numbers_equal(actual["thickness"], expected["thickness"]):
-        problems.append(
-            f"thickness is {actual['thickness']}, expected {expected['thickness']}"
-        )
+        problems.append(f"thickness is {actual['thickness']}, expected {expected['thickness']}")
     for flag in ("bold", "italic", "mirror", "locked"):
         if actual[flag] != expected[flag]:
             problems.append(f"{flag} is {actual[flag]}, expected {expected[flag]}")
     if actual["justify"] != expected["justify"]:
-        problems.append(
-            f"justify is {actual['justify']}, expected {expected['justify']}"
-        )
+        problems.append(f"justify is {actual['justify']}, expected {expected['justify']}")
 
     return "; ".join(problems) if problems else None
 
@@ -650,9 +652,7 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
         new_justify = before["justify"] if justify_flags is None else justify_flags
         new_mirror = before["mirror"] if mirror is None else mirror
         if new_justify != before["justify"] or new_mirror != before["mirror"]:
-            _apply_text_justify(
-                node, list(new_justify) + (["mirror"] if new_mirror else [])
-            )
+            _apply_text_justify(node, list(new_justify) + (["mirror"] if new_mirror else []))
             if new_justify != before["justify"]:
                 updated["justify"] = list(new_justify)
             if new_mirror != before["mirror"]:

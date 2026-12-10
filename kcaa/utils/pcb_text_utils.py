@@ -63,9 +63,7 @@ _LAYER_ALIASES = {"User.Drawings": "Dwgs.User", "User.Comments": "Cmts.User"}
 _LAYER_DISPLAY_NAMES = {canonical: alias for alias, canonical in _LAYER_ALIASES.items()}
 
 #: Canonical file-layer tokens allowed for text items.
-CANONICAL_TEXT_LAYERS = frozenset(
-    _LAYER_ALIASES.get(layer, layer) for layer in ALLOWED_TEXT_LAYERS
-)
+CANONICAL_TEXT_LAYERS = frozenset(_LAYER_ALIASES.get(layer, layer) for layer in ALLOWED_TEXT_LAYERS)
 
 #: Layers whose text KiCad DRC checks for the silkscreen minimums.
 SILK_TEXT_LAYERS = frozenset({"F.SilkS", "B.SilkS"})
@@ -282,16 +280,12 @@ def set_font_token(node: list[Any], token: str, enabled: bool) -> None:
         node.append(effects)
         font = [_make_sym("font")]
         effects.insert(0, font)
-    present = any(
-        isinstance(sub, sexpdata.Symbol) and _sym(sub) == token for sub in font
-    )
+    present = any(isinstance(sub, sexpdata.Symbol) and _sym(sub) == token for sub in font)
     if enabled and not present:
         font.append(_make_sym(token))
     elif not enabled and present:
         font[:] = [
-            sub
-            for sub in font
-            if not (isinstance(sub, sexpdata.Symbol) and _sym(sub) == token)
+            sub for sub in font if not (isinstance(sub, sexpdata.Symbol) and _sym(sub) == token)
         ]
 
 
@@ -395,9 +389,7 @@ def parse_text_item(node: list[Any]) -> dict[str, Any]:
 
     layer_node = _child(node, "layer")
     layer = (
-        display_layer(_sym(layer_node[1]))
-        if layer_node is not None and len(layer_node) > 1
-        else ""
+        display_layer(_sym(layer_node[1])) if layer_node is not None and len(layer_node) > 1 else ""
     )
 
     uuid_node = _child(node, "uuid")

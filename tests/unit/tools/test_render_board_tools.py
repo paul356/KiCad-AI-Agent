@@ -15,6 +15,7 @@ import math
 import os
 import struct
 
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 import matplotlib.colors as mcolors
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
@@ -1457,11 +1458,7 @@ def _board_text_layer(layer=None, xmax=50.0, ymax=40.0):
 class TestBoardTextRendering:
     def test_parse_board_text_items(self):
         board = parse_board(TEXT_FIXTURE)
-        texts = {
-            (t["layer"], t["label"]): t
-            for t in board.texts
-            if t.get("text_kind") == "board"
-        }
+        texts = {(t["layer"], t["label"]): t for t in board.texts if t.get("text_kind") == "board"}
         assert ("F.SilkS", "SILK TOP") in texts
         top = texts[("F.SilkS", "SILK TOP")]
         assert top["at"] == (25.0, 10.0)
@@ -1496,8 +1493,11 @@ class TestBoardTextRendering:
         assert (math.cos(theta), -math.sin(theta)) == pytest.approx((0.0, -1.0))
 
         fig = ax.figure
-        fig.canvas.draw()
-        bbox = up.get_window_extent(fig.canvas.get_renderer())
+        # Do not depend on the ambient pyplot backend: CI may run this
+        # module with a canvas that has no renderer.
+        canvas = FigureCanvasAgg(fig)
+        canvas.draw()
+        bbox = up.get_window_extent(canvas.get_renderer())
         assert bbox.height > bbox.width
 
     def test_mirrored_text_is_drawn_with_reflected_glyphs(self, tmp_path):
@@ -1575,6 +1575,8 @@ _JUSTIFIED_BOARD = """(kicad_pcb
 	(embedded_fonts no)
 )
 """
+
+
 def test_fab_text_not_drawn_in_silk_render():
     _board, ax = _board_text_layer(layer="F.SilkS")
     labels = {t.get_text() for t in ax.texts}

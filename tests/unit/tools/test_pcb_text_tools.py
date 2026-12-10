@@ -65,11 +65,7 @@ def _read_text(path: str) -> str:
 
 def _gr_text_nodes(path: str) -> list[list]:
     data = sexpdata.loads(_read_text(path))
-    return [
-        node
-        for node in data
-        if isinstance(node, list) and node and str(node[0]) == "gr_text"
-    ]
+    return [node for node in data if isinstance(node, list) and node and str(node[0]) == "gr_text"]
 
 
 def _item(tools, path, uuid):
@@ -87,9 +83,7 @@ def _item(tools, path, uuid):
 
 def test_add_then_list_round_trip(tools, board_copy):
     result = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="HELLO", layer="F.SilkS", x=10, y=5
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="HELLO", layer="F.SilkS", x=10, y=5)
     )
     assert "error" not in result
     assert result["uuid"]
@@ -151,9 +145,7 @@ def test_add_dry_run_writes_nothing(tools, board_copy):
 
 def test_back_side_defaults_to_mirrored(tools, board_copy):
     result = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="BACK", layer="B.SilkS", x=10, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="BACK", layer="B.SilkS", x=10, y=10)
     )
     item = _item(tools, board_copy, result["uuid"])
     assert item["mirror"] is True
@@ -175,9 +167,7 @@ def test_explicit_mirror_wins_and_front_defaults_false(tools, board_copy):
     assert _item(tools, board_copy, back["uuid"])["mirror"] is False
 
     front = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="FRONT", layer="F.SilkS", x=20, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="FRONT", layer="F.SilkS", x=20, y=10)
     )
     assert _item(tools, board_copy, front["uuid"])["mirror"] is False
 
@@ -202,9 +192,7 @@ def test_explicit_mirror_wins_and_front_defaults_false(tools, board_copy):
 @pytest.mark.parametrize("layer", ["F.Cu", "B.Cu", "Edge.Cuts", "Margin", "F.CrtYd"])
 def test_disallowed_layer_rejected_without_write(tools, board_copy, layer):
     before = open(board_copy, "rb").read()
-    result = _run(
-        tools["pcb_add_text"](pcb_path=board_copy, text="NOPE", layer=layer, x=1, y=1)
-    )
+    result = _run(tools["pcb_add_text"](pcb_path=board_copy, text="NOPE", layer=layer, x=1, y=1))
     assert "error" in result
     assert layer in result["error"]
     assert "not a text layer" in result["error"]
@@ -274,11 +262,7 @@ def test_omitted_size_clamps_up_to_project_minimum(tools, tmp_path, board_copy):
     data["board"]["design_settings"]["rules"]["min_text_thickness"] = 0.2
     pro.write_text(json.dumps(data), encoding="utf-8")
 
-    result = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="BIG", layer="F.SilkS", x=5, y=5
-        )
-    )
+    result = _run(tools["pcb_add_text"](pcb_path=board_copy, text="BIG", layer="F.SilkS", x=5, y=5))
     assert "error" not in result
     item = _item(tools, board_copy, result["uuid"])
     assert item["size"] == {"height": 2.5, "width": 2.5}
@@ -305,11 +289,7 @@ def test_omitted_size_clamps_up_to_project_minimum(tools, tmp_path, board_copy):
 
 def test_quotes_backslash_and_newline_round_trip(tools, board_copy):
     text = 'a "quoted" \\ backslash\nsecond'
-    result = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text=text, layer="F.Fab", x=10, y=10
-        )
-    )
+    result = _run(tools["pcb_add_text"](pcb_path=board_copy, text=text, layer="F.Fab", x=10, y=10))
     assert "error" not in result
 
     raw = _read_text(board_copy)
@@ -385,15 +365,11 @@ def test_rotation_and_position_update(tools, board_copy):
 
 def test_update_changes_one_field_at_a_time(tools, board_copy):
     added = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="ORIGINAL", layer="F.SilkS", x=10, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="ORIGINAL", layer="F.SilkS", x=10, y=10)
     )
     uuid = added["uuid"]
 
-    changed = _run(
-        tools["pcb_update_text"](pcb_path=board_copy, uuid=uuid, text="UPDATED")
-    )
+    changed = _run(tools["pcb_update_text"](pcb_path=board_copy, uuid=uuid, text="UPDATED"))
     assert changed["updated"] == {"text": "UPDATED"}
     assert _item(tools, board_copy, uuid)["text"] == "UPDATED"
 
@@ -401,15 +377,11 @@ def test_update_changes_one_field_at_a_time(tools, board_copy):
     assert changed["updated"] == {"layer": "F.Fab"}
     assert _item(tools, board_copy, uuid)["layer"] == "F.Fab"
 
-    changed = _run(
-        tools["pcb_update_text"](pcb_path=board_copy, uuid=uuid, size=(1.5, 2.0))
-    )
+    changed = _run(tools["pcb_update_text"](pcb_path=board_copy, uuid=uuid, size=(1.5, 2.0)))
     assert changed["updated"] == {"size": {"height": 1.5, "width": 2.0}}
     assert _item(tools, board_copy, uuid)["size"] == {"height": 1.5, "width": 2.0}
 
-    changed = _run(
-        tools["pcb_update_text"](pcb_path=board_copy, uuid=uuid, justify="left top")
-    )
+    changed = _run(tools["pcb_update_text"](pcb_path=board_copy, uuid=uuid, justify="left top"))
     assert changed["updated"] == {"justify": ["left", "top"]}
     assert _item(tools, board_copy, uuid)["justify"] == ["left", "top"]
 
@@ -429,24 +401,18 @@ def test_update_changes_one_field_at_a_time(tools, board_copy):
             pcb_path=board_copy, uuid="00000000-0000-0000-0000-000000000000", text="X"
         )
     )
-    assert missing["error"] == (
-        "No text item with uuid '00000000-0000-0000-0000-000000000000'"
-    )
+    assert missing["error"] == ("No text item with uuid '00000000-0000-0000-0000-000000000000'")
 
     # Invalid target layer is rejected without a write.
     before = open(board_copy, "rb").read()
-    rejected = _run(
-        tools["pcb_update_text"](pcb_path=board_copy, uuid=uuid, layer="F.Cu")
-    )
+    rejected = _run(tools["pcb_update_text"](pcb_path=board_copy, uuid=uuid, layer="F.Cu"))
     assert "not a text layer" in rejected["error"]
     assert open(board_copy, "rb").read() == before
 
 
 def test_update_dry_run_leaves_file_untouched(tools, board_copy):
     added = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="KEEP", layer="F.SilkS", x=10, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="KEEP", layer="F.SilkS", x=10, y=10)
     )
     before = open(board_copy, "rb").read()
     result = _run(
@@ -468,18 +434,12 @@ def test_update_dry_run_leaves_file_untouched(tools, board_copy):
 
 def test_delete_removes_exactly_one_item(tools, board_copy):
     removed = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="BYE", layer="F.SilkS", x=10, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="BYE", layer="F.SilkS", x=10, y=10)
     )
     remaining = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="STAY", layer="F.SilkS", x=20, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="STAY", layer="F.SilkS", x=20, y=10)
     )
-    texts_before = {
-        node[1] for node in _gr_text_nodes(board_copy)
-    }
+    texts_before = {node[1] for node in _gr_text_nodes(board_copy)}
     lines_before = len(
         [
             node
@@ -510,13 +470,9 @@ def test_delete_removes_exactly_one_item(tools, board_copy):
 
 def test_delete_unknown_uuid_errors(tools, board_copy):
     result = _run(
-        tools["pcb_delete_text"](
-            pcb_path=board_copy, uuid="00000000-0000-0000-0000-000000000000"
-        )
+        tools["pcb_delete_text"](pcb_path=board_copy, uuid="00000000-0000-0000-0000-000000000000")
     )
-    assert result["error"] == (
-        "No text item with uuid '00000000-0000-0000-0000-000000000000'"
-    )
+    assert result["error"] == ("No text item with uuid '00000000-0000-0000-0000-000000000000'")
 
 
 # ---------------------------------------------------------------------------
@@ -578,9 +534,7 @@ def test_read_back_verification_detects_text_tamper(tools, board_copy, monkeypat
     monkeypatch.setattr(pcb_text_tools, "save_pcb", tampering_save)
 
     result = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="VERIFY", layer="F.SilkS", x=10, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="VERIFY", layer="F.SilkS", x=10, y=10)
     )
     assert "error" in result
     assert "Post-write verification failed" in result["error"]
@@ -611,6 +565,7 @@ def test_bbox_model_constants_drive_dimensions():
     assert left_top["x2"] == pytest.approx(10.0 + 2 * _CHAR_ADVANCE_FACTOR)
     assert left_top["y2"] == pytest.approx(21.0)
 
+
 # ---------------------------------------------------------------------------
 # User layers: UI aliases map to canonical file tokens and get declared
 # ---------------------------------------------------------------------------
@@ -618,9 +573,7 @@ def test_bbox_model_constants_drive_dimensions():
 
 def test_user_drawings_alias_writes_canonical_layer(tools, board_copy):
     result = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="DWG", layer="User.Drawings", x=10, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="DWG", layer="User.Drawings", x=10, y=10)
     )
     assert "error" not in result
     assert result["layer"] == "User.Drawings"
@@ -639,12 +592,8 @@ def test_user_drawings_alias_writes_canonical_layer(tools, board_copy):
 
 
 def test_user_layer_declared_once_and_round_trips(tools, board_copy):
-    first = _run(
-        tools["pcb_add_text"](pcb_path=board_copy, text="U1", layer="User.9", x=10, y=10)
-    )
-    second = _run(
-        tools["pcb_add_text"](pcb_path=board_copy, text="U2", layer="User.9", x=20, y=10)
-    )
+    first = _run(tools["pcb_add_text"](pcb_path=board_copy, text="U1", layer="User.9", x=10, y=10))
+    second = _run(tools["pcb_add_text"](pcb_path=board_copy, text="U2", layer="User.9", x=20, y=10))
     assert first["layer"] == second["layer"] == "User.9"
 
     raw = _read_text(board_copy)
@@ -656,14 +605,10 @@ def test_user_layer_declared_once_and_round_trips(tools, board_copy):
 
 def test_update_to_user_comments_writes_canonical_layer(tools, board_copy):
     added = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="NOTE", layer="F.SilkS", x=10, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="NOTE", layer="F.SilkS", x=10, y=10)
     )
     changed = _run(
-        tools["pcb_update_text"](
-            pcb_path=board_copy, uuid=added["uuid"], layer="User.Comments"
-        )
+        tools["pcb_update_text"](pcb_path=board_copy, uuid=added["uuid"], layer="User.Comments")
     )
     assert changed["updated"] == {"layer": "User.Comments"}
 
@@ -671,6 +616,8 @@ def test_update_to_user_comments_writes_canonical_layer(tools, board_copy):
     assert '(layer "Cmts.User")' in raw
     assert '(19 "Cmts.User" user "User.Comments")' in raw
     assert _item(tools, board_copy, added["uuid"])["layer"] == "User.Comments"
+
+
 # ---------------------------------------------------------------------------
 # Element names inside text literals must survive the write path
 # ---------------------------------------------------------------------------
@@ -678,17 +625,13 @@ def test_update_to_user_comments_writes_canonical_layer(tools, board_copy):
 
 def test_element_names_in_text_survive_add_and_update(tools, board_copy):
     text = "see (gr_line (start 0 0)) and (uuid abc) here"
-    added = _run(
-        tools["pcb_add_text"](pcb_path=board_copy, text=text, layer="F.SilkS", x=10, y=10)
-    )
+    added = _run(tools["pcb_add_text"](pcb_path=board_copy, text=text, layer="F.SilkS", x=10, y=10))
     assert "error" not in added
     assert _item(tools, board_copy, added["uuid"])["text"] == text
 
     updated_text = "GND (net 3)"
     updated = _run(
-        tools["pcb_update_text"](
-            pcb_path=board_copy, uuid=added["uuid"], text=updated_text
-        )
+        tools["pcb_update_text"](pcb_path=board_copy, uuid=added["uuid"], text=updated_text)
     )
     assert "error" not in updated
 
@@ -703,9 +646,7 @@ def test_element_names_in_text_survive_add_and_update(tools, board_copy):
 
 
 def test_list_text_missing_board_returns_error(tools, tmp_path):
-    result = _run(
-        tools["pcb_list_text"](pcb_path=str(tmp_path / "missing.kicad_pcb"))
-    )
+    result = _run(tools["pcb_list_text"](pcb_path=str(tmp_path / "missing.kicad_pcb")))
     assert result["error"].startswith("Failed to read PCB file:")
 
 
@@ -718,19 +659,13 @@ def test_list_text_unparseable_board_returns_error(tools, tmp_path):
 
 def test_update_text_missing_board_returns_error(tools, tmp_path):
     result = _run(
-        tools["pcb_update_text"](
-            pcb_path=str(tmp_path / "missing.kicad_pcb"), uuid="x", text="y"
-        )
+        tools["pcb_update_text"](pcb_path=str(tmp_path / "missing.kicad_pcb"), uuid="x", text="y")
     )
     assert result["error"].startswith("Failed to read PCB file:")
 
 
 def test_delete_text_missing_board_returns_error(tools, tmp_path):
-    result = _run(
-        tools["pcb_delete_text"](
-            pcb_path=str(tmp_path / "missing.kicad_pcb"), uuid="x"
-        )
-    )
+    result = _run(tools["pcb_delete_text"](pcb_path=str(tmp_path / "missing.kicad_pcb"), uuid="x"))
     assert result["error"].startswith("Failed to read PCB file:")
 
 
@@ -755,9 +690,7 @@ def test_update_layer_move_to_silk_checks_existing_size(tools, board_copy):
 
     for target in ("F.SilkS", "B.SilkS"):
         result = _run(
-            tools["pcb_update_text"](
-                pcb_path=board_copy, uuid=added["uuid"], layer=target
-            )
+            tools["pcb_update_text"](pcb_path=board_copy, uuid=added["uuid"], layer=target)
         )
         assert "below the silkscreen minimum 0.8 mm" in result["error"]
         assert "min_text_height" in result["error"]
@@ -810,9 +743,7 @@ def test_bbox_includes_half_stroke_on_every_side():
 
 def test_update_rolls_back_on_verification_failure(tools, board_copy, monkeypatch):
     added = _run(
-        tools["pcb_add_text"](
-            pcb_path=board_copy, text="KEEP", layer="F.SilkS", x=10, y=10
-        )
+        tools["pcb_add_text"](pcb_path=board_copy, text="KEEP", layer="F.SilkS", x=10, y=10)
     )
     original = open(board_copy, "rb").read()
 
@@ -829,11 +760,7 @@ def test_update_rolls_back_on_verification_failure(tools, board_copy, monkeypatc
 
     monkeypatch.setattr(pcb_text_tools, "save_pcb", tampering_save)
 
-    result = _run(
-        tools["pcb_update_text"](
-            pcb_path=board_copy, uuid=added["uuid"], text="CHANGED"
-        )
-    )
+    result = _run(tools["pcb_update_text"](pcb_path=board_copy, uuid=added["uuid"], text="CHANGED"))
     assert "Post-write verification failed" in result["error"]
     assert "text is 'TAMPERED'" in result["error"]
     assert "the change was rolled back" in result["error"]
