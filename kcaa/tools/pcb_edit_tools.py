@@ -28,6 +28,7 @@ from kcaa.utils.pcb_board_utils import (
 )
 from kcaa.utils.pcb_footprint_utils import (
     _fp_property_is_hidden,
+    create_fp_property,
     find_footprint,
     find_fp_text_field,
     fp_world_to_local,
@@ -493,18 +494,27 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
         items: list[dict[str, Any]],
         ctx: Context | None,
     ) -> dict[str, Any]:
-        """Update a property on footprints of the PCB board.
+        """Create or update a property on footprints of the PCB board.
 
         Common property names: ``Reference``, ``Value``, ``Datasheet``,
-        ``Description``.  Custom user fields are also supported.
+        ``Description``.  Custom user fields (for example ``LCSC Part #``)
+        are created when absent: the new ``(property ...)`` node is cloned
+        from the footprint's own ``Value`` property, given a fresh uuid,
+        marked hidden like KiCad's other user fields, and inserted after the
+        footprint's last existing property child, still as a direct child of
+        the footprint.  Existing properties are updated
+        in place and keep their current visibility.
+
+        Note the parameter naming difference between the two sibling
+        property tools: this tool takes the new text as ``value``, while
+        ``set_symbol_property`` (schematic) takes ``property_value``.
 
         Each item in *items* carries its own property and value
         (``{"reference": ..., "property_name": ..., "value": ...}``).
         All items are processed in one parse + one save (single ``.bak``).
-        Partial-apply: a footprint that cannot be found or lacks the
-        property keeps its own error in ``results`` while the remaining
-        footprints are still applied and saved.  Empty, duplicate, or
-        malformed items are rejected up front.
+        Partial-apply: a footprint that cannot be found keeps its own error
+        in ``results`` while the remaining footprints are still applied and
+        saved.  Empty, duplicate, or malformed items are rejected up front.
 
         A .kicad_pcb.bak backup is created before writing.
 
@@ -518,7 +528,10 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
 
         Returns:
             dict with: results (per-footprint {reference, property_name,
-            previous_value, new_value} or {reference, error}),
+            previous_value, new_value, created} or {reference, error};
+            ``created`` is True when the property did not exist and was
+            added, False when an existing property was updated;
+            ``previous_value`` is None for a created property),
             success (all applied), count, applied_count, failure_count,
             backup_path, pcb_path.
         """
@@ -556,17 +569,17 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
                 return {"error": str(exc), "reference": ref}
 
             old_value = get_fp_property(fp, name)
-            if old_value is None:
-                return {
-                    "error": (
-                        f"Property '{name}' not found on footprint '{ref}'. "
-                        f"Use get_footprint to see available properties."
-                    ),
-                    "reference": ref,
-                }
-
-            updated = set_fp_property(fp, name, val)
-            if not updated:
+            created = old_value is None
+            if created:
+                if not create_fp_property(fp, name, val):
+                    return {
+                        "error": (
+                            f"Footprint '{ref}' has no Value property to clone "
+                            f"when creating '{name}'."
+                        ),
+                        "reference": ref,
+                    }
+            elif not set_fp_property(fp, name, val):
                 return {
                     "error": f"Failed to update property '{name}' on '{ref}'.",
                     "reference": ref,
@@ -578,6 +591,7 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
                 "property_name": name,
                 "previous_value": old_value,
                 "new_value": val,
+                "created": created,
             }
 
         results: list[dict[str, Any]] = []

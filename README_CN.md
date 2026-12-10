@@ -383,7 +383,7 @@ kcaa
 | `pcb_list_text` | 列出板级文本，可按层过滤 |
 | `pcb_update_text` | 修改板级文本的内容、层、位置、角度或样式 |
 | `pcb_delete_text` | 按 uuid 删除板级文本 |
-| `set_footprint_property` | 设置封装的属性字段 |
+| `set_footprint_property` | 设置或创建封装的属性字段 |
 | `get_footprint_text` | 读取封装文本字段的字号、笔画宽、位置、角度、对齐、层和可见性 |
 | `set_footprint_text` | 设置封装文本字段的字号、笔画宽、位置、角度、对齐或可见性 |
 | `add_footprints_to_pcb` | 从封装库批量导入封装并按焊盘逐一指定网络后放到板上 |

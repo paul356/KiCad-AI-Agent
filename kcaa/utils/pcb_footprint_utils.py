@@ -17,6 +17,7 @@ import math
 import os
 import re
 from typing import Any
+import uuid
 
 import sexpdata
 
@@ -322,6 +323,12 @@ def upsert_fp_property(fp_node: list[Any], name: str, value: str, *, hidden: boo
     Unlike ``set_fp_property``, this never fails: if the property does not
     exist it is appended as a minimal ``(property name value)`` node.
 
+    This is the lightweight shape for agent-internal markers (e.g.
+    ``placement_group``); it deliberately carries no ``at``/``layer``/
+    ``uuid``/``effects``.  For a user-visible assembly field, use
+    :func:`create_fp_property`, which produces a full KiCad-shaped node
+    cloned from the footprint's ``Value`` property.
+
     When *hidden* is true the node is marked invisible on the PCB canvas
     with a node-level ``(hide yes)`` marker — the form KiCad 10 writes
     for hidden properties.  A pre-existing node that is still visible gets
@@ -348,6 +355,49 @@ def upsert_fp_property(fp_node: list[Any], name: str, value: str, *, hidden: boo
     node[2] = value
     if hidden:
         _set_fp_property_hidden(node)
+
+
+def create_fp_property(fp_node: list[Any], name: str, value: str) -> bool:
+    """Append a full KiCad-shaped property cloned from the footprint's ``Value``.
+
+    Unlike :func:`upsert_fp_property`, which writes a minimal
+    ``(property name value)`` marker, this produces the node KiCad itself
+    would author for a user-visible assembly field: the footprint's own
+    ``Value`` property is deep-copied, renamed, given *value* and a fresh
+    uuid, and marked ``(hide yes)`` (only Reference and Value are visible
+    on the canvas).  The clone's ``at``/``layer``/``effects`` shape is kept.
+
+    The new node is inserted as a **direct child of the footprint**, right
+    after the last existing ``property`` child (KiCad's writer order).  It
+    is never nested inside an existing property.
+
+    :returns: True if the property was added; False if the footprint has no
+        ``Value`` node to clone.
+    """
+    template = None
+    last_property_index = -1
+    for index, sub in enumerate(fp_node):
+        if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "property":
+            last_property_index = index
+            if template is None and _sym(sub[1]) == "Value":
+                template = sub
+    if template is None:
+        return False
+    insert_at = last_property_index + 1
+
+    new_prop = copy.deepcopy(template)
+    new_prop[1] = name
+    new_prop[2] = value
+    fresh_uuid = str(uuid.uuid4())
+    for sub in new_prop:
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "uuid":
+            sub[1] = fresh_uuid
+            break
+    else:
+        new_prop.append([sexpdata.Symbol("uuid"), fresh_uuid])
+    _set_fp_property_hidden(new_prop)
+    fp_node.insert(insert_at, new_prop)
+    return True
 
 
 def get_fp_layer(fp_node: list[Any]) -> str | None:
