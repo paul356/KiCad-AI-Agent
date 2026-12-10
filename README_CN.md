@@ -379,6 +379,10 @@ kcaa
 | `add_board_outline_segment` | 向板框添加直线段 |
 | `add_board_outline_arc` | 向板框添加圆弧 |
 | `set_board_outline_rect` | 设置矩形板框（支持圆角） |
+| `pcb_add_text` | 在丝印、装配或用户层添加板级文本（`gr_text`） |
+| `pcb_list_text` | 列出板级文本，可按层过滤 |
+| `pcb_update_text` | 修改板级文本的内容、层、位置、角度或样式 |
+| `pcb_delete_text` | 按 uuid 删除板级文本 |
 | `set_footprint_property` | 设置封装的属性字段 |
 | `get_footprint_text` | 读取封装文本字段的字号、笔画宽、位置、角度、对齐、层和可见性 |
 | `set_footprint_text` | 设置封装文本字段的字号、笔画宽、位置、角度、对齐或可见性 |

@@ -385,6 +385,10 @@ kcaa
 | `add_board_outline_segment` | Add a line segment to the board outline |
 | `add_board_outline_arc` | Add an arc to the board outline |
 | `set_board_outline_rect` | Set a rectangular board outline (with optional rounded corners) |
+| `pcb_add_text` | Add board-level text (`gr_text`) to a silk, fab or user layer |
+| `pcb_list_text` | List board-level text items, optionally filtered by layer |
+| `pcb_update_text` | Change a board text item's content, layer, position, angle or style |
+| `pcb_delete_text` | Delete a board text item by uuid |
 | `set_footprint_property` | Set a property field on a footprint |
 | `get_footprint_text` | Read a footprint text field's size, thickness, position, rotation, alignment, layer, and visibility |
 | `set_footprint_text` | Set a footprint text field's size, thickness, position, rotation, alignment, or visibility |
