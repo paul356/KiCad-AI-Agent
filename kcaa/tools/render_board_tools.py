@@ -1561,6 +1561,24 @@ def _draw_board_text(ax: Any, item: dict) -> Any:
     )
 
 
+def _board_text_visible(text_layer: str, requested_layer: str | None) -> bool:
+    """Whether a board text item belongs in a render of *requested_layer*.
+
+    A full render keeps everything.  A copper render keeps that side's
+    silkscreen as reference — the same rule the footprint silk text below
+    uses — while silk, fab and user-layer renders show exactly their own
+    layer (``User.Drawings``/``Dwgs.User`` resolve to the same layer).
+    """
+    if requested_layer is None:
+        return True
+    text_layer = canonical_layer(text_layer)
+    requested = canonical_layer(requested_layer)
+    if requested.endswith(".Cu"):
+        side = requested.split(".")[0]
+        return _is_silk(text_layer) and text_layer.startswith(side + ".")
+    return text_layer == requested
+
+
 def _draw_board_layers(
     ax: Any,
     board: BoardData,
@@ -1719,11 +1737,12 @@ def _draw_board_layers(
         _draw_shape(ax, e, _layer_color("Edge.Cuts"), 1.0, 1.0, _Z_EDGE)
 
     # 6. Silkscreen text (top of the visual stack), only on its own side.
-    # Board-level gr_text is filtered by its exact layer: fab/user text is
-    # not silkscreen and must not leak into an F.SilkS/B.SilkS render.
+    # Board-level gr_text follows _board_text_visible: copper renders keep
+    # that side's silk as reference; silk/fab/user renders show only their
+    # own layer so fab text cannot leak into a silkscreen export.
     for t in board.texts:
         if t.get("text_kind") == "board":
-            if layer is not None and canonical_layer(t["layer"]) != canonical_layer(layer):
+            if not _board_text_visible(t["layer"], layer):
                 continue
             _draw_board_text(ax, t)
             continue
