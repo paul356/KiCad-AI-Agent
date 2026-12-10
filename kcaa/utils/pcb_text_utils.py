@@ -79,7 +79,7 @@ _CHAR_ADVANCE_FACTOR = 1.1
 #: Interline pitch, in multiples of the glyph height.  kicad-cli 10.0.6
 #: renders ``MM\nMM`` at size 1 with an ink height of 2.610 mm, i.e. one
 #: extra line adds 1.61 × height.
-_LINE_PITCH_FACTOR = 1.61
+LINE_PITCH_FACTOR = 1.61
 
 _JUSTIFY_TOKENS = frozenset({"center", "left", "right", "top", "bottom"})
 
@@ -196,16 +196,20 @@ def text_bbox(
     size_height: float,
     size_width: float,
     justify: list[str],
+    thickness: float = 0.0,
+    mirror: bool = False,
 ) -> dict[str, float]:
     """Conservative axis-aligned bounding box of a text item.
 
     The repo has no stroke-font metrics, so the box is an over-estimate:
-    ``width = max_line_len_chars * 1.1 * size_width`` and
-    ``height = size_height + (n_lines - 1) * 1.61 * size_height``.  The
-    unrotated box is anchored per *justify* and then rotated CCW on
-    screen (KiCad file convention, +Y down) before being reduced to its
-    axis-aligned bounds.  Narrow glyphs such as ``I`` (~0.43 × size) are
-    therefore over-reported.
+    ``width = max_line_len_chars * 1.1 * size_width``,
+    ``height = size_height + (n_lines - 1) * 1.61 * size_height``, plus
+    ``thickness / 2`` of stroke on every side.  The unrotated box is
+    anchored per *justify* — mirrored horizontally when *mirror* is set,
+    matching the renderer's reflected glyph placement — and then rotated
+    CCW on screen (KiCad file convention, +Y down) before being reduced
+    to its axis-aligned bounds.  Narrow glyphs such as ``I`` (~0.43 ×
+    size) are therefore still over-reported.
 
     :param text: Text content; ``\\n`` starts a new line.
     :param x: Anchor X in mm.
@@ -215,35 +219,51 @@ def text_bbox(
     :param size_width: Glyph width in mm.
     :param justify: Effective justify flags (``left``/``right``/``top``/
         ``bottom``); empty means centred on both axes.
+    :param thickness: Stroke width in mm; the box grows by half of it on
+        each side (0 means automatic/unknown stroke width).
+    :param mirror: True for mirrored glyphs; a left-justified mirrored
+        item extends left of the anchor, exactly as it is drawn.
     :returns: ``{"x1", "y1", "x2", "y2"}`` in mm, ``x1 <= x2`` and
         ``y1 <= y2``.
     """
     lines = str(text).split("\n")
     max_line_len = max(len(line) for line in lines) if lines else 0
     width = max_line_len * _CHAR_ADVANCE_FACTOR * size_width
-    height = size_height + (len(lines) - 1) * _LINE_PITCH_FACTOR * size_height
+    height = size_height + (len(lines) - 1) * LINE_PITCH_FACTOR * size_height
 
     if "left" in justify:
-        x0 = 0.0
+        x0, x1 = 0.0, width
     elif "right" in justify:
-        x0 = -width
+        x0, x1 = -width, 0.0
     else:
-        x0 = -width / 2.0
+        x0, x1 = -width / 2.0, width / 2.0
+
+    # Mirrored text is reflected about the anchor in the renderer, so the
+    # horizontal anchoring flips with it (left extends left of the anchor).
+    if mirror:
+        x0, x1 = -x1, -x0
 
     # +Y is down, so ``top`` means the anchor is the top edge and the
     # text body extends downwards.
     if "top" in justify:
-        y0 = 0.0
+        y0, y1 = 0.0, height
     elif "bottom" in justify:
-        y0 = -height
+        y0, y1 = -height, 0.0
     else:
-        y0 = -height / 2.0
+        y0, y1 = -height / 2.0, height / 2.0
+
+    if thickness:
+        pad = thickness / 2.0
+        x0 -= pad
+        x1 += pad
+        y0 -= pad
+        y1 += pad
 
     rad = math.radians(rotation)
     cos_a, sin_a = math.cos(rad), math.sin(rad)
     xs: list[float] = []
     ys: list[float] = []
-    for dx, dy in ((x0, y0), (x0 + width, y0), (x0, y0 + height), (x0 + width, y0 + height)):
+    for dx, dy in ((x0, y0), (x1, y0), (x0, y1), (x1, y1)):
         # CCW on screen in a +Y-down frame: (x, y) -> (x·cos + y·sin,
         # y·cos - x·sin).
         xs.append(x + dx * cos_a + dy * sin_a)
@@ -358,18 +378,6 @@ def make_gr_text(
     return node
 
 
-def add_gr_text(data: list[Any], **kwargs: Any) -> list[Any]:
-    """Append a ``gr_text`` node built by :func:`make_gr_text` to *data*.
-
-    Keyword arguments are forwarded to :func:`make_gr_text`.
-
-    :returns: The appended node.
-    """
-    node = make_gr_text(**kwargs)
-    data.append(node)
-    return node
-
-
 def parse_text_item(node: list[Any]) -> dict[str, Any]:
     """Parse one ``gr_text`` node into the tool-facing item dict.
 
@@ -435,7 +443,15 @@ def parse_text_item(node: list[Any]) -> dict[str, Any]:
         "mirror": mirror,
         "locked": locked,
         "bbox": text_bbox(
-            text, x, y, rotation, size_height, size_width, justify
+            text,
+            x,
+            y,
+            rotation,
+            size_height,
+            size_width,
+            justify,
+            thickness,
+            mirror,
         ),
     }
 

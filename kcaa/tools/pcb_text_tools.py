@@ -12,9 +12,12 @@ PCB coordinate convention (all tools here):
   millimetres, +X right, **+Y down**, rotation **CCW-positive on screen**
   (0 = reading left→right, 90 = reading bottom→top).
 
-Every mutation creates a ``.kicad_pcb.bak`` backup before writing and
-re-reads the saved file to verify the change.  Invalid input never
-writes anything: errors come back as ``{"error": "..."}`` dicts.
+Every mutation that changes the file creates a ``.kicad_pcb.bak``
+backup before writing.  Add and update re-read the saved file and roll
+the write back if it did not round-trip; delete relies on the atomic
+save alone.  An update with no changed fields writes nothing (and takes
+no backup).  Invalid input never writes anything: errors come back as
+``{"error": "..."}`` dicts.
 """
 
 import logging
@@ -32,6 +35,7 @@ from kcaa.tools.pcb_edit_tools import (
     _apply_text_thickness,
     _child,
 )
+from kcaa.utils.atomic_io import atomic_write_with
 from kcaa.utils.pcb_design_rules import get_effective_design_rules_from_file
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.pcb_text_utils import (
@@ -161,34 +165,35 @@ def _resolve_style(
     return height, width, thickness, None
 
 
-def _verify_written_item(
-    pcb_path: str, uuid: str, expected: dict[str, Any]
-) -> dict[str, Any] | None:
+def _load_or_error(
+    path: str,
+) -> tuple[list[Any] | None, dict[str, Any] | None]:
+    """Load *path*, returning ``(data, None)`` or ``(None, error_dict)``."""
+    try:
+        return load_pcb(path), None
+    except (OSError, ValueError) as exc:
+        return None, {"error": f"Failed to read PCB file: {exc}"}
+
+
+def _snapshot(path: str) -> bytes:
+    """Return the current bytes of *path* for post-write rollback."""
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _verify_written_item(pcb_path: str, uuid: str, expected: dict[str, Any]) -> str | None:
     """Re-read *pcb_path* and compare the saved item against *expected*.
 
-    :returns: ``None`` when the write round-trips, otherwise an error dict
-        naming the mismatched fields.  The file has already been written
-        at this point, which the message states.
+    :returns: ``None`` when the write round-trips, otherwise a description
+        of the mismatched fields.  The caller rolls the write back.
     """
     try:
         disk_data = load_pcb(pcb_path)
     except Exception as exc:  # noqa: BLE001 - report, never raise
-        return {
-            "error": (
-                f"Post-write verification failed: could not re-read '{pcb_path}': {exc} "
-                "(the file was already written)"
-            ),
-            "uuid": uuid,
-        }
+        return f"could not re-read '{pcb_path}': {exc}"
     node = find_text_item(disk_data, uuid)
     if node is None:
-        return {
-            "error": (
-                f"Post-write verification failed: text item '{uuid}' is missing from "
-                "the saved file (the file was already written)"
-            ),
-            "uuid": uuid,
-        }
+        return f"text item '{uuid}' is missing from the saved file"
 
     actual = parse_text_item(node)
     problems: list[str] = []
@@ -218,17 +223,56 @@ def _verify_written_item(
         problems.append(
             f"thickness is {actual['thickness']}, expected {expected['thickness']}"
         )
+    for flag in ("bold", "italic", "mirror", "locked"):
+        if actual[flag] != expected[flag]:
+            problems.append(f"{flag} is {actual[flag]}, expected {expected[flag]}")
+    if actual["justify"] != expected["justify"]:
+        problems.append(
+            f"justify is {actual['justify']}, expected {expected['justify']}"
+        )
 
-    if problems:
-        return {
-            "error": (
-                "Post-write verification failed: "
-                + "; ".join(problems)
-                + " (the file was already written)"
-            ),
-            "uuid": uuid,
-        }
-    return None
+    return "; ".join(problems) if problems else None
+
+
+def _restore_bytes(path: str, payload: bytes) -> None:
+    """Atomically restore *path* to *payload* (the pre-write bytes)."""
+
+    def _write(tmp_path: str) -> None:
+        with open(tmp_path, "wb") as fh:
+            fh.write(payload)
+
+    atomic_write_with(path, _write)
+
+
+def _verify_and_rollback(
+    pcb_path: str,
+    uuid: str,
+    expected: dict[str, Any],
+    original_bytes: bytes,
+    backup_path: str | None,
+) -> dict[str, Any] | None:
+    """Verify the saved item; restore the pre-write file on a mismatch.
+
+    :returns: ``None`` when the write round-trips, otherwise the error
+        dict.  A failed verification is never left on disk: the original
+        bytes are written back before returning.
+    """
+    reason = _verify_written_item(pcb_path, uuid, expected)
+    if reason is None:
+        return None
+    try:
+        _restore_bytes(pcb_path, original_bytes)
+    except OSError as exc:
+        if backup_path is None:
+            suffix = f"rollback failed: {exc}; no backup is available"
+        else:
+            suffix = f"rollback failed: {exc}; original content is in '{backup_path}'"
+    else:
+        suffix = "the change was rolled back"
+    return {
+        "error": f"Post-write verification failed: {reason} ({suffix})",
+        "uuid": uuid,
+    }
 
 
 def register_pcb_text_tools(mcp: FastMCP) -> None:
@@ -364,9 +408,12 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
                 "dry_run": True,
             }
 
+        data, error = _load_or_error(pcb_path)
+        if error is not None:
+            return error
         try:
-            data = load_pcb(pcb_path)
-        except (OSError, ValueError) as exc:
+            original_bytes = _snapshot(pcb_path)
+        except OSError as exc:
             return {"error": f"Failed to read PCB file: {exc}"}
         ensure_layer_declared(data, canonical)
         data.append(node)
@@ -375,7 +422,9 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
         except OSError as exc:
             return {"error": f"Failed to write PCB file: {exc}"}
 
-        verification_error = _verify_written_item(pcb_path, uuid, expected)
+        verification_error = _verify_and_rollback(
+            pcb_path, uuid, expected, original_bytes, backup_path
+        )
         if verification_error is not None:
             return verification_error
 
@@ -414,7 +463,9 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
         Returns:
             dict with items and count.
         """
-        data = load_pcb(pcb_path)
+        data, error = _load_or_error(pcb_path)
+        if error is not None:
+            return error
         items = get_text_items(data, layer=layer)
         return {"items": items, "count": len(items)}
 
@@ -475,7 +526,9 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
             backup_path, pcb_path.  With ``dry_run=True``: backup_path
             None and ``dry_run`` True.
         """
-        data = load_pcb(pcb_path)
+        data, error = _load_or_error(pcb_path)
+        if error is not None:
+            return error
         node = find_text_item(data, uuid)
         if node is None:
             return {"error": f"No text item with uuid '{uuid}'"}
@@ -510,6 +563,32 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
             )
             if error is not None:
                 return error
+
+        # A layer move can make an existing item illegal on silk even when
+        # the caller supplies no new size/thickness, so check the effective
+        # values (requested or stored) against the effective layer.
+        if effective_layer in SILK_TEXT_LAYERS:
+            min_height, min_thickness = _silk_minimums(pcb_path)
+            effective_height = before["size"]["height"] if size is None else height
+            effective_thickness = before["thickness"] if thickness is None else stroke
+            if effective_height < min_height:
+                return {
+                    "error": (
+                        f"size {effective_height:g} mm is below the silkscreen minimum "
+                        f"{min_height:g} mm "
+                        "(board.design_settings.rules.min_text_height)"
+                    )
+                }
+            # A stored thickness of 0 means KiCad's automatic stroke width;
+            # only an explicit (or stored) positive value is checked.
+            if 0 < effective_thickness < min_thickness:
+                return {
+                    "error": (
+                        f"thickness {effective_thickness:g} mm is below the silkscreen "
+                        f"minimum {min_thickness:g} mm "
+                        "(board.design_settings.rules.min_text_thickness)"
+                    )
+                }
 
         justify_flags: list[str] | None = None
         if justify is not None:
@@ -606,11 +685,17 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
             }
 
         try:
+            original_bytes = _snapshot(pcb_path)
+        except OSError as exc:
+            return {"error": f"Failed to read PCB file: {exc}"}
+        try:
             backup_path = save_pcb(pcb_path, data)
         except OSError as exc:
             return {"error": f"Failed to write PCB file: {exc}"}
 
-        verification_error = _verify_written_item(pcb_path, uuid, after)
+        verification_error = _verify_and_rollback(
+            pcb_path, uuid, after, original_bytes, backup_path
+        )
         if verification_error is not None:
             return verification_error
 
@@ -643,7 +728,9 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
             dict with uuid, removed (the deleted item), backup_path,
             pcb_path.  An unknown uuid returns an error dict.
         """
-        data = load_pcb(pcb_path)
+        data, error = _load_or_error(pcb_path)
+        if error is not None:
+            return error
         removed = remove_text_item(data, uuid)
         if removed is None:
             return {"error": f"No text item with uuid '{uuid}'"}

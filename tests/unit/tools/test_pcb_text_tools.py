@@ -113,10 +113,10 @@ def test_add_then_list_round_trip(tools, board_copy):
     assert item["mirror"] is False
     assert item["locked"] is False
     assert set(item["bbox"]) == {"x1", "y1", "x2", "y2"}
-
-    # uuid is stable across list calls and count includes the fixture text.
+    # 5 chars at 1.1 × size plus half the 0.15 mm stroke on each side.
+    assert item["bbox"]["x2"] - item["bbox"]["x1"] == pytest.approx(5 * 1.1 + 0.15)
     assert _item(tools, board_copy, result["uuid"])["uuid"] == result["uuid"]
-    assert listed["count"] == 4
+    assert listed["count"] == 5
 
     # center emits no justify clause at all.
     raw = _read_text(board_copy)
@@ -524,22 +524,58 @@ def test_delete_unknown_uuid_errors(tools, board_copy):
 # ---------------------------------------------------------------------------
 
 
-def test_read_back_verification_detects_tampered_write(tools, board_copy, monkeypatch):
+def test_read_back_verification_detects_tampered_style(tools, board_copy, monkeypatch):
     from kcaa.tools import pcb_text_tools
 
-    real_load_pcb = pcb_text_tools.load_pcb
-    calls = {"n": 0}
+    real_save_pcb = pcb_text_tools.save_pcb
+    original = open(board_copy, "rb").read()
 
-    def fake_load_pcb(path):
-        data = real_load_pcb(path)
-        calls["n"] += 1
-        if calls["n"] == 2:  # the post-save verification re-read
-            for node in data:
-                if isinstance(node, list) and node and str(node[0]) == "gr_text":
-                    node[1] = "TAMPERED"
-        return data
+    def tampering_save(path, data):
+        backup = real_save_pcb(path, data)
+        # Simulate a writer that silently drops style tokens after saving.
+        raw = _read_text(path)
+        raw = raw.replace("(justify left top mirror)", "(justify left top)")
+        raw = raw.replace(" bold", "")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+        return backup
 
-    monkeypatch.setattr(pcb_text_tools, "load_pcb", fake_load_pcb)
+    monkeypatch.setattr(pcb_text_tools, "save_pcb", tampering_save)
+
+    result = _run(
+        tools["pcb_add_text"](
+            pcb_path=board_copy,
+            text="VERIFY",
+            layer="B.SilkS",
+            x=10,
+            y=10,
+            bold=True,
+            justify="left top",
+        )
+    )
+    assert "error" in result
+    assert "Post-write verification failed" in result["error"]
+    assert "bold is False, expected True" in result["error"]
+    assert "mirror is False, expected True" in result["error"]
+    assert "the change was rolled back" in result["error"]
+    # Rollback restored the exact pre-write bytes.
+    assert open(board_copy, "rb").read() == original
+
+
+def test_read_back_verification_detects_text_tamper(tools, board_copy, monkeypatch):
+    from kcaa.tools import pcb_text_tools
+
+    real_save_pcb = pcb_text_tools.save_pcb
+    original = open(board_copy, "rb").read()
+
+    def tampering_save(path, data):
+        backup = real_save_pcb(path, data)
+        raw = _read_text(path).replace('"VERIFY"', '"TAMPERED"')
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+        return backup
+
+    monkeypatch.setattr(pcb_text_tools, "save_pcb", tampering_save)
 
     result = _run(
         tools["pcb_add_text"](
@@ -549,8 +585,8 @@ def test_read_back_verification_detects_tampered_write(tools, board_copy, monkey
     assert "error" in result
     assert "Post-write verification failed" in result["error"]
     assert "text is 'TAMPERED'" in result["error"]
-    assert "the file was already written" in result["error"]
-    assert result["uuid"]
+    assert "the change was rolled back" in result["error"]
+    assert open(board_copy, "rb").read() == original
 
 
 # ---------------------------------------------------------------------------
@@ -559,14 +595,14 @@ def test_read_back_verification_detects_tampered_write(tools, board_copy, monkey
 
 
 def test_bbox_model_constants_drive_dimensions():
-    from kcaa.utils.pcb_text_utils import _CHAR_ADVANCE_FACTOR, _LINE_PITCH_FACTOR, text_bbox
+    from kcaa.utils.pcb_text_utils import _CHAR_ADVANCE_FACTOR, LINE_PITCH_FACTOR, text_bbox
 
     single = text_bbox("ABCD", 0.0, 0.0, 0.0, 1.0, 1.0, [])
     assert single["x2"] - single["x1"] == pytest.approx(4 * _CHAR_ADVANCE_FACTOR)
     assert single["y2"] - single["y1"] == pytest.approx(1.0)
 
     two_lines = text_bbox("AB\nCD", 0.0, 0.0, 0.0, 1.0, 1.0, [])
-    assert two_lines["y2"] - two_lines["y1"] == pytest.approx(1.0 + _LINE_PITCH_FACTOR)
+    assert two_lines["y2"] - two_lines["y1"] == pytest.approx(1.0 + LINE_PITCH_FACTOR)
 
     # Justification moves the anchor to the requested edge.
     left_top = text_bbox("AB", 10.0, 20.0, 0.0, 1.0, 1.0, ["left", "top"])
@@ -635,3 +671,170 @@ def test_update_to_user_comments_writes_canonical_layer(tools, board_copy):
     assert '(layer "Cmts.User")' in raw
     assert '(19 "Cmts.User" user "User.Comments")' in raw
     assert _item(tools, board_copy, added["uuid"])["layer"] == "User.Comments"
+# ---------------------------------------------------------------------------
+# Element names inside text literals must survive the write path
+# ---------------------------------------------------------------------------
+
+
+def test_element_names_in_text_survive_add_and_update(tools, board_copy):
+    text = "see (gr_line (start 0 0)) and (uuid abc) here"
+    added = _run(
+        tools["pcb_add_text"](pcb_path=board_copy, text=text, layer="F.SilkS", x=10, y=10)
+    )
+    assert "error" not in added
+    assert _item(tools, board_copy, added["uuid"])["text"] == text
+
+    updated_text = "GND (net 3)"
+    updated = _run(
+        tools["pcb_update_text"](
+            pcb_path=board_copy, uuid=added["uuid"], text=updated_text
+        )
+    )
+    assert "error" not in updated
+
+    assert _item(tools, board_copy, added["uuid"])["text"] == updated_text
+    nodes = [node for node in _gr_text_nodes(board_copy) if node[1] == updated_text]
+    assert len(nodes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Missing / unparseable boards return error dicts instead of raising
+# ---------------------------------------------------------------------------
+
+
+def test_list_text_missing_board_returns_error(tools, tmp_path):
+    result = _run(
+        tools["pcb_list_text"](pcb_path=str(tmp_path / "missing.kicad_pcb"))
+    )
+    assert result["error"].startswith("Failed to read PCB file:")
+
+
+def test_list_text_unparseable_board_returns_error(tools, tmp_path):
+    bad = tmp_path / "broken.kicad_pcb"
+    bad.write_text("(kicad_pcb", encoding="utf-8")
+    result = _run(tools["pcb_list_text"](pcb_path=str(bad)))
+    assert result["error"].startswith("Failed to read PCB file:")
+
+
+def test_update_text_missing_board_returns_error(tools, tmp_path):
+    result = _run(
+        tools["pcb_update_text"](
+            pcb_path=str(tmp_path / "missing.kicad_pcb"), uuid="x", text="y"
+        )
+    )
+    assert result["error"].startswith("Failed to read PCB file:")
+
+
+def test_delete_text_missing_board_returns_error(tools, tmp_path):
+    result = _run(
+        tools["pcb_delete_text"](
+            pcb_path=str(tmp_path / "missing.kicad_pcb"), uuid="x"
+        )
+    )
+    assert result["error"].startswith("Failed to read PCB file:")
+
+
+# ---------------------------------------------------------------------------
+# Update validates the effective layer with the effective size
+# ---------------------------------------------------------------------------
+
+
+def test_update_layer_move_to_silk_checks_existing_size(tools, board_copy):
+    added = _run(
+        tools["pcb_add_text"](
+            pcb_path=board_copy,
+            text="SMALL",
+            layer="F.Fab",
+            x=10,
+            y=10,
+            size=(0.3, 0.3),
+        )
+    )
+    assert "error" not in added
+    before = open(board_copy, "rb").read()
+
+    for target in ("F.SilkS", "B.SilkS"):
+        result = _run(
+            tools["pcb_update_text"](
+                pcb_path=board_copy, uuid=added["uuid"], layer=target
+            )
+        )
+        assert "below the silkscreen minimum 0.8 mm" in result["error"]
+        assert "min_text_height" in result["error"]
+        assert open(board_copy, "rb").read() == before
+
+    # The same move succeeds once the size is raised in the same call.
+    result = _run(
+        tools["pcb_update_text"](
+            pcb_path=board_copy,
+            uuid=added["uuid"],
+            layer="F.SilkS",
+            size=(1.0, 1.0),
+        )
+    )
+    assert "error" not in result
+    assert result["updated"] == {
+        "layer": "F.SilkS",
+        "size": {"height": 1.0, "width": 1.0},
+    }
+
+
+# ---------------------------------------------------------------------------
+# bbox: mirror anchoring and stroke inflation
+# ---------------------------------------------------------------------------
+
+
+def test_bbox_mirror_flips_horizontal_anchor():
+    from kcaa.utils.pcb_text_utils import _CHAR_ADVANCE_FACTOR, text_bbox
+
+    normal = text_bbox("AB", 10.0, 20.0, 0.0, 1.0, 1.0, ["left"])
+    mirrored = text_bbox("AB", 10.0, 20.0, 0.0, 1.0, 1.0, ["left"], mirror=True)
+
+    assert normal["x1"] == pytest.approx(10.0)
+    assert normal["x2"] == pytest.approx(10.0 + 2 * _CHAR_ADVANCE_FACTOR)
+    assert mirrored["x2"] == pytest.approx(10.0)
+    assert mirrored["x1"] == pytest.approx(10.0 - 2 * _CHAR_ADVANCE_FACTOR)
+
+
+def test_bbox_includes_half_stroke_on_every_side():
+    from kcaa.utils.pcb_text_utils import text_bbox
+
+    thin = text_bbox("AB", 0.0, 0.0, 0.0, 1.0, 1.0, [])
+    thick = text_bbox("AB", 0.0, 0.0, 0.0, 1.0, 1.0, [], thickness=0.4)
+
+    assert thick["x1"] == pytest.approx(thin["x1"] - 0.2)
+    assert thick["x2"] == pytest.approx(thin["x2"] + 0.2)
+    assert thick["y1"] == pytest.approx(thin["y1"] - 0.2)
+    assert thick["y2"] == pytest.approx(thin["y2"] + 0.2)
+
+
+def test_update_rolls_back_on_verification_failure(tools, board_copy, monkeypatch):
+    added = _run(
+        tools["pcb_add_text"](
+            pcb_path=board_copy, text="KEEP", layer="F.SilkS", x=10, y=10
+        )
+    )
+    original = open(board_copy, "rb").read()
+
+    from kcaa.tools import pcb_text_tools
+
+    real_save_pcb = pcb_text_tools.save_pcb
+
+    def tampering_save(path, data):
+        backup = real_save_pcb(path, data)
+        raw = _read_text(path).replace('"CHANGED"', '"TAMPERED"')
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+        return backup
+
+    monkeypatch.setattr(pcb_text_tools, "save_pcb", tampering_save)
+
+    result = _run(
+        tools["pcb_update_text"](
+            pcb_path=board_copy, uuid=added["uuid"], text="CHANGED"
+        )
+    )
+    assert "Post-write verification failed" in result["error"]
+    assert "text is 'TAMPERED'" in result["error"]
+    assert "the change was rolled back" in result["error"]
+    assert open(board_copy, "rb").read() == original

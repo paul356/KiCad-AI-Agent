@@ -1575,3 +1575,44 @@ _JUSTIFIED_BOARD = """(kicad_pcb
 	(embedded_fonts no)
 )
 """
+def test_fab_text_not_drawn_in_silk_render():
+    _board, ax = _board_text_layer(layer="F.SilkS")
+    labels = {t.get_text() for t in ax.texts}
+    assert "SILK TOP" in labels
+    assert "FAB NOTE" not in labels
+
+
+def test_fab_text_drawn_in_fab_render_only():
+    _board, ax = _board_text_layer(layer="F.Fab")
+    labels = {t.get_text() for t in ax.texts}
+    assert "FAB NOTE" in labels
+    assert "SILK TOP" not in labels
+
+
+def test_full_board_render_draws_all_board_text():
+    _board, ax = _board_text_layer(layer=None)
+    labels = {t.get_text() for t in ax.texts}
+    assert {"SILK TOP", "UP", "FAB NOTE"} <= labels
+
+
+def test_mirrored_text_at_ninety_degrees():
+    """Mirror + rotation: the reflected block advances down-screen.
+
+    A non-mirrored 90 deg item advances up-screen (covered above); the
+    reflection reverses the block, so its local +X maps to the opposite
+    screen direction.  The composite transform's first column is the
+    display-space image of that local axis.
+    """
+    _board, ax = _board_text_layer(layer="B.SilkS")
+    assert not any(t.get_text() == "SILK BOTTOM" for t in ax.texts)
+
+    silk = [
+        p
+        for p in ax.patches
+        if isinstance(p, mpatches.PathPatch)
+        and mcolors.to_hex(p.get_facecolor()).lower() == _SILK_COLOR.lower()
+    ]
+    assert silk, "mirrored board text was not drawn as a path patch"
+    matrix = silk[0].get_transform().get_matrix()
+    assert abs(matrix[0][0]) < 1e-9, "90 deg item must not advance horizontally"
+    assert matrix[1][0] < 0, "mirrored 90 deg text must advance down-screen"

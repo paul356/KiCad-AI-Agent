@@ -38,7 +38,7 @@ from matplotlib.transforms import Affine2D  # noqa: E402
 from kcaa.tools.render_lock import render_locked
 from kcaa.utils.config import model_supports_vision
 from kcaa.utils.pcb_sexp_utils import load_pcb
-from kcaa.utils.pcb_text_utils import _LINE_PITCH_FACTOR, is_text_layer
+from kcaa.utils.pcb_text_utils import LINE_PITCH_FACTOR, canonical_layer, is_text_layer
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 # KiCad default theme approximations (same palette as scripts/vlm_route_feedback.py).
@@ -1474,7 +1474,7 @@ def _draw_mirrored_text(
     """
     mm_per_pt = 1.0 / _PT_PER_MM
     size_pt = item["size"] * _PT_PER_MM
-    pitch_pt = _LINE_PITCH_FACTOR * size_pt
+    pitch_pt = LINE_PITCH_FACTOR * size_pt
     prop = FontProperties(weight=weight, style=style)
 
     entries: list[tuple[Any, Any, float]] = []
@@ -1556,7 +1556,7 @@ def _draw_board_text(ax: Any, item: dict) -> Any:
         multialignment=ha,
         fontweight=weight,
         fontstyle=style,
-        linespacing=_LINE_PITCH_FACTOR,
+        linespacing=LINE_PITCH_FACTOR,
         zorder=_Z_SILK,
     )
 
@@ -1719,11 +1719,15 @@ def _draw_board_layers(
         _draw_shape(ax, e, _layer_color("Edge.Cuts"), 1.0, 1.0, _Z_EDGE)
 
     # 6. Silkscreen text (top of the visual stack), only on its own side.
+    # Board-level gr_text is filtered by its exact layer: fab/user text is
+    # not silkscreen and must not leak into an F.SilkS/B.SilkS render.
     for t in board.texts:
-        if layer is not None and t["layer"].split(".")[0] != layer.split(".")[0]:
-            continue
         if t.get("text_kind") == "board":
+            if layer is not None and canonical_layer(t["layer"]) != canonical_layer(layer):
+                continue
             _draw_board_text(ax, t)
+            continue
+        if layer is not None and t["layer"].split(".")[0] != layer.split(".")[0]:
             continue
         ax.text(
             t["at"][0],

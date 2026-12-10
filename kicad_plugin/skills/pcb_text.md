@@ -7,8 +7,9 @@ tools: [pcb_add_text, pcb_list_text, pcb_update_text, pcb_delete_text]
 # Board text workflow
 - Read first: **pcb_list_text(pcb_path, layer?)** returns every board-level
   `gr_text` item with its `uuid`, text, layer, position/angle, font size,
-  thickness, style flags and a conservative `bbox`.  The `layer` filter is an
-  exact match (e.g. `F.SilkS`).
+  thickness, style flags and a conservative `bbox`.  The `layer` filter
+  matches the layer name (e.g. `F.SilkS`); `User.Drawings`/`User.Comments`
+  and their file tokens `Dwgs.User`/`Cmts.User` are equivalent.
 - Add with **pcb_add_text(pcb_path, text, layer, x, y, rotation?, size?,
   thickness?, bold?, italic?, justify?, mirror?, locked?, dry_run?)**.  Try
   `dry_run=true` first when placement matters: it returns the same geometry
