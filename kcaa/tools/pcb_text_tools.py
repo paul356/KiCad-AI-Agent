@@ -325,7 +325,8 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
         ``bottom`` and horizontal+vertical pairs such as ``"left top"``.
         ``center`` is KiCad's default and emits no ``(justify …)`` clause.
         ``mirror`` defaults to True on back-side layers (``B.*``) and
-        False elsewhere; an explicit value wins.
+        False elsewhere on add; an explicit value wins.  ``pcb_update_text``
+        preserves the stored flag when ``mirror`` is omitted.
 
         ``bbox`` is a conservative upper bound, not exact stroke-font metrics:
         it assumes the widest glyph advance and over-reports narrow glyphs
@@ -497,10 +498,15 @@ def register_pcb_text_tools(mcp: FastMCP) -> None:
         ``pcb_list_text`` to discover uuids.
 
         Moving/rotating is just ``x``/``y``/``rotation``.  A new layer must
-        be a text layer; a new size/thickness must satisfy the silkscreen
-        minimum when the effective layer is ``F.SilkS``/``B.SilkS``.
-        ``rotation`` is normalized to ``[0, 360)`` and follows the
-        CCW-positive-on-screen convention.
+        be a text layer.  When the effective layer is ``F.SilkS`` /
+        ``B.SilkS`` the effective size and thickness are checked, not just
+        supplied values: an explicit value below the minimum is refused,
+        and so is an edit to an item whose stored size is below it (a
+        stored thickness of 0 means KiCad's automatic stroke and is
+        exempt).  ``rotation`` is normalized to ``[0, 360)`` and follows
+        the CCW-positive-on-screen convention.  ``mirror`` is preserved
+        when omitted — the per-layer default applies only on add, so an
+        update never flips a flag the caller did not ask for.
 
         A ``.kicad_pcb.bak`` backup is created before writing, and the
         saved file is re-read to verify the item.
