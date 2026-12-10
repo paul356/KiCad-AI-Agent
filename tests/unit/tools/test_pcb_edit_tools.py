@@ -59,6 +59,14 @@ def board_copy(tmp_path):
 
 
 @pytest.fixture
+def padded_board_copy(tmp_path):
+    """Copy the pad-bearing fixture PCB to a temp file."""
+    dest = tmp_path / "test_board.kicad_pcb"
+    shutil.copy(os.path.join(FIXTURE_DIR, "test_board.kicad_pcb"), dest)
+    return str(dest)
+
+
+@pytest.fixture
 def rotated_board_copy(board_copy):
     """Board copy with the R1 footprint rotated 30 degrees."""
     path = Path(board_copy)
@@ -359,7 +367,8 @@ class TestSetFootprintProperty:
         fp = find_footprint(data, "R1")
         assert get_fp_property(fp, "MPN") == "RC0402FR-0710KL"
 
-    def test_created_property_is_direct_child_with_full_shape(self, tools, board_copy):
+    def test_created_property_is_direct_child_with_full_shape(self, tools, padded_board_copy):
+        board_copy = padded_board_copy
         result = _run(
             tools["set_footprint_property"](
                 pcb_path=board_copy,
@@ -400,9 +409,16 @@ class TestSetFootprintProperty:
         )
         assert created_uuid != value_uuid
 
-        # Placement: directly after the last pre-existing property child,
-        # closing the contiguous property block.  A plain append would fail.
+        # Placement: directly after the last pre-existing property child and
+        # before the first pad.  A plain append would fail both assertions.
         created_index = fp.index(created)
+        pad_indices = [
+            index
+            for index, sub in enumerate(fp)
+            if isinstance(sub, list) and len(sub) >= 4 and _sym(sub[0]) == "pad"
+        ]
+        assert pad_indices, "R1 in test_board.kicad_pcb must have pads"
+        assert created_index < pad_indices[0]
         existing_property_indices = [
             index
             for index, sub in enumerate(fp)
@@ -412,11 +428,6 @@ class TestSetFootprintProperty:
             and _sym(sub[0]) == "property"
         ]
         assert created_index == existing_property_indices[-1] + 1
-        # This fixture's footprints have no pads; the equivalent boundary is
-        # that the created node closes the contiguous property block.
-        next_node = fp[created_index + 1]
-        assert isinstance(next_node, list) and len(next_node) > 0
-        assert _sym(next_node[0]) != "property"
 
     def test_batch_create_and_update(self, tools, board_copy):
         """One call creates a new property and updates an existing one."""
